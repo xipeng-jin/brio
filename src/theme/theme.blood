@@ -1,0 +1,939 @@
+/// Color themes: built-in `Theme.dark()` / `Theme.light()`, VS Code-style JSON themes
+/// (`theme_parse_json`, both the `tokenColors` object shorthand and real VS Code `tokenColors`
+/// arrays), theme folders (`theme_load_dir`), and the color utilities behind the color picker
+/// (CSS color parsing and formatting, color literals in source lines, HSV).
+namespace brio
+
+/// How one `syntax.Tone` is drawn.
+@derive(Copy, Eq)
+pub struct ThemeTone {
+    pub color: ui.Color
+    pub bold: bool = false
+    pub italic: bool = false
+}
+
+/// Every color the editor draws with. `ansi` holds the 16 terminal colors (black, red, green,
+/// yellow, blue, magenta, cyan, white, then the bright variants); `tones` is indexed like
+/// `syntax.Tone` (read it through `Theme.tone`).
+///
+/// The window is a `frame` color with rounded cards on it (sidebar, editor, panel; their color is
+/// `editor_background`) and `popup` cards above. A theme sets about fifteen base colors (`frame`,
+/// `editor_background`, `popup`, `editor_foreground`, `text_muted`, `text_dim`, `accent`,
+/// `accent_fill`, `selection`, `error`, `warning`, `cursor`, the gutter, git and syntax colors);
+/// `theme_derive` computes every hover, selection, border, scrollbar and diff tint from them as
+/// ink overlays (white on dark, black on light), so all themes share one hierarchy.
+pub struct Theme {
+    pub name: str
+    pub dark: bool
+    /// Window background behind the cards; also the status bar.
+    pub frame: ui.Color
+    /// Card color (sidebar, editor, panel).
+    pub editor_background: ui.Color
+    /// Primary text.
+    pub editor_foreground: ui.Color
+    /// Floating cards: palette, menus, tooltips, completion, find bar.
+    pub popup: ui.Color
+    /// Secondary text: inactive tabs, folders, paths, status values.
+    pub text_muted: ui.Color
+    /// Tertiary text: placeholders, shortcuts, captions, chevrons.
+    pub text_dim: ui.Color
+    /// Solid accent for primary buttons, checked boxes, menu hover rows.
+    pub accent_fill: ui.Color
+    /// Row or button hover; also the resting fill of inputs and normal buttons.
+    pub hover: ui.Color
+    /// Focused list selection.
+    pub selected: ui.Color
+    /// List selection while focus is elsewhere.
+    pub selected_unfocused: ui.Color
+    /// Neutral selection: palette rows, pressed buttons, keycaps.
+    pub selected_inactive: ui.Color
+    /// Tree row of the file open in the editor.
+    pub current_file: ui.Color
+    /// 1 pt stroke around floating cards.
+    pub popup_border: ui.Color
+    /// Rows inside a settings group.
+    pub separator: ui.Color
+    /// Settings groups and other inset panels.
+    pub group_bg: ui.Color
+    /// Active tab fill (accent-tinted).
+    pub tab_fill: ui.Color
+    /// Switch track when off.
+    pub switch_off: ui.Color
+    /// Other occurrences of the word under the caret.
+    pub occurrence: ui.Color
+    /// Scrollbar thumb while hovered or dragged.
+    pub scrollbar_active: ui.Color
+    /// Drop shadow strength for floating cards.
+    pub shadow_alpha: f32
+    /// Project badge and graph lane colors (10).
+    pub badges: Vec<ui.Color>
+    /// Initials drawn on a badge.
+    pub badge_ink: ui.Color
+    pub gutter_background: ui.Color
+    pub gutter_foreground: ui.Color
+    pub line_number_active: ui.Color
+    pub current_line: ui.Color
+    pub selection: ui.Color
+    pub selection_inactive: ui.Color
+    pub cursor: ui.Color
+    pub find_match: ui.Color
+    pub find_match_current: ui.Color
+    pub whitespace: ui.Color
+    pub indent_guide: ui.Color
+    pub indent_guide_active: ui.Color
+    pub bracket_match: ui.Color
+    pub bracket_match_border: ui.Color
+    pub sidebar_background: ui.Color
+    pub sidebar_foreground: ui.Color
+    pub panel_background: ui.Color
+    pub tab_active_background: ui.Color
+    pub tab_active_foreground: ui.Color
+    pub tab_inactive_background: ui.Color
+    pub tab_inactive_foreground: ui.Color
+    pub tab_border: ui.Color
+    pub status_background: ui.Color
+    pub status_foreground: ui.Color
+    pub title_background: ui.Color
+    pub title_foreground: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub button_background: ui.Color
+    pub button_foreground: ui.Color
+    pub input_background: ui.Color
+    pub input_border: ui.Color
+    pub input_foreground: ui.Color
+    pub list_hover: ui.Color
+    pub list_active: ui.Color
+    pub list_active_foreground: ui.Color
+    pub scrollbar_thumb: ui.Color
+    pub error: ui.Color
+    pub warning: ui.Color
+    pub info: ui.Color
+    pub hint: ui.Color
+    pub diff_added_line: ui.Color
+    pub diff_removed_line: ui.Color
+    pub diff_changed_line: ui.Color
+    pub diff_added_word: ui.Color
+    pub diff_removed_word: ui.Color
+    pub diff_changed_word: ui.Color
+    pub diff_added_edge: ui.Color
+    pub diff_removed_edge: ui.Color
+    pub diff_changed_edge: ui.Color
+    pub git_added: ui.Color
+    pub git_modified: ui.Color
+    pub git_deleted: ui.Color
+    pub git_untracked: ui.Color
+    pub git_conflict: ui.Color
+    pub git_ignored: ui.Color
+    pub terminal_background: ui.Color
+    pub terminal_foreground: ui.Color
+    pub terminal_cursor: ui.Color
+    pub terminal_selection: ui.Color
+    pub ansi: Vec<ui.Color>
+    pub tones: Vec<ThemeTone>
+}
+
+/// The base colors a theme is built from (`theme_build`); everything else is derived.
+pub struct ThemeBase {
+    pub name: str
+    pub dark: bool
+    pub frame: u32
+    pub card: u32
+    pub popup: u32
+    pub text: u32
+    pub muted: u32
+    pub dim: u32
+    pub accent: u32
+    pub accent_fill: u32
+    pub selection: u32
+    pub error: u32
+    pub warning: u32
+    pub caret: u32
+    pub gutter: u32
+    pub gutter_current: u32
+    /// Modified, added, deleted, conflict, untracked.
+    pub git: [u32; 5]
+    /// Text, keyword, type, string, number, comment, function, decorator, property, interpolation.
+    pub syntax: [u32; 10]
+    pub ansi: [u32; 16]
+    pub badges: [u32; 10]
+}
+
+/// A theme file that failed to parse.
+@derive(Eq, Show)
+pub struct ThemeError {
+    pub message: str
+}
+
+/// One parsed theme file.
+pub struct ThemeFile {
+    pub name: str
+    pub path: str
+    pub theme: Theme
+}
+
+/// Every theme found in a folder, plus one message per file that failed.
+pub struct ThemeSet {
+    pub themes: Vec<ThemeFile> = []
+    pub errors: Vec<str> = []
+}
+
+/// Hue (degrees, `0..360`), saturation, value and alpha (all `0..1`), in gamma-encoded sRGB.
+@derive(Copy, Eq, Show)
+pub struct ThemeHsv {
+    pub h: f32
+    pub s: f32
+    pub v: f32
+    pub a: f32 = 1.0
+}
+
+/// `tokenColors` names in `syntax.Tone` order.
+priv const THEME_TONE_NAMES: [str; 17] = [
+    "plain", "space", "keyword", "string", "comment", "number", "type", "function", "property",
+    "parameter", "variable", "constant", "operator", "punctuation", "addition", "deletion", "info",
+]
+
+/// VS Code terminal color keys in `Theme.ansi` order.
+priv const THEME_ANSI_KEYS: [str; 16] = [
+    "terminal.ansiBlack", "terminal.ansiRed", "terminal.ansiGreen", "terminal.ansiYellow",
+    "terminal.ansiBlue", "terminal.ansiMagenta", "terminal.ansiCyan", "terminal.ansiWhite",
+    "terminal.ansiBrightBlack", "terminal.ansiBrightRed", "terminal.ansiBrightGreen",
+    "terminal.ansiBrightYellow", "terminal.ansiBrightBlue", "terminal.ansiBrightMagenta",
+    "terminal.ansiBrightCyan", "terminal.ansiBrightWhite",
+]
+
+/// Representative TextMate scopes per tone (index into `THEME_TONE_NAMES`): a `tokenColors`
+/// rule colors a tone when its selector equals or is a dot-prefix of one of these, and the
+/// longest selector wins.
+priv const THEME_TONE_SCOPES: [(str, u64); 27] = [
+    ("keyword.control", 2), ("storage.type", 2), ("storage.modifier", 2),
+    ("string.quoted.double", 3), ("comment.line", 4), ("comment.block", 4),
+    ("constant.numeric", 5),
+    ("entity.name.type", 6), ("entity.name.class", 6), ("support.type", 6),
+    ("entity.name.function", 7), ("support.function", 7),
+    ("variable.other.property", 8), ("support.type.property-name", 8), ("meta.object-literal.key", 8),
+    ("variable.parameter", 9),
+    ("variable.other.readwrite", 10),
+    ("constant.language", 11), ("variable.other.constant", 11), ("support.constant", 11),
+    ("keyword.operator", 12),
+    ("punctuation.separator", 13), ("punctuation.definition", 13),
+    ("markup.inserted", 14), ("markup.deleted", 15), ("markup.changed", 16), ("meta.diff.header", 16),
+]
+
+priv fn theme_rgb(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn theme_rgba(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+priv fn theme_tone_of(rgb: u32) -> ThemeTone { ThemeTone { color: theme_rgb(rgb) } }
+
+/// The index of `tone` in `Theme.tones`.
+pub fn theme_tone_index(tone: syntax.Tone) -> u64 {
+    match tone {
+        .Plain => 0,
+        .Space => 1,
+        .Keyword => 2,
+        .StringLit => 3,
+        .Comment => 4,
+        .Number => 5,
+        .Type => 6,
+        .Function => 7,
+        .Property => 8,
+        .Parameter => 9,
+        .Variable => 10,
+        .Constant => 11,
+        .Operator => 12,
+        .Punctuation => 13,
+        .Addition => 14,
+        .Deletion => 15,
+        .Info => 16,
+    }
+}
+
+/// How `tone` is drawn.
+pub fn Theme.tone(t: Theme, tone: syntax.Tone) -> ThemeTone {
+    let i = theme_tone_index(tone)
+    if i < t.tones.len() { t.tones[i] } else { ThemeTone { color: t.editor_foreground } }
+}
+
+/// Winc Night: the built-in dark theme.
+pub fn Theme.dark() -> Theme {
+    theme_build(ThemeBase {
+        name: "dark", dark: true,
+        frame: 0x15171C, card: 0x1B1E24, popup: 0x23272E,
+        text: 0xD4D8DF, muted: 0x959CA8, dim: 0x656C78,
+        accent: 0x78AEF2, accent_fill: 0x3D6FC4, selection: 0x2C4468,
+        error: 0xF07F7F, warning: 0xE2BA6A, caret: 0xE5E8EC,
+        gutter: 0x4E5562, gutter_current: 0xA9B0BC,
+        git: [0x72A7EC, 0x5FBFA0, 0xEB7F6C, 0xD898E0, 0xEB91A7],
+        syntax: [0xD4D8DF, 0xD7915C, 0x6DDAD6, 0x75B18B, 0xC28EC4, 0x7F8796, 0x6FB7F0, 0xE4CF7A, 0xF9AEB9, 0x78AEF2],
+        ansi: [
+            0x2A2E36, 0xEC7A7A, 0x8EC48A, 0xDDBB6E, 0x6FA6EE, 0xC890D0, 0x5FC6C2, 0xC9CED6,
+            0x6B7280, 0xF59A98, 0xA6D6A0, 0xEBCD88, 0x91BCF5, 0xDAAAE0, 0x80DAD6, 0xEEF0F4,
+        ],
+        badges: [0x9FB4F7, 0x9AD3A2, 0xF2949F, 0xC4A8F2, 0x7DD3CB, 0xF5B07E, 0xEBA0D2, 0x86C5EE, 0xEBCB72, 0xB6BFCC],
+    })
+}
+
+/// Winc Day: the built-in light theme.
+pub fn Theme.light() -> Theme {
+    theme_build(ThemeBase {
+        name: "light", dark: false,
+        frame: 0xE9EBEF, card: 0xFBFBFC, popup: 0xFFFFFF,
+        text: 0x24272E, muted: 0x5C6370, dim: 0x9AA0AB,
+        accent: 0x2B66D2, accent_fill: 0x2B66D2, selection: 0xC9DCFA,
+        error: 0xC2373A, warning: 0x9A6200, caret: 0x000000,
+        gutter: 0xA4AAB5, gutter_current: 0x5A606B,
+        git: [0x2B66D2, 0x16805F, 0xC4432F, 0xA43F98, 0xB33959],
+        syntax: [0x24272E, 0xA43E3A, 0x156686, 0x1D691A, 0x58309D, 0x6B717D, 0x0A59CA, 0x574504, 0x7E2166, 0x0A59CA],
+        ansi: [
+            0x24272E, 0xC23B3B, 0x2E7D32, 0x8A6400, 0x2563C9, 0x8E3FB0, 0x0F7480, 0x6B7280,
+            0x575E6A, 0xD14B4B, 0x3C8F3F, 0x9E7400, 0x3577E0, 0xA052C4, 0x1A8794, 0xB4B9C2,
+        ],
+        badges: [0x4767DB, 0x3E9C58, 0xD9475D, 0x8454D4, 0x1F948C, 0xDE7333, 0xC14596, 0x2E86C7, 0xB98618, 0x637189],
+    })
+}
+
+/// A theme from its base colors, with every other color derived (`theme_derive`).
+pub fn theme_build(b: ThemeBase) -> Theme {
+    let syn = b.syntax
+    let text = theme_rgb(b.text)
+    let muted = theme_rgb(b.muted)
+    let punct = ui.Color.over_srgb(text, muted, 0.55)
+    let ansi: Vec<ui.Color> = []
+    for c in b.ansi { ansi.push(theme_rgb(c)) }
+    let badges: Vec<ui.Color> = []
+    for c in b.badges { badges.push(theme_rgb(c)) }
+    let clear = ui.Color.clear()
+    let t = Theme {
+        name: b.name.clone(), dark: b.dark,
+        frame: theme_rgb(b.frame), editor_background: theme_rgb(b.card), editor_foreground: text,
+        popup: theme_rgb(b.popup), text_muted: muted, text_dim: theme_rgb(b.dim),
+        accent_fill: theme_rgb(b.accent_fill), accent: theme_rgb(b.accent),
+        selection: theme_rgb(b.selection), error: theme_rgb(b.error), warning: theme_rgb(b.warning),
+        cursor: theme_rgb(b.caret), gutter_foreground: theme_rgb(b.gutter), line_number_active: theme_rgb(b.gutter_current),
+        git_modified: theme_rgb(b.git[0]), git_added: theme_rgb(b.git[1]), git_deleted: theme_rgb(b.git[2]),
+        git_conflict: theme_rgb(b.git[3]), git_untracked: theme_rgb(b.git[4]),
+        badges, badge_ink: if b.dark { theme_rgb(0x1A1B1F) } else { theme_rgb(0xFFFFFF) },
+        ansi,
+        tones: [
+            theme_tone_of(syn[0]), theme_tone_of(b.dim), theme_tone_of(syn[1]), theme_tone_of(syn[3]),
+            ThemeTone { color: theme_rgb(syn[5]), italic: true }, theme_tone_of(syn[4]),
+            theme_tone_of(syn[2]), theme_tone_of(syn[6]), theme_tone_of(syn[8]),
+            theme_tone_of(syn[8]), theme_tone_of(syn[0]),
+            theme_tone_of(syn[2]), theme_tone_of(syn[0]), ThemeTone { color: punct },
+            theme_tone_of(b.git[1]), theme_tone_of(b.git[2]), theme_tone_of(syn[9]),
+        ],
+        // Everything below is recomputed by `theme_derive`.
+        hover: clear, selected: clear, selected_unfocused: clear, selected_inactive: clear, current_file: clear,
+        popup_border: clear, separator: clear, group_bg: clear, tab_fill: clear, switch_off: clear,
+        occurrence: clear, scrollbar_active: clear, shadow_alpha: 0.0,
+        gutter_background: clear, current_line: clear, selection_inactive: clear,
+        find_match: clear, find_match_current: clear, whitespace: clear, indent_guide: clear,
+        indent_guide_active: clear, bracket_match: clear, bracket_match_border: clear,
+        sidebar_background: clear, sidebar_foreground: clear, panel_background: clear,
+        tab_active_background: clear, tab_active_foreground: clear, tab_inactive_background: clear,
+        tab_inactive_foreground: clear, tab_border: clear, status_background: clear, status_foreground: clear,
+        title_background: clear, title_foreground: clear, border: clear,
+        button_background: clear, button_foreground: clear, input_background: clear, input_border: clear,
+        input_foreground: clear, list_hover: clear, list_active: clear, list_active_foreground: clear,
+        scrollbar_thumb: clear, info: clear, hint: clear,
+        diff_added_line: clear, diff_removed_line: clear, diff_changed_line: clear,
+        diff_added_word: clear, diff_removed_word: clear, diff_changed_word: clear,
+        diff_added_edge: clear, diff_removed_edge: clear, diff_changed_edge: clear,
+        git_ignored: clear, terminal_background: clear, terminal_foreground: clear,
+        terminal_cursor: clear, terminal_selection: clear,
+    }
+    theme_derive(mut t)
+    t
+}
+
+/// `top` over `base` at `alpha`, in encoded sRGB.
+priv fn theme_over(base: ui.Color, top: ui.Color, alpha: f32) -> ui.Color { ui.Color.over_srgb(base, top, alpha) }
+
+/// Recomputes every derived color from the base colors of `t` (see `Theme`): ink overlays over
+/// the card for states, borders and scrollbars, accent mixes for selections and the active tab,
+/// and git-color mixes for diffs. Deleted lines in diffs are neutral gray (red is for conflicts).
+pub fn theme_derive(mut t: Theme) {
+    let d = t.dark
+    let card = t.editor_background
+    let ink = if d { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(0, 0, 0, 1.0) }
+    t.hover = theme_over(card, ink, theme_k(d, 0.05, 0.045))
+    t.selected = theme_over(card, t.accent_fill, theme_k(d, 0.32, 0.16))
+    t.selected_unfocused = theme_over(card, t.accent_fill, theme_k(d, 0.16, 0.08))
+    t.selected_inactive = theme_over(card, ink, theme_k(d, 0.12, 0.07))
+    t.current_file = theme_over(card, ink, theme_k(d, 0.08, 0.07))
+    t.border = theme_over(card, ink, theme_k(d, 0.07, 0.09))
+    t.popup_border = theme_over(t.popup, ink, theme_k(d, 0.11, 0.10))
+    t.separator = theme_over(card, ink, theme_k(d, 0.06, 0.07))
+    t.group_bg = theme_over(card, ink, theme_k(d, 0.035, 0.03))
+    t.tab_fill = theme_over(card, t.accent_fill, theme_k(d, 0.24, 0.10))
+    t.switch_off = theme_over(card, ink, theme_k(d, 0.16, 0.14))
+    t.occurrence = theme_over(card, t.accent, theme_k(d, 0.14, 0.10))
+    t.scrollbar_thumb = theme_over(card, ink, theme_k(d, 0.16, 0.18))
+    t.scrollbar_active = theme_over(card, ink, theme_k(d, 0.32, 0.36))
+    t.shadow_alpha = theme_k(d, 0.5, 0.14)
+    t.current_line = theme_over(card, ink, theme_k(d, 0.03, 0.025))
+    t.selection_inactive = theme_over(card, t.selection, 0.55)
+    t.find_match = theme_over(card, ui.Color.from_rgb(if d { 0xE8B34A } else { 0xF5C542 }, 1.0), theme_k(d, 0.18, 0.24))
+    t.find_match_current = theme_over(card, ui.Color.from_rgb(0xFF9F1C, 1.0), theme_k(d, 0.5, 0.62))
+    t.whitespace = theme_over(card, ink, theme_k(d, 0.16, 0.2))
+    t.indent_guide = theme_over(card, ink, theme_k(d, 0.07, 0.08))
+    t.indent_guide_active = theme_over(card, ink, theme_k(d, 0.20, 0.24))
+    t.bracket_match = theme_over(card, ink, theme_k(d, 0.12, 0.10))
+    t.bracket_match_border = ui.Color.clear()
+    t.gutter_background = card
+    t.sidebar_background = card
+    t.sidebar_foreground = t.editor_foreground
+    t.panel_background = card
+    t.tab_active_background = t.tab_fill
+    t.tab_active_foreground = t.editor_foreground
+    t.tab_inactive_background = card
+    t.tab_inactive_foreground = t.text_muted
+    t.tab_border = t.border
+    t.status_background = t.frame
+    t.status_foreground = t.text_muted
+    t.title_background = t.frame
+    t.title_foreground = t.text_muted
+    t.button_background = t.hover
+    t.button_foreground = t.editor_foreground
+    t.input_background = t.hover
+    t.input_border = t.popup_border
+    t.input_foreground = t.editor_foreground
+    t.list_hover = t.hover
+    t.list_active = t.selected
+    t.list_active_foreground = t.editor_foreground
+    t.info = t.accent
+    t.hint = t.text_muted
+    let gray = ui.Color.from_rgb(if d { 0x9DA1A8 } else { 0x70737D }, 1.0)
+    t.diff_added_line = theme_over(card, t.git_added, theme_k(d, 0.16, 0.13))
+    t.diff_changed_line = theme_over(card, t.git_modified, theme_k(d, 0.16, 0.13))
+    t.diff_removed_line = theme_over(card, gray, theme_k(d, 0.16, 0.13))
+    t.diff_added_word = theme_over(card, t.git_added, theme_k(d, 0.31, 0.29))
+    t.diff_changed_word = theme_over(card, t.git_modified, theme_k(d, 0.31, 0.29))
+    t.diff_removed_word = theme_over(card, gray, theme_k(d, 0.31, 0.29))
+    t.diff_added_edge = theme_over(card, t.git_added, theme_k(d, 0.38, 0.34))
+    t.diff_changed_edge = theme_over(card, t.git_modified, theme_k(d, 0.38, 0.34))
+    t.diff_removed_edge = theme_over(card, gray, theme_k(d, 0.38, 0.34))
+    t.git_ignored = t.text_dim
+    t.terminal_background = card
+    t.terminal_foreground = t.editor_foreground
+    t.terminal_cursor = t.cursor
+    t.terminal_selection = t.selection
+}
+
+/// Translucent fade tint for a reverted diff hunk at normalized opacity `alpha` in `[0, 1]`.
+pub fn Theme.diff_fade_fill(t: Theme, kind: DiffHunkKind, alpha: f32) -> ui.Color {
+    let base_a = if t.dark { 0.16 } else { 0.13 }
+    let tint = match kind {
+        .Added => t.git_added
+        .Deleted => ui.Color.from_rgb(if t.dark { 0x9DA1A8 } else { 0x70737D }, 1.0)
+        .Modified => t.git_modified
+    }
+    tint.with_alpha(base_a * alpha)
+}
+
+/// Translucent fade edge tint for a reverted diff hunk at normalized opacity `alpha` in `[0, 1]`.
+pub fn Theme.diff_fade_edge(t: Theme, kind: DiffHunkKind, alpha: f32) -> ui.Color {
+    let base_a = if t.dark { 0.38 } else { 0.34 }
+    let tint = match kind {
+        .Added => t.git_added
+        .Deleted => ui.Color.from_rgb(if t.dark { 0x9DA1A8 } else { 0x70737D }, 1.0)
+        .Modified => t.git_modified
+    }
+    tint.with_alpha(base_a * alpha)
+}
+
+/// The gutter and scroll mark color for a git change of `c` (a git decoration color).
+pub fn Theme.git_mark(t: Theme, c: ui.Color) -> ui.Color { theme_over(t.editor_background, c, if t.dark { 0.72 } else { 0.62 }) }
+
+/// Badge color `i` (cycled) for project badges and commit-graph lanes.
+pub fn Theme.badge(t: Theme, i: u64) -> ui.Color {
+    if t.badges.len() == 0 { return t.accent }
+    t.badges[i % t.badges.len()]
+}
+/// `dark` in a dark theme, else `light`.
+priv fn theme_k(dark_theme: bool, dark: f32, light: f32) -> f32 { if dark_theme { dark } else { light } }
+
+
+/// Sets the field a VS Code color key names; `false` for keys Brio does not draw.
+pub fn Theme.set_color(mut t: Theme, key: str, c: ui.Color) -> bool {
+    match key {
+        "frame" => t.frame = c,
+        "card" | "editor.background" => t.editor_background = c,
+        "popup" | "editorWidget.background" | "quickInput.background" | "menu.background" => t.popup = c,
+        "textMuted" | "descriptionForeground" => t.text_muted = c,
+        "textDim" => t.text_dim = c,
+        "accent" => t.accent = c,
+        "accentFill" | "button.background" => t.accent_fill = c,
+        "editor.foreground" => t.editor_foreground = c,
+        "editorGutter.background" => t.gutter_background = c,
+        "editorLineNumber.foreground" => t.gutter_foreground = c,
+        "editorLineNumber.activeForeground" => t.line_number_active = c,
+        "editor.lineHighlightBackground" => t.current_line = c,
+        "editor.selectionBackground" => t.selection = c,
+        "editor.inactiveSelectionBackground" => t.selection_inactive = c,
+        "editorCursor.foreground" => t.cursor = c,
+        "editor.findMatchHighlightBackground" => t.find_match = c,
+        "editor.findMatchBackground" => t.find_match_current = c,
+        "editorWhitespace.foreground" => t.whitespace = c,
+        "editorIndentGuide.background" | "editorIndentGuide.background1" => t.indent_guide = c,
+        "editorIndentGuide.activeBackground" | "editorIndentGuide.activeBackground1" => t.indent_guide_active = c,
+        "editorBracketMatch.background" => t.bracket_match = c,
+        "editorBracketMatch.border" => t.bracket_match_border = c,
+        "sideBar.background" => t.sidebar_background = c,
+        "sideBar.foreground" => t.sidebar_foreground = c,
+        "panel.background" => t.panel_background = c,
+        "tab.activeBackground" => t.tab_active_background = c,
+        "tab.activeForeground" => t.tab_active_foreground = c,
+        "tab.inactiveBackground" => t.tab_inactive_background = c,
+        "tab.inactiveForeground" => t.tab_inactive_foreground = c,
+        "tab.border" => t.tab_border = c,
+        "statusBar.background" => t.status_background = c,
+        "statusBar.foreground" => t.status_foreground = c,
+        "titleBar.activeBackground" => t.title_background = c,
+        "titleBar.activeForeground" => t.title_foreground = c,
+        "panel.border" | "sideBar.border" | "contrastBorder" => t.border = c,
+        "focusBorder" | "activityBarBadge.background" => t.accent = c,
+        "button.secondaryBackground" => t.button_background = c,
+        "button.secondaryForeground" => t.button_foreground = c,
+        "input.background" => t.input_background = c,
+        "input.border" => t.input_border = c,
+        "input.foreground" => t.input_foreground = c,
+        "list.hoverBackground" => {
+            t.list_hover = c
+            t.hover = c
+        },
+        "list.activeSelectionBackground" => {
+            t.list_active = c
+            t.selected = c
+        },
+        "list.activeSelectionForeground" => t.list_active_foreground = c,
+        "scrollbarSlider.background" => t.scrollbar_thumb = c,
+        "editorError.foreground" => t.error = c,
+        "editorWarning.foreground" => t.warning = c,
+        "editorInfo.foreground" => t.info = c,
+        "editorHint.foreground" => t.hint = c,
+        "diffEditor.insertedLineBackground" => t.diff_added_line = c,
+        "diffEditor.removedLineBackground" => t.diff_removed_line = c,
+        "diffEditor.changedLineBackground" => t.diff_changed_line = c,
+        "diffEditor.insertedTextBackground" => t.diff_added_word = c,
+        "diffEditor.removedTextBackground" => t.diff_removed_word = c,
+        "diffEditor.changedTextBackground" => t.diff_changed_word = c,
+        "gitDecoration.addedResourceForeground" => t.git_added = c,
+        "gitDecoration.modifiedResourceForeground" => t.git_modified = c,
+        "gitDecoration.deletedResourceForeground" => t.git_deleted = c,
+        "gitDecoration.untrackedResourceForeground" => t.git_untracked = c,
+        "gitDecoration.conflictingResourceForeground" => t.git_conflict = c,
+        "gitDecoration.ignoredResourceForeground" => t.git_ignored = c,
+        "terminal.background" => t.terminal_background = c,
+        "terminal.foreground" => t.terminal_foreground = c,
+        "terminalCursor.foreground" => t.terminal_cursor = c,
+        "terminal.selectionBackground" => t.terminal_selection = c,
+        _ => {
+            for i in 0..THEME_ANSI_KEYS.len() {
+                if THEME_ANSI_KEYS[i] == key && i < t.ansi.len() {
+                    t.ansi[i] = c
+                    return true
+                }
+            }
+            return false
+        },
+    }
+    true
+}
+
+/// Parses a VS Code-style JSON (JSONC) theme. Keys missing from `colors` / `tokenColors`
+/// inherit from `base`, or from the built-in theme of the other brightness when `"type"`
+/// disagrees with `base.dark`. Unknown keys and unparsable color strings are ignored.
+pub fn theme_parse_json(text: str, base: Theme) -> Theme fails { ThemeError } {
+    let src = settings_strip_jsonc(text)
+    let parsed: Result<Theme, std.json.Bad> = try theme_parse_doc(src, base)
+    match parsed {
+        .Ok(t) => t,
+        .Err(bad) => fail ThemeError { message: bad.format_in(src) },
+    }
+}
+
+priv fn theme_parse_doc(src: str, base: Theme) -> Theme fails { std.json.Bad } {
+    let root = std.json.Cursor.new(src)
+    let t: Theme = match root.opt_str("type")? {
+        .Some(kind) if kind == "light" && base.dark => Theme.light(),
+        .Some(kind) if (kind == "dark" || kind == "hc") && !base.dark => Theme.dark(),
+        _ => base.clone(),
+    }
+    if root.opt_str("name")? is .Some(name) { t.name = name }
+    if root.opt_field("colors")? is .Some(colors) {
+        let pairs: Vec<(str, ui.Color)> = []
+        let c = colors
+        while c.next_field()? is .Some(f) {
+            if !(f.value.kind()? is .Str) { continue }
+            let .Some(col) = theme_parse_color(f.value.as_str()?) else { continue }
+            pairs.push((f.key_str()?, col))
+        }
+        theme_apply_colors(mut t, pairs.view_of())
+    }
+    if root.opt_field("tokenColors")? is .Some(tc) {
+        let best: Vec<u64> = Vec.filled(THEME_TONE_NAMES.len(), 0)
+        if tc.kind()? is .Array {
+            let arr = tc
+            while arr.next_elem()? is .Some(rule) { theme_apply_rule(mut t, mut best, rule)? }
+        } else if tc.kind()? is .Object {
+            let obj = tc
+            while obj.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                let .Some(tone) = theme_tone_style(f.value, t)? else { continue }
+                match theme_tone_named(key) {
+                    .Some(ix) => theme_set_tone(mut t, mut best, ix, std.u64.MAX, tone),
+                    .None => theme_apply_scope(mut t, mut best, key, tone),
+                }
+            }
+        }
+    }
+    t
+}
+
+/// Keys that set a base color (`ThemeBase`); every other key overrides a derived color.
+priv const THEME_BASE_KEYS: [str; 17] = [
+    "frame", "card", "editor.background", "editor.foreground", "popup", "editorWidget.background",
+    "quickInput.background", "menu.background", "textMuted", "descriptionForeground", "textDim",
+    "accent", "focusBorder", "accentFill", "button.background", "editor.selectionBackground", "sideBar.background",
+]
+
+/// Applies a theme file's `colors`: base keys first, then colors the file did not name are
+/// derived again from the new base (`theme_derive`), then every key is applied so explicit
+/// values win. `sideBar.background` that differs from the editor becomes the frame color, so VS
+/// Code themes keep their two-tone look as cards on a frame.
+priv fn theme_apply_colors(mut t: Theme, pairs: [(str, ui.Color)]) {
+    for p in pairs {
+        if (THEME_BASE_KEYS.any { k => k == p.0 }) && p.0 != "sideBar.background" { let _ = t.set_color(p.0, p.1) }
+    }
+    let card = t.editor_background
+    let ink = if t.dark { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(0, 0, 0, 1.0) }
+    let new_card = theme_has(pairs, "editor.background") || theme_has(pairs, "card")
+    if !theme_has(pairs, "frame") {
+        let side: Option<ui.Color> = for p in pairs { if p.0 == "sideBar.background" { break .Some(p.1) } } else { .None }
+        if side is .Some(s) && s != card {
+            t.frame = s
+        } else if new_card {
+            t.frame = theme_over(card, ui.Color.srgb(0, 0, 0, 1.0), if t.dark { 0.22 } else { 0.07 })
+        }
+    }
+    if new_card && !theme_has(pairs, "popup") && !theme_has(pairs, "editorWidget.background") && !theme_has(pairs, "quickInput.background") && !theme_has(pairs, "menu.background") {
+        t.popup = if t.dark { theme_over(card, ink, 0.05) } else { ui.Color.srgb(255, 255, 255, 1.0) }
+    }
+    if theme_has(pairs, "editor.foreground") || new_card {
+        if !theme_has(pairs, "textMuted") && !theme_has(pairs, "descriptionForeground") { t.text_muted = theme_over(card, t.editor_foreground, 0.66) }
+        if !theme_has(pairs, "textDim") { t.text_dim = theme_over(card, t.editor_foreground, 0.42) }
+    }
+    if (theme_has(pairs, "focusBorder") || theme_has(pairs, "accent")) && !theme_has(pairs, "accentFill") && !theme_has(pairs, "button.background") { t.accent_fill = t.accent }
+    theme_derive(mut t)
+    for p in pairs {
+        if p.0 == "sideBar.background" { continue }
+        let _ = t.set_color(p.0, p.1)
+        if p.0 == "editor.foreground" { t.tones[0].color = p.1 }
+        if p.0 == "editorWhitespace.foreground" { t.tones[1].color = p.1 }
+    }
+}
+
+/// One VS Code `tokenColors` array entry: `{"scope": "a, b" | ["a", "b"], "settings": {...}}`.
+priv fn theme_apply_rule(mut t: Theme, mut best: Vec<u64>, rule: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(settings) = rule.opt_field("settings")? else { return }
+    let .Some(tone) = theme_tone_style(settings, t)? else { return }
+    let scopes: Vec<str> = []
+    if rule.opt_field("scope")? is .Some(sc) {
+        if sc.kind()? is .Array {
+            let a = sc
+            while a.next_elem()? is .Some(e) { scopes.push(e.as_str()?) }
+        } else {
+            for part in sc.as_str()?.split(",") { scopes.push(part.trim()) }
+        }
+    } else {
+        // A scope-less rule sets the default foreground.
+        theme_set_tone(mut t, mut best, 0, 1, tone)
+        return
+    }
+    for s in scopes { theme_apply_scope(mut t, mut best, s, tone) }
+}
+
+/// A `"#hex"` string or `{"foreground": "#hex", "fontStyle": "bold italic"}` object.
+priv fn theme_tone_style(v: std.json.Cursor, t: Theme) -> Option<ThemeTone> fails { std.json.Bad } {
+    if v.kind()? is .Str {
+        let .Some(c) = theme_parse_color(v.as_str()?) else { return .None }
+        return .Some(ThemeTone { color: c })
+    }
+    if !(v.kind()? is .Object) { return .None }
+    let style = v.str_or("fontStyle", "")?
+    let fg = v.opt_str("foreground")?
+    let color = match fg {
+        .Some(s) => theme_parse_color(s) ?? t.editor_foreground,
+        .None => if style.is_empty() { return .None } else { t.editor_foreground },
+    }
+    .Some(ThemeTone { color, bold: style.contains("bold"), italic: style.contains("italic") })
+}
+
+/// The tone index for a `tokenColors` shorthand name (`"keyword"`, `"string"`, ...).
+priv fn theme_tone_named(name: str) -> Option<u64> {
+    for i in 0..THEME_TONE_NAMES.len() {
+        if THEME_TONE_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies `tone` for a TextMate scope selector (`"entity.name.function"`); for a descendant
+/// selector (`"source.js keyword"`) only the last word counts.
+priv fn theme_apply_scope(mut t: Theme, mut best: Vec<u64>, selector: str, tone: ThemeTone) {
+    let sel = selector.trim()
+    if sel.is_empty() { return }
+    let words = std.text.split_whitespace(sel)
+    let scope: str = if words.len() > 0 { words[words.len() - 1].clone() } else { sel.clone() }
+    for entry in THEME_TONE_SCOPES {
+        let canon = entry.0
+        let hit = canon == scope || (canon.len() > scope.len() && canon.starts_with(scope) && canon.byte(scope.len()) == '.')
+        if hit { theme_set_tone(mut t, mut best, entry.1, scope.len() + 1, tone) }
+    }
+}
+
+priv fn theme_set_tone(mut t: Theme, mut best: Vec<u64>, ix: u64, score: u64, tone: ThemeTone) {
+    if ix >= t.tones.len() || score < best[ix] { return }
+    best[ix] = score
+    t.tones[ix] = tone
+}
+
+/// Reads and parses one theme file (`base` as for `theme_parse_json`, default `Theme.dark()`).
+pub fn theme_load_file(path: str) -> ThemeFile needs { std.sys.Fs } fails { ThemeError } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(src) = text else { fail ThemeError { message: "$path: cannot read theme file" } }
+    let parsed: Result<Theme, ThemeError> = try theme_parse_json(src, Theme.dark())
+    let theme = match parsed {
+        .Ok(t) => t,
+        .Err(e) => fail ThemeError { message: "$path: ${e.message}" },
+    }
+    let stem = std.path.file_name(path) ?? path.clone()
+    let fallback = if stem.ends_with(".json") { stem[0..stem.len() - 5].clone() } else { stem }
+    let name = if theme.name == "dark" || theme.name == "light" { fallback } else { theme.name.clone() }
+    ThemeFile { name, path: path.clone(), theme }
+}
+
+/// Every `*.json` theme in `dir`, sorted by file name; a missing folder is an empty set.
+pub fn theme_load_dir(dir: str) -> ThemeSet needs { std.sys.Fs } {
+    let set = ThemeSet {}
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") && !(e.kind is std.sys.FileKind.Dir) { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => project_natural_cmp(a, b) }
+    for n in names {
+        match try theme_load_file(std.path.join(dir, n)) {
+            .Ok(f) => set.themes.push(f),
+            .Err(e) => set.errors.push(e.message),
+        }
+    }
+    set
+}
+
+// ---------------------------------------------------------------------------------------------
+// Color utilities
+// ---------------------------------------------------------------------------------------------
+
+priv fn theme_from_packed(rgba: u32) -> ui.Color {
+    let a = (rgba & 255).to_f32() / 255.0
+    ui.Color.srgb((rgba >> 24).to_u8(), ((rgba >> 16) & 255).to_u8(), ((rgba >> 8) & 255).to_u8(), a)
+}
+
+/// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()` and `hsl()`/`hsla()`
+/// (surrounding whitespace allowed).
+pub fn theme_parse_color(text: str) -> Option<ui.Color> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    if s.byte(0) == '#' { return color.parse_hex(s).map { move p => theme_from_packed(p) } }
+    let lower = std.text.ascii_lower_str(s)
+    if lower.starts_with("rgb") { return color.parse_rgb(s).map { move p => theme_from_packed(p) } }
+    if lower.starts_with("hsl") { return theme_parse_hsl(lower) }
+    .None
+}
+
+priv fn theme_parse_hsl(s: str) -> Option<ui.Color> {
+    let open = std.text.find(s, "(") ?? s.len()
+    if !s.ends_with(")") || open >= s.len() { return .None }
+    let head: view str = s[0..open]
+    if head != "hsl" && head != "hsla" { return .None }
+    let body: str = s[open + 1..s.len() - 1].clone()
+    let no_commas: str = body.replace(",", " ")
+    let inner: str = no_commas.replace("/", " ")
+    let parts = std.text.split_whitespace(inner)
+    if parts.len() < 3 || parts.len() > 4 { return .None }
+    let .Some(h) = theme_parse_number(parts[0].replace("deg", ""), 1.0) else { return .None }
+    let .Some(sat) = theme_parse_number(parts[1], 100.0) else { return .None }
+    let .Some(light) = theme_parse_number(parts[2], 100.0) else { return .None }
+    let a: f64 = 1.0
+    if parts.len() == 4 {
+        let .Some(av) = theme_parse_number(parts[3], 1.0) else { return .None }
+        a = av
+    }
+    let sat01 = std.num.clamp(sat, 0.0, 1.0)
+    let l01 = std.num.clamp(light, 0.0, 1.0)
+    // HSL -> HSV, then the shared HSV conversion.
+    let v = l01 + sat01 * std.num.min(l01, 1.0 - l01)
+    let sv = if v <= 0.0 { 0.0 } else { 2.0 * (1.0 - l01 / v) }
+    .Some(ThemeHsv { h: h.to_f32(), s: sv.to_f32(), v: v.to_f32(), a: std.num.clamp(a, 0.0, 1.0).to_f32() }.to_color())
+}
+
+/// A number with an optional `%` suffix: `50%` is `0.5`, a plain number is divided by
+/// `plain_scale`.
+priv fn theme_parse_number(text: str, plain_scale: f64) -> Option<f64> {
+    if text.ends_with("%") {
+        let .Some(v) = (try std.num.parse_f64(text[0..text.len() - 1].clone())).ok() else { return .None }
+        return .Some(v / 100.0)
+    }
+    let .Some(v) = (try std.num.parse_f64(text)).ok() else { return .None }
+    .Some(v / plain_scale)
+}
+
+priv fn theme_hex2(mut out: str, v: u8) {
+    let digits: str = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15).to_u64()
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+priv fn theme_alpha_u8(a: f32) -> u8 { (std.num.clamp(a, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// `#rrggbb`, or `#rrggbbaa` when the color is not opaque.
+pub fn theme_format_hex(c: ui.Color) -> str {
+    let out: str = "#"
+    theme_hex2(mut out, ui.linear_to_srgb_u8(c.r))
+    theme_hex2(mut out, ui.linear_to_srgb_u8(c.g))
+    theme_hex2(mut out, ui.linear_to_srgb_u8(c.b))
+    if c.a < 1.0 { theme_hex2(mut out, theme_alpha_u8(c.a)) }
+    out
+}
+
+/// `rgb(r, g, b)`, or `rgba(r, g, b, a)` when the color is not opaque.
+pub fn theme_format_rgb(c: ui.Color) -> str {
+    let r = ui.linear_to_srgb_u8(c.r)
+    let g = ui.linear_to_srgb_u8(c.g)
+    let b = ui.linear_to_srgb_u8(c.b)
+    if c.a < 1.0 {
+        let a100 = (std.num.clamp(c.a, 0.0, 1.0) * 100.0 + 0.5).to_u64()
+        let frac = if a100 % 10 == 0 { "${a100 / 10}" } else if a100 < 10 { "0$a100" } else { "$a100" }
+        return "rgba($r, $g, $b, 0.$frac)"
+    }
+    "rgb($r, $g, $b)"
+}
+
+/// `hsl(h, s%, l%)`, or `hsla(h, s%, l%, a)` when the color is not opaque (rounded).
+pub fn theme_format_hsl(c: ui.Color) -> str {
+    let hsv = ThemeHsv.from_color(c)
+    let l = hsv.v * (1.0 - hsv.s / 2.0)
+    let sl = if l <= 0.0 || l >= 1.0 { 0.0 } else { (hsv.v - l) / std.num.min(l, 1.0 - l) }
+    let h = (hsv.h + 0.5).to_u64() % 360
+    let s100 = (sl * 100.0 + 0.5).to_u64()
+    let l100 = (l * 100.0 + 0.5).to_u64()
+    if c.a < 1.0 {
+        let a100 = (std.num.clamp(c.a, 0.0, 1.0) * 100.0 + 0.5).to_u64()
+        return "hsla($h, $s100%, $l100%, ${a100.to_f64() / 100.0})"
+    }
+    "hsl($h, $s100%, $l100%)"
+}
+
+/// The HSV form of `c` (gamma-encoded sRGB components).
+pub fn ThemeHsv.from_color(c: ui.Color) -> ThemeHsv {
+    let r = ui.linear_to_srgb_u8(c.r).to_f32() / 255.0
+    let g = ui.linear_to_srgb_u8(c.g).to_f32() / 255.0
+    let b = ui.linear_to_srgb_u8(c.b).to_f32() / 255.0
+    let mx = std.f32.max(r, std.f32.max(g, b))
+    let mn = std.f32.min(r, std.f32.min(g, b))
+    let d = mx - mn
+    let h: f32 = if d <= 0.0 {
+        0.0
+    } else if mx == r {
+        60.0 * std.f32.rem_euclid((g - b) / d, 6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    }
+    let s: f32 = if mx <= 0.0 { 0.0 } else { d / mx }
+    ThemeHsv { h, s, v: mx, a: c.a }
+}
+
+/// The color for `hsv` (hue wraps; saturation, value and alpha clamp to `0..1`).
+pub fn ThemeHsv.to_color(hsv: ThemeHsv) -> ui.Color {
+    let h = std.f32.rem_euclid(hsv.h, 360.0) / 60.0
+    let s = std.num.clamp(hsv.s, 0.0, 1.0)
+    let v = std.num.clamp(hsv.v, 0.0, 1.0)
+    let c = v * s
+    let x = c * (1.0 - std.f32.abs(std.f32.rem_euclid(h, 2.0) - 1.0))
+    let m = v - c
+    let sector = std.f32.floor(h).to_u64()
+    let (r, g, b): (f32, f32, f32) = match sector {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    }
+    ui.Color.srgb(theme_unit_u8(r + m), theme_unit_u8(g + m), theme_unit_u8(b + m), std.num.clamp(hsv.a, 0.0, 1.0))
+}
+
+priv fn theme_unit_u8(v: f32) -> u8 { (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+priv fn theme_is_ident(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn theme_is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Color literals in one source line as `(start, end, color)` byte spans: `#rgb[a]`,
+/// `#rrggbb[aa]` (not inside a word, not followed by a word character), and
+/// `rgb()`/`rgba()`/`hsl()`/`hsla()` calls.
+pub fn theme_find_color_literals(line: str) -> Vec<(u64, u64, ui.Color)> {
+    let out: Vec<(u64, u64, ui.Color)> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        let boundary = i == 0 || !(theme_is_ident(line.byte(i - 1)) || line.byte(i - 1) == '&')
+        if c == '#' && boundary {
+            let k = i + 1
+            while k < n && theme_is_hex(line.byte(k)) { k += 1 }
+            let digits = k - i - 1
+            let ok_len = digits == 3 || digits == 4 || digits == 6 || digits == 8
+            if ok_len && (k == n || !theme_is_ident(line.byte(k))) {
+                if theme_parse_color(line[i..k].clone()) is .Some(col) {
+                    out.push((i, k, col))
+                    i = k
+                    continue
+                }
+            }
+        } else if boundary && (c == 'r' || c == 'R' || c == 'h' || c == 'H') {
+            let short = i + 4 <= n && (std.bytes.eq_ignore_ascii_case(line, i, i + 4, "rgb(") || std.bytes.eq_ignore_ascii_case(line, i, i + 4, "hsl("))
+            let long = i + 5 <= n && (std.bytes.eq_ignore_ascii_case(line, i, i + 5, "rgba(") || std.bytes.eq_ignore_ascii_case(line, i, i + 5, "hsla("))
+            if short || long {
+                let limit = std.num.min(n, i + 64)
+                let close = std.text.find_byte_in(line, i, limit, ')')
+                if close < limit {
+                    if theme_parse_color(line[i..close + 1].clone()) is .Some(col) {
+                        out.push((i, close + 1, col))
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn theme_has(pairs: [(str, ui.Color)], key: str) -> bool {
+    for p in pairs {
+        if p.0 == key { return true }
+    }
+    false
+}

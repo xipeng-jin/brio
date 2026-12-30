@@ -1,0 +1,332 @@
+namespace brio
+
+priv fn preview_ui_test_pieces(words: [str], spaces: u64) -> Vec<PreviewUiPiece> {
+    let out: Vec<PreviewUiPiece> = []
+    for w in words {
+        out.push(PreviewUiPiece { core: w.clone(), spaces, style: 0, width: w.len().to_f32() * 10.0 })
+    }
+    out
+}
+
+/// Every word of every flow in `lay`, measured as 7 points per byte.
+priv fn preview_ui_test_measure_all(lay: PreviewUiLayout, mut m: PreviewUiMetrics) {
+    for f in lay.flows {
+        for s in f.styles { m.insert(s, " ", 4.0) }
+        for p in f.pieces { m.insert(f.styles[p.style], p.core, p.core.len().to_f32() * 7.0) }
+    }
+}
+
+priv fn preview_ui_test_doc(sections: u64) -> str {
+    let s = "# Guide\n\nIntro paragraph with **bold**, *italic* and `code`.\n\n- [ ] first task\n- [x] done task\n\n"
+    for k in 0..sections {
+        s.push("## Section ${k}\n\n")
+        for _ in 0..6u64 { s.push("Some body text that is long enough to wrap across a couple of lines in the page column.\n\n") }
+    }
+    s.push("```rust\nfn main() {}\n```\n")
+    s
+}
+
+/// The first unchecked task item (`task`) or code block of `doc`.
+priv fn preview_ui_test_find(doc: PreviewDoc, task: bool) -> u64 {
+    for i in 0..doc.blocks.len() {
+        if task && doc.blocks[i].kind is .Item { marker: .Task { checked: false } } { return i }
+        if !task && doc.blocks[i].kind is .Code { .. } { return i }
+    }
+    0
+}
+
+test "media kinds come from the extension, case-insensitively" {
+    assert preview_ui_kind_of("/a/b/photo.PNG") == .Some(PreviewUiKind.Image)
+    assert preview_ui_kind_of("x.jpeg") == .Some(PreviewUiKind.Image)
+    assert preview_ui_kind_of("logo.svg") == .Some(PreviewUiKind.Svg)
+    assert preview_ui_kind_of("paper.pdf") == .Some(PreviewUiKind.Pdf)
+    assert preview_ui_kind_of("notes.md") == .None
+    assert preview_ui_kind_of("Makefile") == .None
+}
+
+test "words split on whitespace and collapse runs of spaces" {
+    let out: Vec<PreviewUiPiece> = []
+    preview_ui_split_words("hello   big\nworld ", 0, false, mut out)
+    assert out.len() == 3
+    assert out[0].core == "hello"
+    assert out[0].spaces == 1
+    assert out[1].core == "big"
+    assert out[2].core == "world"
+    assert out[2].spaces == 1
+}
+
+test "leading whitespace attaches to the previous word of the same style" {
+    let out: Vec<PreviewUiPiece> = []
+    preview_ui_split_words("one", 0, false, mut out)
+    preview_ui_split_words(" two", 0, false, mut out)
+    assert out.len() == 2
+    assert out[0].spaces == 1
+    assert out[1].core == "two"
+}
+
+test "leading whitespace after another style stays in the new style" {
+    let out: Vec<PreviewUiPiece> = []
+    preview_ui_split_words("code", 0, true, mut out)
+    preview_ui_split_words(" tail", 1, false, mut out)
+    assert out.len() == 3
+    assert out[0].spaces == 0
+    assert out[1].core == ""
+    assert out[1].spaces == 1
+    assert out[1].style == 1
+    assert out[2].core == "tail"
+}
+
+test "code spans keep their inner spaces" {
+    let out: Vec<PreviewUiPiece> = []
+    preview_ui_split_words("a  b", 0, true, mut out)
+    assert out[0].spaces == 2
+}
+
+test "packing breaks lines when the next word does not fit" {
+    let pieces = preview_ui_test_pieces(["aaaa", "bbbb", "cccc"], 1)
+    let space_w: [f32; 1] = [10.0]
+    let segs = preview_ui_pack(pieces.view_of(), space_w, 95.0)
+    assert segs.len() == 2
+    assert segs[0].line == 0
+    assert segs[0].text == "aaaa bbbb"
+    assert segs[0].width == 90.0
+    assert segs[1].line == 1
+    assert segs[1].text == "cccc"
+}
+
+test "packing never breaks between words glued without a space" {
+    let pieces = preview_ui_test_pieces(["aaaaaaaa", "bbbbbbbb"], 0)
+    let space_w: [f32; 1] = [10.0]
+    let segs = preview_ui_pack(pieces.view_of(), space_w, 100.0)
+    assert segs.len() == 1
+    assert segs[0].text == "aaaaaaaabbbbbbbb"
+}
+
+test "packing keeps style changes as separate segments on one line" {
+    let pieces: Vec<PreviewUiPiece> = []
+    pieces.push(PreviewUiPiece { core: "a", spaces: 1, style: 0, width: 10.0 })
+    pieces.push(PreviewUiPiece { core: "b", spaces: 1, style: 1, width: 10.0 })
+    pieces.push(PreviewUiPiece { core: "c", spaces: 0, style: 0, width: 10.0 })
+    let space_w: [f32; 2] = [5.0, 5.0]
+    let segs = preview_ui_pack(pieces.view_of(), space_w, 1000.0)
+    assert segs.len() == 3
+    assert segs[1].style == 1
+    assert segs[1].text == "b "
+    assert segs[2].line == 0
+}
+
+test "a word wider than the line is cut into slices that fit" {
+    let pieces = preview_ui_test_pieces(["short", "https://example.com/a/very/long/path/that/never/fits"], 1)
+    let space_w: [f32; 1] = [10.0]
+    let segs = preview_ui_pack(pieces.view_of(), space_w, 120.0)
+    assert segs[0].text == "short"
+    assert segs.len() > 3
+    let joined = ""
+    for k in 1..segs.len() {
+        assert segs[k].line == k
+        assert segs[k].width <= 125.0
+        joined.push(segs[k].text)
+    }
+    assert joined == "https://example.com/a/very/long/path/that/never/fits"
+}
+
+test "cutting keeps multi-byte characters whole" {
+    let parts = preview_ui_cut("\u{00E9}\u{00E9}\u{00E9}\u{00E9}", 40.0, 10.0)
+    assert parts.len() == 4
+    for p in parts { assert p == "\u{00E9}" }
+}
+
+test "estimated widths grow with the text and the weight" {
+    let body = PreviewUiStyle { face: FACE_UI, size: 14.0 }
+    let bold = PreviewUiStyle { face: FACE_UI_SEMIBOLD, size: 14.0 }
+    assert preview_ui_estimate(body, "mmmm") > preview_ui_estimate(body, "iiii")
+    assert preview_ui_estimate(bold, "word") > preview_ui_estimate(body, "word")
+    assert preview_ui_estimate(body, "") == 0.0
+}
+
+test "code-face widths come from the cell size without measuring" {
+    let m = PreviewUiMetrics { cell_per_pt: 0.5 }
+    let code = PreviewUiStyle { face: FACE_CODE, size: 10.0, code: true }
+    assert m.width(code, "abcd") == .Some(20.0)
+    let body = PreviewUiStyle { face: FACE_UI, size: 14.0 }
+    assert m.width(body, "abcd") == .None
+    m.insert(body, "abcd", 31.0)
+    assert m.width(body, "abcd") == .Some(31.0)
+    assert m.count == 1
+}
+
+test "runs map to faces: bold, italic, code pills, links and math" {
+    let base = PreviewUiStyle { face: FACE_UI, size: 14.5 }
+    assert preview_ui_run_style(base, PreviewInline { text: "b", bold: true }).face == FACE_UI_SEMIBOLD
+    assert preview_ui_run_style(base, PreviewInline { text: "i", italic: true }).face == FACE_UI_ITALIC
+    let code = preview_ui_run_style(base, PreviewInline { text: "c", code: true })
+    assert code.face == FACE_CODE && code.code && code.size == 13.0
+    let link = preview_ui_run_style(base, PreviewInline { text: "l", link: "https://x" })
+    assert link.link && link.ink == PreviewUiInk.Accent
+    assert preview_ui_run_style(base, PreviewInline { text: "x", math: true }).face == FACE_UI_ITALIC
+    let head = PreviewUiStyle { face: FACE_UI_SEMIBOLD, size: 21.0 }
+    assert preview_ui_run_style(head, PreviewInline { text: "b", bold: true }).face == FACE_UI_BOLD
+}
+
+test "long code blocks and tables split into several list items" {
+    let src = "# Title\n\n```rust\n"
+    for k in 0..100u64 { src.push("let x${k} = ${k};\n") }
+    src.push("```\n\n| a | b |\n|---|---|\n")
+    for k in 0..30u64 { src.push("| ${k} | cell |\n") }
+    let doc = preview_markdown(src)
+    let lay = preview_ui_layout_prep(doc, LangTable.builtin())
+    let code_items = lay.items.filter { it => it.kind is .Code { .. } }
+    assert code_items.len() == 3
+    assert code_items[0].kind == PreviewUiItemKind.Code { code: 0, first: 0, end: 40 }
+    assert code_items[2].kind == PreviewUiItemKind.Code { code: 0, first: 80, end: 100 }
+    let table_items = lay.items.filter { it => it.kind is .Table { .. } }
+    assert table_items.len() == 2
+    assert lay.codes[0].lines == 100
+    assert lay.codes[0].runs.len() > 100
+}
+
+test "packing a layout estimates unmeasured words, then is exact once they are measured" {
+    let doc = preview_markdown(preview_ui_test_doc(3))
+    let lay = preview_ui_layout_prep(doc, LangTable.builtin())
+    let m = PreviewUiMetrics {}
+    assert !preview_ui_layout_pack(mut lay, doc, m, 600.0)
+    assert lay.width == 600.0
+    for it in lay.items { assert it.height > 0.0 }
+    assert lay.items[0].top == PREVIEW_UI_PAD_TOP
+    preview_ui_test_measure_all(lay, mut m)
+    assert preview_ui_layout_pack(mut lay, doc, m, 600.0)
+    // Narrower pages wrap into more lines.
+    let tall: f32 = 0.0
+    for it in lay.items { tall += it.total() }
+    let _ = preview_ui_layout_pack(mut lay, doc, m, 300.0)
+    let taller: f32 = 0.0
+    for it in lay.items { taller += it.total() }
+    assert taller > tall
+}
+
+test "tables shrink their columns to the page and wrap cells" {
+    let doc = preview_markdown("| name | description |\n|---|---|\n| a | ${std.text.repeat("word ", 60)} |\n")
+    let lay = preview_ui_layout_prep(doc, LangTable.builtin())
+    let m = PreviewUiMetrics {}
+    let _ = preview_ui_layout_pack(mut lay, doc, m, 400.0)
+    let tb = lay.tables[0]
+    let total: f32 = 0.0
+    for w in tb.widths { total += w }
+    assert total <= 400.0
+    assert tb.row_h[1] > tb.row_h[0]
+}
+
+test "the task box is found after the list marker" {
+    assert preview_ui_task_box("- [ ] todo") == .Some(3)
+    assert preview_ui_task_box("  * [x] done") == .Some(5)
+    assert preview_ui_task_box("> - [X] quoted") == .Some(5)
+    assert preview_ui_task_box("- plain item") == .None
+}
+
+test "pictures fit the column without upscaling" {
+    assert preview_ui_fit(200.0, 100.0, 400.0) == (200.0, 100.0)
+    assert preview_ui_fit(800.0, 400.0, 400.0) == (400.0, 200.0)
+    assert preview_ui_fit(0.0, 10.0, 400.0) == (0.0, 0.0)
+}
+
+test "a fresh preview state has no tabs to prune" {
+    let p = PreviewUi.new()
+    assert p.lives.len() == 0
+    assert preview_ui_live_ix(p, 1) == .None
+    assert preview_ui_file_ix(p, "/x.png") == .None
+}
+
+// ---- state transitions over a real App ----------------------------------------------------------
+
+test "document images: remote and outside paths are never read, local ones are size-capped files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "img"))?
+        let md = "# Pics\n\n![remote](https://example.com/a.png)\n\n![outside](/etc/hostname)\n\n![folder](img)\n\n![missing](img/none.png)\n"
+        std.sys.write_text(std.path.join(root, "doc.md"), md)?
+        let app = App.open(root)
+        let _ = app_open_path(mut app, std.path.join(root, "doc.md"))
+        let .Some(bi) = app.active_buf() else { assert false; return }
+        preview_ui_open_live(mut app, bi)
+        assert app.preview.lives.len() == 1
+        let live = app.preview.lives[0]
+        assert live.refs.len() == 4
+        assert live.refs[0] is .Remote { .. }
+        assert live.refs[1] is .Refused { .. }
+        assert live.refs[2] is .Local { .. }
+        // Only the two local paths are queued for loading.
+        assert app.preview.pics.len() == 2
+        preview_ui_tick(mut app)
+        for p in app.preview.pics {
+            assert p.done
+            assert !p.error.is_empty()
+        }
+    }
+}
+
+test "outline jumps scroll the list to the heading and toggling a task edits the source" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let path = std.path.join(root, "guide.md")
+        std.sys.write_text(path, preview_ui_test_doc(12))?
+        let app = App.open(root)
+        app.win_w = 1400.0
+        app.win_h = 900.0
+        let _ = app_open_path(mut app, path)
+        let .Some(bi) = app.active_buf() else { assert false; return }
+        preview_ui_open_live(mut app, bi)
+        let buf = app.bufs[bi].id
+        let cmds = ui.Cmds.new<Msg>()
+        assert app.preview.lives[0].built
+        assert app.preview.lives[0].list.offset() == 0
+        let last = app.preview.lives[0].doc.outline.len() - 2
+        let target = app.preview.lives[0].doc.outline[last].block_ix
+        preview_ui_on(mut app, PreviewMsg.Outline { buf, block: target }, mut cmds)
+        assert app.preview.lives[0].list.offset() > 0
+        assert preview_ui_top_block(app.preview.lives[0]) == target
+        assert preview_ui_active_heading(app.preview.lives[0]) == .Some(last)
+        // Scrolling by wheel moves on and drops the outline focus.
+        preview_ui_on(mut app, PreviewMsg.Scroll { buf, dy: -40.0, view_h: 700.0 }, mut cmds)
+        assert app.preview.lives[0].focus == .None
+        assert app.preview.lives[0].view_h == 700.0
+        // A re-layout at another width keeps the same block at the top.
+        let before = preview_ui_top_block(app.preview.lives[0])
+        preview_ui_on(mut app, PreviewMsg.SetOutline { buf, show: false }, mut cmds)
+        assert preview_ui_top_block(app.preview.lives[0]) == before
+        // Task boxes flip in the source.
+        let task = preview_ui_test_find(app.preview.lives[0].doc, true)
+        let code = preview_ui_test_find(app.preview.lives[0].doc, false)
+        preview_ui_on(mut app, PreviewMsg.ToggleTask { buf, block: task }, mut cmds)
+        assert app.bufs[bi].doc.to_text().contains("- [x] first task")
+        // Code blocks copy to the clipboard.
+        preview_ui_on(mut app, PreviewMsg.CopyCode { buf, block: code }, mut cmds)
+        assert app.host.clipboard_write == .Some("fn main() {}")
+    }
+}
+
+test "a preview tab draws headlessly in a split" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let path = std.path.join(root, "guide.md")
+        let md = preview_ui_test_doc(4)
+        md.push("\n| a | b |\n|---|:-:|\n| 1 | two |\n\n> quoted **text**\n\n$$\nx^2 + y^2\n$$\n\n---\n\n![remote](https://e.com/x.png)\n")
+        std.sys.write_text(path, md)?
+        let app = App.open(root)
+        app.win_w = 1400.0
+        app.win_h = 900.0
+        let _ = app_open_path(mut app, path)
+        let .Some(bi) = app.active_buf() else { assert false; return }
+        preview_ui_open_live(mut app, bi)
+        preview_ui_tick(mut app)
+        let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        assert w.node_count() > 100
+    }
+}

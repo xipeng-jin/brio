@@ -1,0 +1,473 @@
+/// Integration tests that run the real `git` CLI in throwaway repositories under a temp dir,
+/// with global and system config shut out.
+namespace brio
+
+/// A repo at `dir` whose git children see only an isolated environment rooted at `root`.
+priv fn git_test_repo(root: str, dir: str) -> GitRepo needs { std.sys.Env } {
+    let path: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let env: Vec<str> = [
+        "PATH=$path",
+        "HOME=$root",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CEILING_DIRECTORIES=$root",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_AUTHOR_NAME=t",
+        "GIT_AUTHOR_EMAIL=t@t",
+        "GIT_COMMITTER_NAME=t",
+        "GIT_COMMITTER_EMAIL=t@t",
+    ]
+    GitRepo { root: dir.clone(), env: .Some(env) }
+}
+
+/// `n` lines `line K`, with lines `a` and `b` (1-based; `0` for none) replaced.
+priv fn git_test_lines(n: u64, a: u64, b: u64) -> str {
+    let s: str = ""
+    for k in 1..=n {
+        if k == a || k == b {
+            s.push("LINE $k changed\n")
+        } else {
+            s.push("line $k\n")
+        }
+    }
+    s
+}
+
+/// Initializes a repo in `root/repo` with `a.txt` (20 lines) committed as `first`.
+priv fn git_test_init(root: str) -> GitRepo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, GitError } {
+    let dir: str = std.path.join(root, "repo")
+    std.sys.Fs.make_dir_all(dir)?
+    let repo: GitRepo = git_test_repo(root, dir)
+    let _ = git_run(repo, ["init", "-q", "-b", "main"])?
+    std.sys.write_text(std.path.join(dir, "a.txt"), git_test_lines(20, 0, 0))?
+    let _ = git_commit(repo, "first", ["a.txt"], false)?
+    repo
+}
+
+test "a temp repo stages one hunk, commits it, and logs it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 2, 18))?
+        let st: GitStatus = git_status(repo)?
+        assert st.branch == Option.Some("main")
+        assert st.entries.len() == 1
+        assert st.entries[0].worktree_state == GitChange.Modified
+        let unstaged: Vec<GitFileDiff> = git_diff(repo, .Unstaged, [], 3)?
+        assert unstaged.len() == 1
+        assert unstaged[0].hunks.len() == 2
+        git_apply_hunk(repo, unstaged[0], 0, [], .Stage)?
+        let staged: Vec<GitFileDiff> = git_diff(repo, .Staged, [], 3)?
+        assert staged.len() == 1
+        assert staged[0].hunks.len() == 1
+        assert staged[0].hunks[0].lines.contains(GitDiffLine { kind: .Add, new_no: .Some(2), text: "LINE 2 changed" })
+        let rest: Vec<GitFileDiff> = git_diff(repo, .Unstaged, [], 3)?
+        assert rest[0].hunks.len() == 1
+        let second: str = git_commit(repo, "second", [], false)?
+        let log: Vec<GitCommit> = git_log(repo, 10)?
+        assert log.len() == 2
+        assert log[0].hash == second
+        assert log[0].subject == "second"
+        assert log[0].parents == [log[1].hash.clone()]
+        assert log[0].refs == [GitRefLabel { name: "main", kind: .Head }]
+        assert git_graph_layout(log).len() == 2
+    }
+}
+
+test "selected lines stage and unstage through git apply" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 2, 3))?
+        let d: Vec<GitFileDiff> = git_diff(repo, .Unstaged, [], 3)?
+        // Lines: ctx 1, -2, -3, +2, +3, ctx 4..6; stage only the line-2 replacement.
+        git_apply_hunk(repo, d[0], 0, [1, 3], .Stage)?
+        let staged: Vec<GitFileDiff> = git_diff(repo, .Staged, [], 0)?
+        git_apply_hunk(repo, staged[0], 0, [], .Unstage)?
+        assert git_diff(repo, .Staged, [], 3)?.is_empty()
+        let back: Vec<GitFileDiff> = git_diff(repo, .Unstaged, [], 3)?
+        git_apply_hunk(repo, back[0], 0, [], .Discard)?
+        assert git_status(repo)?.entries.is_empty()
+    }
+}
+
+test "uncommitted changes include untracked files and checkbox commits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 5, 0))?
+        std.sys.write_text(std.path.join(repo.root, "new file.txt"), "hello\nworld\n")?
+        std.sys.write_text(std.path.join(repo.root, "other.txt"), "x\n")?
+        git_stage(repo, ["other.txt"])?
+        let u: GitUncommitted = git_uncommitted(repo, 3)?
+        assert u.staged.len() == 1
+        assert u.unstaged.len() == 1
+        assert u.untracked.len() == 1
+        assert u.untracked[0].new_path == "new file.txt"
+        assert u.untracked[0].hunks[0].lines.len() == 2
+        let _ = git_commit(repo, "only the new file", ["new file.txt"], false)?
+        let st: GitStatus = git_status(repo)?
+        assert st.group(.Staged).len() == 1
+        assert st.entries[st.group(.Staged)[0]].path == "other.txt"
+        assert st.group(.Changes).len() == 1
+        assert st.group(.Untracked).is_empty()
+        let changed: Vec<GitNameStatus> = git_changed_files(repo, "HEAD~1")?
+        assert changed.len() == 3
+    }
+}
+
+test "blame of an unsaved buffer marks edited lines uncommitted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let b: GitBlame = git_blame(repo, "a.txt", .Some(git_test_lines(20, 7, 0)))?
+        assert b.lines.len() == 20
+        assert b.commits.len() == 2
+        assert (b.commit_of(6) ?? b.commits[0]).uncommitted
+        assert (b.commit_of(0) ?? b.commits[1]).summary == "first"
+        let base: str = git_base_text(repo, "a.txt", .Head) ?? ""
+        assert git_marks_between(base, git_test_lines(20, 7, 0)) == [GitLineMark { line: 7, kind: .Modified }]
+        assert git_base_text(repo, "missing.txt", .Index).is_none()
+    }
+}
+
+test "worktrees are added, listed and removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let wt: str = std.path.join(root, "wt")
+        git_worktree_add(repo, wt, "feature", true)?
+        let list: Vec<GitWorktree> = git_worktrees(repo)?
+        assert list.len() == 2
+        assert list[1].branch == Option.Some("feature")
+        let branches: Vec<GitBranch> = git_branches(repo)?
+        assert branches.len() == 2
+        git_worktree_remove(repo, wt, false)?
+        assert git_worktrees(repo)?.len() == 1
+    }
+}
+
+test "repository discovery finds nested repos and skips vendored trees" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let proj: str = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let _ = git_run(git_test_repo(root, proj), ["init", "-q"])?
+        std.sys.Fs.make_dir_all(std.path.join(root, "proj/libs/sub/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "proj/node_modules/dep/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "proj/deep/a/b/c/.git"))?
+        let found: Vec<str> = git_discover_repos(std.path.join(root, "proj/libs"), 1)
+        assert found.len() == 2
+        assert found[0] == proj
+        assert found[1] == std.path.join(root, "proj/libs/sub")
+        let all: Vec<str> = git_discover_repos(std.path.join(root, "proj"), 2)
+        assert all.contains(std.path.join(root, "proj/libs/sub"))
+        assert !all.contains(std.path.join(root, "proj/node_modules/dep"))
+        assert !all.contains(std.path.join(root, "proj/deep/a/b/c"))
+    }
+}
+
+/// The index text of `path`, or `""`.
+priv fn git_test_index(repo: GitRepo, path: str) -> str needs { std.sys.Process } {
+    git_base_text(repo, path, .Index) ?? ""
+}
+
+test "partial staging around a missing final newline stages exact text" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let f: str = std.path.join(repo.root, "f")
+        std.sys.write_text(f, "x\na")?
+        let _ = git_commit(repo, "f", ["f"], false)?
+        std.sys.write_text(f, "x\nb\nc")?
+        let d: Vec<GitFileDiff> = git_diff(repo, .Unstaged, ["f"], 3)?
+        // Lines: ctx x, -a (no newline), +b, +c (no newline); stage only `+b`.
+        git_apply_hunk(repo, d[0], 0, [2], .Stage)?
+        assert git_test_index(repo, "f") == "x\na\nb\n"
+        git_stage(repo, ["f"])?
+        let staged: Vec<GitFileDiff> = git_diff(repo, .Staged, ["f"], 3)?
+        // Unstage only the deletion of `a`: the index keeps `b` and `c` and gets `a` back.
+        git_apply_hunk(repo, staged[0], 0, [1], .Unstage)?
+        assert git_test_index(repo, "f") == "x\na\nb\nc"
+    }
+}
+
+test "unstaging one hunk of a staged rename keeps the rename" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let _ = git_run(repo, ["mv", "a.txt", "b.txt"])?
+        std.sys.write_text(std.path.join(repo.root, "b.txt"), git_test_lines(20, 2, 18))?
+        git_stage(repo, ["b.txt"])?
+        let staged: Vec<GitFileDiff> = git_diff(repo, .Staged, [], 3)?
+        assert staged.len() == 1
+        assert staged[0].status == GitChange.Renamed
+        assert staged[0].hunks.len() == 2
+        git_apply_hunk(repo, staged[0], 0, [], .Unstage)?
+        let st: GitStatus = git_status(repo)?
+        assert st.entries.len() == 1
+        assert st.entries[0].path == "b.txt"
+        assert st.entries[0].index_state == GitChange.Renamed
+        assert st.entries[0].orig_path == Option.Some("a.txt")
+        let again: Vec<GitFileDiff> = git_diff(repo, .Staged, [], 3)?
+        assert again[0].hunks.len() == 1
+        git_apply_hunk(repo, again[0], 0, [], .Unstage)?
+        assert git_test_index(repo, "b.txt") == git_test_lines(20, 0, 0)
+    }
+}
+
+test "CRLF files stage and discard single lines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let w: str = std.path.join(repo.root, "w.txt")
+        std.sys.write_text(w, "a\r\nb\r\nc\r\nd\r\n")?
+        let _ = git_commit(repo, "crlf", ["w.txt"], false)?
+        std.sys.write_text(w, "a\r\nB\r\nC\r\nd\r\n")?
+        let d: Vec<GitFileDiff> = git_diff(repo, .Unstaged, ["w.txt"], 3)?
+        // Lines: ctx a, -b, -c, +B, +C, ctx d; stage the b -> B replacement only.
+        git_apply_hunk(repo, d[0], 0, [1, 3], .Stage)?
+        assert git_test_index(repo, "w.txt") == "a\r\nB\r\nc\r\nd\r\n"
+        let rest: Vec<GitFileDiff> = git_diff(repo, .Unstaged, ["w.txt"], 3)?
+        git_apply_hunk(repo, rest[0], 0, [], .Discard)?
+        assert std.sys.Fs.read_text(w)? == "a\r\nB\r\nc\r\nd\r\n"
+    }
+}
+
+test "odd file names stay literal through stage, diff, hunk and commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "*"), "star\n")?
+        std.sys.write_text(std.path.join(repo.root, "b.txt"), "b\n")?
+        git_stage(repo, ["*"])?
+        let st: GitStatus = git_status(repo)?
+        assert st.group(.Staged).len() == 1
+        assert st.entries[st.group(.Staged)[0]].path == "*"
+        assert st.group(.Untracked).len() == 1
+        let odd: str = "new\nline é\t.txt"
+        std.sys.write_text(std.path.join(repo.root, odd), "one\ntwo\n")?
+        let st2: GitStatus = git_status(repo)?
+        assert git_ui_has_test_entry(st2, odd)
+        // Stage only the first line of the untracked file through a patch.
+        let u: GitFileDiff = git_untracked_diff(odd, std.sys.Fs.read(std.path.join(repo.root, odd))?)
+        git_apply_hunk(repo, u, 0, [0], .Stage)?
+        assert git_test_index(repo, odd) == "one\n"
+        let staged: Vec<GitFileDiff> = git_diff(repo, .Staged, [odd.clone()], 3)?
+        assert staged.len() == 1
+        assert staged[0].new_path == odd
+        let _ = git_commit(repo, "odd", [odd.clone()], false)?
+        let log: Vec<GitCommit> = git_file_log(repo, odd, 0, 10)?
+        assert log.len() == 1
+        assert log[0].subject == "odd"
+    }
+}
+
+priv fn git_ui_has_test_entry(st: GitStatus, path: str) -> bool {
+    for e in st.entries {
+        if e.path == path {
+            return true
+        }
+    }
+    false
+}
+
+test "branches are created, switched, refused and deleted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        git_branch_create(repo, "feat/one", "", false)?
+        git_switch(repo, "feat/one")?
+        assert git_current_branch(repo) == Option.Some("feat/one")
+        let bad: Result<(), GitError> = try git_switch(repo, "--orphan")
+        assert (bad.err() ?? GitError { kind: .Failed, message: "" }).kind == GitError.Kind.Invalid
+        git_branch_create(repo, "two", "HEAD", true)?
+        assert git_current_branch(repo) == Option.Some("two")
+        git_switch(repo, "main")?
+        git_branch_delete(repo, "two", false)?
+        assert git_branches(repo)?.len() == 2
+    }
+}
+
+test "stashes push, list and pop" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        assert !git_stash_push(repo, "nothing", false)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 3, 0))?
+        std.sys.write_text(std.path.join(repo.root, "u.txt"), "u\n")?
+        assert git_stash_push(repo, "my work", true)?
+        assert git_status(repo)?.entries.is_empty()
+        let s: Vec<GitStash> = git_stashes(repo)?
+        assert s.len() == 1
+        assert s[0].index == 0
+        assert s[0].branch == "main"
+        assert s[0].message == "my work"
+        git_stash_pop(repo, 0)?
+        assert git_status(repo)?.entries.len() == 2
+        assert git_stashes(repo)?.is_empty()
+    }
+}
+
+test "undoing the last commit keeps its changes staged, down to an unborn branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let first: str = git_run(repo, ["rev-parse", "HEAD"])?.trim()
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 4, 0))?
+        let second: str = git_commit(repo, "second\n\nbody", ["a.txt"], false)?
+        let u: GitUndo = git_undo_last_commit(repo)?
+        assert u.hash == second
+        assert u.message == "second\n\nbody"
+        assert git_run(repo, ["rev-parse", "HEAD"])?.trim() == first
+        let st: GitStatus = git_status(repo)?
+        assert st.group(.Staged).len() == 1
+        assert st.head_unpushed()
+        let root_undo: GitUndo = git_undo_last_commit(repo)?
+        assert root_undo.message == "first"
+        let unborn: GitStatus = git_status(repo)?
+        assert unborn.unborn()
+        assert unborn.entries[0].index_state == GitChange.Added
+        assert (try git_undo_last_commit(repo)).is_err()
+    }
+}
+
+test "push publishes, reports, is rejected when behind, and pull catches up" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let remote: str = std.path.join(root, "remote.git")
+        let _ = git_run(git_test_repo(root, root), ["init", "-q", "--bare", "-b", "main", remote.clone()])?
+        let _ = git_run(repo, ["remote", "add", "origin", remote.clone()])?
+        let st: GitStatus = git_status(repo)?
+        let c: GitCmd = git_push_cmd(repo, st.branch, st.upstream, git_remotes(repo)?, false)?
+        assert c.args == ["push", "-u", "origin", "main"]
+        let out: std.sys.Output = git_exec(c)?
+        let r: GitRemoteReport = git_remote_report(.Push, git_exit_code(out.status), out.stdout, out.stderr)
+        assert r.ok
+        assert r.summary == "published main -> main"
+        assert git_upstream(repo) == Option.Some("origin/main")
+        assert git_ahead_behind(repo) == Option.Some((0, 0))
+        // Someone else pushes from a clone.
+        let other: str = std.path.join(root, "other")
+        let _ = git_run(git_test_repo(root, root), ["clone", "-q", remote.clone(), other.clone()])?
+        let them: GitRepo = git_test_repo(root, other)
+        std.sys.write_text(std.path.join(other, "t.txt"), "theirs\n")?
+        let _ = git_commit(them, "theirs", ["t.txt"], false)?
+        let _ = git_push(them)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 9, 0))?
+        let _ = git_commit(repo, "mine", ["a.txt"], false)?
+        let rejected: Result<str, GitError> = try git_push(repo)
+        let e: GitError = rejected.err() ?? GitError { kind: .Invalid, message: "" }
+        assert e.kind == GitError.Kind.Failed
+        assert e.message.starts_with("rejected: the remote has commits you don't have")
+        let fetched: str = git_fetch(repo)?
+        assert fetched.starts_with("1 ref updated")
+        assert git_ahead_behind(repo) == Option.Some((1, 1))
+        let pulled: str = git_pull(repo, true)?
+        assert pulled.starts_with("rebased onto the upstream")
+        assert git_push(repo)?.starts_with("pushed main -> main")
+        assert git_status(repo)?.ahead == 0
+    }
+}
+
+test "a snapshot reads status, branches, worktrees and stashes together" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 1, 0))?
+        let _ = git_stash_push(repo, "s", false)?
+        std.sys.write_text(std.path.join(repo.root, "n.txt"), "n\n")?
+        let s: GitSnapshot = git_snapshot(repo)?
+        assert s.status.branch == Option.Some("main")
+        assert s.status.entries.len() == 1
+        assert s.branches.len() == 1
+        assert s.worktrees.len() == 1
+        assert s.stashes.len() == 1
+    }
+}
+
+test "file history follows renames and a ticked rename commits whole" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 5, 0))?
+        let _ = git_commit(repo, "edit", ["a.txt"], false)?
+        let _ = git_run(repo, ["mv", "a.txt", "c.txt"])?
+        let st: GitStatus = git_status(repo)?
+        let paths: Vec<str> = git_commit_paths(st, ["c.txt"])
+        assert paths == ["c.txt", "a.txt"]
+        let _ = git_commit(repo, "move", paths, false)?
+        assert git_status(repo)?.entries.is_empty()
+        let log: Vec<GitCommit> = git_file_log(repo, "c.txt", 0, 10)?
+        assert log.len() == 3
+        assert log[0].subject == "move"
+        assert log[2].subject == "first"
+        assert git_file_log(repo, "c.txt", 1, 1)?[0].subject == "edit"
+        assert git_log_page(repo, 1, 10)?.len() == 2
+    }
+}
+
+test "blaming a new file's buffer shows every line uncommitted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let b: GitBlame = git_blame(repo, "new.txt", .Some("x\ny\n"))?
+        assert b.lines.len() == 2
+        assert (b.commit_of(1) ?? b.commits[0]).uncommitted
+    }
+}
+
+test "discovery skips symlinked and cache directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let proj: str = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(std.path.join(proj, "libs/sub/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj, ".venv/pkg/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "outside/ext/.git"))?
+        let ln = std.sys.command("ln")
+        std.sys.arg(mut ln, "-s")
+        std.sys.arg(mut ln, std.path.join(root, "outside"))
+        std.sys.arg(mut ln, std.path.join(proj, "linked"))
+        let _ = std.sys.Process.run_status(ln)?
+        assert std.sys.Fs.exists(std.path.join(proj, "linked/ext/.git"))?
+        let found: Vec<str> = git_discover_repos(proj, 3)
+        assert found == [std.path.join(proj, "libs/sub")]
+    }
+}

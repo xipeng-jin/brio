@@ -1,0 +1,840 @@
+namespace brio
+
+/// Half-open range `[start, end)` of runs in `PreviewDoc.inlines`.
+@derive(Copy, Eq, Show)
+pub struct PreviewRange {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// One styled text run. Runs are flat: a block or table cell owns a `PreviewRange` of them.
+/// `link` is the target URL (empty when the run is not a link). `image` is the source of an
+/// inline image (empty otherwise); its `text` is the alt text. Math runs hold rendered Unicode
+/// from `preview_tex_to_text`.
+@derive(Eq, Show)
+pub struct PreviewInline {
+    pub text: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+    pub math: bool = false
+    pub link: str = ""
+    pub image: str = ""
+}
+
+/// A table column's alignment.
+@derive(Copy, Eq, Show)
+pub enum PreviewAlign {
+    Default
+    Left
+    Center
+    Right
+}
+
+/// The marker drawn before a list item.
+@derive(Copy, Eq, Show)
+pub enum PreviewMarker {
+    Bullet
+    Ordered { number: u64 }
+    Task { checked: bool }
+}
+
+/// What a block draws. Text-bearing kinds (`Heading`, `Paragraph`, `Item`) read their runs from
+/// `PreviewBlock.runs`; `Table` indexes `PreviewDoc.tables`.
+@derive(Eq, Show)
+pub enum PreviewBlock.Kind {
+    Heading { level: u64 }
+    Paragraph
+    /// A list item; `runs` hold its first paragraph, and later blocks of the same item follow
+    /// with the same `list_depth`.
+    Item { marker: PreviewMarker }
+    Code { lang: str, text: str }
+    /// Display math: `tex` is the source and `text` its readable Unicode rendering.
+    Math { tex: str, text: str }
+    Mermaid { source: str }
+    Image { src: str, alt: str }
+    Html { raw: str }
+    Table { table: u64 }
+    Rule
+}
+
+/// One top-level render unit. Nesting is flattened: `quote_depth` counts enclosing block quotes
+/// and `list_depth` enclosing lists (an `Item` at depth 1 is a top-level list item).
+/// `source_line` / `end_line` are the 0-based first and last source lines, for scroll sync and
+/// click-to-jump.
+@derive(Eq, Show)
+pub struct PreviewBlock {
+    pub kind: PreviewBlock.Kind
+    pub runs: PreviewRange = PreviewRange {}
+    pub source_line: u64 = 0
+    pub end_line: u64 = 0
+    pub quote_depth: u64 = 0
+    pub list_depth: u64 = 0
+}
+
+/// A table with row-major `cells` (`rows() * columns` ranges into `PreviewDoc.inlines`); row 0 is
+/// the header. Ragged rows are padded with empty ranges.
+@derive(Eq, Show)
+pub struct PreviewTable {
+    pub columns: u64 = 0
+    pub aligns: Vec<PreviewAlign> = []
+    pub cells: Vec<PreviewRange> = []
+}
+
+/// Number of rows including the header.
+pub fn PreviewTable.rows(t: PreviewTable) -> u64 {
+    if t.columns == 0 { 0 } else { t.cells.len() / t.columns }
+}
+
+/// The runs of cell (`row`, `col`), or an empty range when out of bounds.
+pub fn PreviewTable.cell(t: PreviewTable, row: u64, col: u64) -> PreviewRange {
+    if col >= t.columns { return PreviewRange {} }
+    let ix = row * t.columns + col
+    if ix < t.cells.len() { t.cells[ix] } else { PreviewRange {} }
+}
+
+/// One outline entry; `block_ix` indexes `PreviewDoc.blocks`.
+@derive(Eq, Show)
+pub struct PreviewHeading {
+    pub level: u64
+    pub title: str
+    pub block_ix: u64
+    pub source_line: u64
+}
+
+/// A render-ready document model shared by Markdown and LaTeX previews. `images` lists each
+/// referenced image source once, in first-reference order, so the caller can load them.
+@derive(Eq, Show)
+pub struct PreviewDoc {
+    pub blocks: Vec<PreviewBlock> = []
+    pub inlines: Vec<PreviewInline> = []
+    pub tables: Vec<PreviewTable> = []
+    pub outline: Vec<PreviewHeading> = []
+    pub images: Vec<str> = []
+}
+
+/// The runs in `r`, clamped to the arena.
+pub fn PreviewDoc.runs(doc: PreviewDoc, r: PreviewRange) -> [PreviewInline] {
+    let n = doc.inlines.len()
+    let end = if r.end < n { r.end } else { n }
+    let start = if r.start < end { r.start } else { end }
+    doc.inlines.view_of()[start..end]
+}
+
+/// The concatenated text of the runs in `r` (alt text for inline images).
+pub fn PreviewDoc.plain_text(doc: PreviewDoc, r: PreviewRange) -> str {
+    let out: str = ""
+    for run in doc.runs(r) {
+        out.push(run.text)
+    }
+    out
+}
+
+/// Index of the last block whose `source_line` is at or before `line` (0 when none), for
+/// scrolling the preview to the editor's cursor.
+pub fn PreviewDoc.block_at_line(doc: PreviewDoc, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = doc.blocks.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if doc.blocks[mid].source_line <= line { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Style flags for one run while building a document.
+@derive(Copy, Eq)
+priv struct PreviewFlags {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+    pub math: bool = false
+}
+
+/// Appends `text` as a run of the range starting at `from`, merging it into the previous run
+/// when that run belongs to the same range and has the same style.
+priv fn preview_push_run(mut doc: PreviewDoc, from: u64, move text: str, flags: PreviewFlags, link: str) {
+    if text.is_empty() { return }
+    let n = doc.inlines.len()
+    if n > from && !flags.math && preview_run_matches(doc.inlines[n - 1], flags, link) {
+        doc.inlines[n - 1].text.push(text)
+        return
+    }
+    doc.inlines.push(PreviewInline {
+        text,
+        bold: flags.bold,
+        italic: flags.italic,
+        strike: flags.strike,
+        code: flags.code,
+        math: flags.math,
+        link: link.clone(),
+    })
+}
+
+priv fn preview_run_matches(run: PreviewInline, flags: PreviewFlags, link: str) -> bool {
+    run.bold == flags.bold && run.italic == flags.italic && run.strike == flags.strike
+        && run.code == flags.code && !run.math && run.image.is_empty() && run.link == link
+}
+
+/// Records `src` in `doc.images` unless it is already listed.
+priv fn preview_note_image(mut doc: PreviewDoc, src: str) {
+    if !src.is_empty() && !doc.images.contains(src) { doc.images.push(src.clone()) }
+}
+
+/// Builds `doc.outline` from the heading blocks.
+priv fn preview_build_outline(mut doc: PreviewDoc) {
+    doc.outline.clear()
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].kind is .Heading { level } {
+            let runs = doc.blocks[i].runs
+            let source_line = doc.blocks[i].source_line
+            let title = doc.plain_text(runs).trim()
+            doc.outline.push(PreviewHeading { level, title, block_ix: i, source_line })
+        }
+    }
+}
+
+/// Byte offsets where each line of `s` starts (always at least `[0]`).
+priv fn preview_line_starts(s: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(s, at, n, '\n')
+        if nl >= n { break }
+        starts.push(nl + 1)
+        at = nl + 1
+    }
+    starts
+}
+
+/// 0-based line containing byte offset `off`.
+priv fn preview_line_of(starts: [u64], off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= off { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn preview_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn preview_is_blank(s: [u8]) -> bool {
+    for b in s {
+        if !preview_is_space(b) { return false }
+    }
+    true
+}
+
+/// Lowercase ASCII copy of `s` (other bytes kept), for case-insensitive keyword checks.
+priv fn preview_ascii_lower(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in s {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markdown
+// ---------------------------------------------------------------------------------------------
+
+/// Parses GFM Markdown into a render-ready model. Beyond GFM it recognizes `$...$` inline math,
+/// `$$...$$` display-math paragraphs, ```` ```math ```` fences (both become `Math` blocks) and
+/// ```` ```mermaid ```` fences (`Mermaid` blocks). A paragraph holding only one image becomes an
+/// `Image` block. Never fails: malformed input degrades to text.
+pub fn preview_markdown(text: str) -> PreviewDoc {
+    let doc = PreviewDoc {}
+    let lines = preview_line_starts(text)
+    let st = PreviewMdState {}
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        preview_md_batch(mut doc, mut st, batch, mut inlines, lines)
+    }
+    preview_build_outline(mut doc)
+    doc
+}
+
+@derive(Copy)
+priv struct PreviewMdState {
+    priv quote: u64 = 0
+    priv lists: u64 = 0
+    /// The `Item` block created by the previous event, waiting for its lead paragraph.
+    priv item: Option<u64> = .None
+}
+
+/// Per-range inline parsing state.
+priv struct PreviewMdInline {
+    priv from: u64
+    priv bold: u64 = 0
+    priv italic: u64 = 0
+    priv strike: u64 = 0
+    priv links: Vec<str> = []
+    priv image_depth: u64 = 0
+    priv image_src: str = ""
+    priv alt: str = ""
+    /// Image runs and non-blank text runs pushed into this range.
+    priv images: u64 = 0
+    priv texts: u64 = 0
+    /// TeX for each private-use placeholder `U+E000 + k` substituted before parsing.
+    priv maths: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct PreviewMdRuns {
+    priv range: PreviewRange
+    priv images: u64
+    priv texts: u64
+}
+
+/// First placeholder scalar for masked math spans; the private-use area leaves room for 6400.
+priv const PREVIEW_MATH_BASE: u32 = 0xE000
+priv const PREVIEW_MATH_MAX: u64 = 6400
+/// Cells one table may hold (header included); later rows are dropped, so a wide header over
+/// many short rows cannot allocate rows x columns ranges without bound.
+priv const PREVIEW_TABLE_MAX_CELLS: u64 = 65_536
+/// Columns one table may have; extra cells in a row are dropped.
+priv const PREVIEW_TABLE_MAX_COLUMNS: u64 = 256
+
+priv fn preview_md_batch(mut doc: PreviewDoc, mut st: PreviewMdState, batch: md.Batch, mut inlines: md.Inlines, lines: [u64]) {
+    let events = batch.events
+    for i in 0..events.len() {
+        let src = if i < batch.sources.len() { batch.sources[i] } else { md.Span { start: 0, end: 0 } }
+        let line = preview_line_of(lines, src.start)
+        let end_line = if src.end > src.start { preview_line_of(lines, src.end - 1) } else { line }
+        let pending = st.item
+        st.item = .None
+        match events[i] {
+            .Quote { count } => st.quote += count,
+            .EndQuote { count } => st.quote = if count < st.quote { st.quote - count } else { 0 },
+            .Item { kind, position, task } => {
+                if position is .First { .. } { st.lists += 1 }
+                let marker = match task {
+                    .Checked => PreviewMarker.Task { checked: true },
+                    .Unchecked => PreviewMarker.Task { checked: false },
+                    .None => match kind {
+                        .Bullet => PreviewMarker.Bullet,
+                        .Ordered { start } => PreviewMarker.Ordered { number: start },
+                    },
+                }
+                st.item = .Some(doc.blocks.len())
+                preview_md_block(mut doc, st, .Item { marker }, PreviewRange {}, line, end_line)
+            }
+            .EndItem => {}
+            .EndList { count, .. } => st.lists = if count < st.lists { st.lists - count } else { 0 },
+            .Heading { level, text } => {
+                let r = preview_md_inlines(mut doc, mut inlines, text.slice(batch.text), false)
+                preview_md_block(mut doc, st, .Heading { level }, r.range, line, end_line)
+            }
+            .Para { text, .. } => {
+                preview_md_para(mut doc, st, pending, mut inlines, text.slice(batch.text), line, end_line)
+            }
+            .Rule => preview_md_block(mut doc, st, .Rule, PreviewRange {}, line, end_line),
+            .Code { info, text } => {
+                let lang = preview_md_lang(info.slice(batch.text))
+                let body = text.slice(batch.text)
+                let len = if body.len() > 0 && body[body.len() - 1] == '\n' { body.len() - 1 } else { body.len() }
+                let code = std.text.from_utf8_lossy(body[0..len])
+                let lower = preview_ascii_lower(lang)
+                let kind = if lower == "mermaid" {
+                    PreviewBlock.Kind.Mermaid { source: code }
+                } else if lower == "math" || lower == "latex-math" {
+                    let rendered = preview_tex_to_text(code)
+                    PreviewBlock.Kind.Math { tex: code, text: rendered }
+                } else {
+                    PreviewBlock.Kind.Code { lang, text: code }
+                }
+                preview_md_block(mut doc, st, kind, PreviewRange {}, line, end_line)
+            }
+            .Raw { text } => {
+                let body = text.slice(batch.text)
+                let len = if body.len() > 0 && body[body.len() - 1] == '\n' { body.len() - 1 } else { body.len() }
+                let raw = std.text.from_utf8_lossy(body[0..len])
+                preview_md_block(mut doc, st, .Html { raw }, PreviewRange {}, line, end_line)
+            }
+            .Table { text, layout } => {
+                let ix = doc.tables.len()
+                let table = preview_md_table(mut doc, mut inlines, text.slice(batch.text), batch.columns, layout)
+                doc.tables.push(table)
+                preview_md_block(mut doc, st, .Table { table: ix }, PreviewRange {}, line, end_line)
+            }
+        }
+    }
+}
+
+priv fn preview_md_block(mut doc: PreviewDoc, st: PreviewMdState, move kind: PreviewBlock.Kind, runs: PreviewRange, line: u64, end_line: u64) {
+    doc.blocks.push(PreviewBlock {
+        kind,
+        runs,
+        source_line: line,
+        end_line,
+        quote_depth: st.quote,
+        list_depth: st.lists,
+    })
+}
+
+/// First word of a fence info string.
+priv fn preview_md_lang(info: [u8]) -> str {
+    let n = info.len()
+    let at: u64 = 0
+    while at < n && (preview_is_space(info[at]) || info[at] == '{' || info[at] == '.') { at += 1 }
+    let end = at
+    while end < n && !preview_is_space(info[end]) && info[end] != '}' && info[end] != ',' { end += 1 }
+    std.text.from_utf8_lossy(info[at..end])
+}
+
+priv fn preview_md_para(mut doc: PreviewDoc, st: PreviewMdState, pending: Option<u64>, mut inlines: md.Inlines, raw: [u8], line: u64, end_line: u64) {
+    if preview_md_display_math(raw) is .Some(tex) {
+        let rendered = preview_tex_to_text(tex)
+        preview_md_block(mut doc, st, .Math { tex, text: rendered }, PreviewRange {}, line, end_line)
+        return
+    }
+    let r = preview_md_inlines(mut doc, mut inlines, raw, false)
+    if r.images == 1 && r.texts == 0 && pending is .None {
+        let k = preview_md_image_run(doc, r.range)
+        if k < doc.inlines.len() {
+            let src = doc.inlines[k].image.clone()
+            let alt = doc.inlines[k].text.clone()
+            doc.inlines.truncate(r.range.start)
+            preview_md_block(mut doc, st, .Image { src, alt }, PreviewRange {}, line, end_line)
+            return
+        }
+    }
+    if pending is .Some(ix) && ix < doc.blocks.len() {
+        doc.blocks[ix].runs = r.range
+        doc.blocks[ix].end_line = end_line
+        return
+    }
+    preview_md_block(mut doc, st, .Paragraph, r.range, line, end_line)
+}
+
+priv fn preview_md_image_run(doc: PreviewDoc, r: PreviewRange) -> u64 {
+    for k in r.start..r.end {
+        if k < doc.inlines.len() && !doc.inlines[k].image.is_empty() { return k }
+    }
+    doc.inlines.len()
+}
+
+/// The TeX inside a paragraph written as `$$ ... $$` (and nothing else).
+priv fn preview_md_display_math(raw: [u8]) -> Option<str> {
+    let n = raw.len()
+    let st: u64 = 0
+    while st < n && preview_is_space(raw[st]) { st += 1 }
+    let en = n
+    while en > st && preview_is_space(raw[en - 1]) { en -= 1 }
+    if en - st < 4 || raw[st] != '$' || raw[st + 1] != '$' || raw[en - 1] != '$' || raw[en - 2] != '$' { return .None }
+    let body = raw[st + 2..en - 2]
+    for i in 0..body.len() {
+        if body[i] == '$' && i + 1 < body.len() && body[i + 1] == '$' { return .None }
+    }
+    if preview_is_blank(body) { return .None }
+    .Some(std.text.from_utf8_lossy(body).trim())
+}
+
+/// Parses `raw` inline content (a table cell when `cell`) into runs appended to `doc.inlines`.
+priv fn preview_md_inlines(mut doc: PreviewDoc, mut inlines: md.Inlines, raw: [u8], cell: bool) -> PreviewMdRuns {
+    let st = PreviewMdInline { from: doc.inlines.len() }
+    let masked = std.bytes.Bytes.new()
+    let has_dollar = std.bytes.find_byte(raw, 0, raw.len(), '$') < raw.len()
+    if has_dollar && preview_md_mask_math(raw, mut masked, mut st.maths) {
+        let src = masked.view_of()
+        if cell {
+            inlines.parse_cell(src) { ev => preview_md_inline(mut doc, mut st, ev) }
+        } else {
+            inlines.parse(src) { ev => preview_md_inline(mut doc, mut st, ev) }
+        }
+    } else if cell {
+        inlines.parse_cell(raw) { ev => preview_md_inline(mut doc, mut st, ev) }
+    } else {
+        inlines.parse(raw) { ev => preview_md_inline(mut doc, mut st, ev) }
+    }
+    PreviewMdRuns {
+        range: PreviewRange { start: st.from, end: doc.inlines.len() },
+        images: st.images,
+        texts: st.texts,
+    }
+}
+
+/// Copies `raw` into `out`, replacing each `$...$` / `$$...$$` span outside code spans and
+/// backslash escapes with one placeholder scalar and recording its TeX in `maths`, so emphasis
+/// and escapes never reach the TeX. Inline `$` must hug its content (`$5 and $6` stays text).
+/// Returns false (leaving `out` partial) when nothing was masked.
+priv fn preview_md_mask_math(raw: [u8], mut out: std.bytes.Bytes, mut maths: Vec<str>) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    let last: u64 = 0
+    // A failed search for a closing delimiter from `start` also fails from any later start before
+    // where it stopped, so remember that bound per kind: each byte is scanned O(1) times.
+    let dead_inline: u64 = 0
+    let dead_display: u64 = 0
+    // Backtick run lengths known to have no closing run further on.
+    let unclosed: Vec<u64> = []
+    while i < n && maths.len() < PREVIEW_MATH_MAX {
+        let c = raw[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            i = preview_md_skip_code(raw, i, mut unclosed)
+            continue
+        }
+        if c != '$' {
+            i += 1
+            continue
+        }
+        let display = i + 1 < n && raw[i + 1] == '$'
+        let open: u64 = if display { 2 } else { 1 }
+        let start = i + open
+        if start >= n || (!display && preview_is_space(raw[start])) {
+            i += open
+            continue
+        }
+        if (display && start < dead_display) || (!display && start < dead_inline) {
+            i += open
+            continue
+        }
+        let (close, stop) = preview_md_math_close(raw, start, display)
+        if close >= n {
+            if display { dead_display = stop } else { dead_inline = stop }
+            i += open
+            continue
+        }
+        let body = raw[start..close]
+        if preview_is_blank(body) {
+            i = close + open
+            continue
+        }
+        out.push_bytes(raw[last..i])
+        let _ = out.push_scalar(PREVIEW_MATH_BASE + maths.len().to_u32())
+        maths.push(std.text.from_utf8_lossy(body).trim())
+        i = close + open
+        last = i
+    }
+    if maths.is_empty() { return false }
+    if last < n { out.push_bytes(raw[last..n]) }
+    true
+}
+
+/// `(close, stop)` for math starting at `start`: `close` is the closing delimiter's offset, or
+/// `raw.len()` when unclosed, in which case `stop` is where the search ended (a backtick, since
+/// math never spans one so code spans stay intact, or the end).
+priv fn preview_md_math_close(raw: [u8], start: u64, display: bool) -> (u64, u64) {
+    let n = raw.len()
+    let j = start
+    while j < n {
+        let c = raw[j]
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '`' { return (n, j) }
+        if c == '$' {
+            if display {
+                if j + 1 < n && raw[j + 1] == '$' { return (j, j) }
+            } else if j > start && !preview_is_space(raw[j - 1]) && !(j + 1 < n && raw[j + 1] >= '0' && raw[j + 1] <= '9') {
+                return (j, j)
+            }
+        }
+        j += 1
+    }
+    (n, n)
+}
+
+/// Offset just past the code span opening at `at` (or past its backtick run when unclosed).
+/// `unclosed` collects run lengths with no closing run later on, so each length is searched for
+/// in vain at most once.
+priv fn preview_md_skip_code(raw: [u8], at: u64, mut unclosed: Vec<u64>) -> u64 {
+    let n = raw.len()
+    let run_end = at
+    while run_end < n && raw[run_end] == '`' { run_end += 1 }
+    let run = run_end - at
+    if unclosed.contains(run) { return run_end }
+    let j = run_end
+    while j < n {
+        if raw[j] != '`' {
+            j += 1
+            continue
+        }
+        let k = j
+        while k < n && raw[k] == '`' { k += 1 }
+        if k - j == run { return k }
+        j = k
+    }
+    unclosed.push(run)
+    run_end
+}
+
+priv fn preview_md_flags(st: PreviewMdInline, code: bool) -> PreviewFlags {
+    PreviewFlags { bold: st.bold > 0, italic: st.italic > 0, strike: st.strike > 0, code }
+}
+
+priv fn preview_md_pop_link(mut st: PreviewMdInline) {
+    let n = st.links.len()
+    if n > 0 { st.links.truncate(n - 1) }
+}
+
+priv fn preview_md_link(st: PreviewMdInline) -> str {
+    let n = st.links.len()
+    if n > 0 { st.links[n - 1].clone() } else { "" }
+}
+
+priv fn preview_md_inline(mut doc: PreviewDoc, mut st: PreviewMdInline, ev: md.Inline) {
+    match ev {
+        .Text { text } => preview_md_text(mut doc, mut st, text, false),
+        .Code { text } => preview_md_text(mut doc, mut st, text, true),
+        .Html { text } => {
+            if text.len() >= 3 && (text[1] == 'b' || text[1] == 'B') && (text[2] == 'r' || text[2] == 'R') {
+                preview_md_text(mut doc, mut st, b"\n", false)
+            }
+        }
+        .Autolink { kind, text, .. } => {
+            let t = std.text.from_utf8_lossy(text)
+            let dest = match kind {
+                .Email => "mailto:$t",
+                .Www => "https://$t",
+                .Uri | .Address => t.clone(),
+            }
+            st.links.push(dest)
+            preview_md_text(mut doc, mut st, text, false)
+            preview_md_pop_link(mut st)
+        }
+        .Open { tag } => match tag {
+            .Em => st.italic += 1,
+            .Strong => st.bold += 1,
+            .Del => st.strike += 1,
+        },
+        .Close { tag } => match tag {
+            .Em => st.italic = if st.italic > 0 { st.italic - 1 } else { 0 },
+            .Strong => st.bold = if st.bold > 0 { st.bold - 1 } else { 0 },
+            .Del => st.strike = if st.strike > 0 { st.strike - 1 } else { 0 },
+        },
+        .Link { dest, .. } => st.links.push(std.text.from_utf8_lossy(dest)),
+        .EndLink => preview_md_pop_link(mut st),
+        .Image { dest, .. } => {
+            if st.image_depth == 0 {
+                st.image_src = std.text.from_utf8_lossy(dest)
+                st.alt = ""
+            }
+            st.image_depth += 1
+        }
+        .EndImage => {
+            if st.image_depth > 0 { st.image_depth -= 1 }
+            if st.image_depth == 0 {
+                let src = std.mem.take(mut st.image_src)
+                let alt = std.mem.take(mut st.alt)
+                preview_note_image(mut doc, src)
+                let flags = preview_md_flags(st, false)
+                doc.inlines.push(PreviewInline {
+                    text: alt,
+                    bold: flags.bold,
+                    italic: flags.italic,
+                    strike: flags.strike,
+                    link: preview_md_link(st),
+                    image: src,
+                })
+                st.images += 1
+            }
+        }
+        .Break { kind } => {
+            if kind is .Hard {
+                preview_md_text(mut doc, mut st, b"\n", false)
+            } else {
+                preview_md_text(mut doc, mut st, b" ", false)
+            }
+        }
+    }
+}
+
+/// Pushes text, splitting out masked math placeholders as math runs.
+priv fn preview_md_text(mut doc: PreviewDoc, mut st: PreviewMdInline, text: [u8], code: bool) {
+    if st.image_depth > 0 {
+        st.alt.push(std.text.from_utf8_lossy(text))
+        return
+    }
+    let flags = preview_md_flags(st, code)
+    let link = preview_md_link(st)
+    if code || st.maths.is_empty() {
+        preview_md_plain(mut doc, mut st, text, flags, link)
+        return
+    }
+    let n = text.len()
+    let last: u64 = 0
+    let i: u64 = 0
+    while i + 2 < n {
+        let b0 = text[i]
+        if b0 != 0xEE && b0 != 0xEF {
+            i += 1
+            continue
+        }
+        let cp = ((b0 & 0x0F).to_u32() << 12) | ((text[i + 1] & 0x3F).to_u32() << 6) | (text[i + 2] & 0x3F).to_u32()
+        if cp < PREVIEW_MATH_BASE || (cp - PREVIEW_MATH_BASE).to_u64() >= st.maths.len() {
+            i += 1
+            continue
+        }
+        preview_md_plain(mut doc, mut st, text[last..i], flags, link)
+        let k = (cp - PREVIEW_MATH_BASE).to_u64()
+        let rendered = preview_tex_to_text(st.maths[k])
+        let math = PreviewFlags { math: true, ..flags }
+        preview_push_run(mut doc, st.from, rendered, math, link)
+        st.texts += 1
+        i += 3
+        last = i
+    }
+    if last < n { preview_md_plain(mut doc, mut st, text[last..n], flags, link) }
+}
+
+priv fn preview_md_plain(mut doc: PreviewDoc, mut st: PreviewMdInline, text: [u8], flags: PreviewFlags, link: str) {
+    if text.is_empty() { return }
+    if !preview_is_blank(text) { st.texts += 1 }
+    preview_push_run(mut doc, st.from, std.text.from_utf8_lossy(text), flags, link)
+}
+
+priv fn preview_md_table(mut doc: PreviewDoc, mut inlines: md.Inlines, sb: [u8], columns: [md.TableColumn], layout: md.TableLayout) -> PreviewTable {
+    let lo = if layout.start < columns.len() { layout.start } else { columns.len() }
+    let hi = if layout.end < columns.len() { layout.end } else { columns.len() }
+    let top = if hi > lo { hi } else { lo }
+    let heads = columns[lo..(if top - lo > PREVIEW_TABLE_MAX_COLUMNS { lo + PREVIEW_TABLE_MAX_COLUMNS } else { top })]
+    let ncols = heads.len()
+    let table = PreviewTable { columns: ncols }
+    for h in heads {
+        table.aligns.push(match h.align {
+            .None => PreviewAlign.Default,
+            .Left => PreviewAlign.Left,
+            .Center => PreviewAlign.Center,
+            .Right => PreviewAlign.Right,
+        })
+        let r = preview_md_inlines(mut doc, mut inlines, h.cell.slice(sb), true)
+        table.cells.push(r.range)
+    }
+    if ncols == 0 { return table }
+    let spans: Vec<md.Span> = []
+    let n = sb.len()
+    let next = if layout.body < n { layout.body } else { n }
+    while next < n && table.cells.len() + ncols <= PREVIEW_TABLE_MAX_CELLS {
+        let nl = std.bytes.find_byte(sb, next, n, '\n')
+        let row = sb[next..nl]
+        md.split_table_row(row, mut spans)
+        for k in 0..ncols {
+            if k < spans.len() {
+                let r = preview_md_inlines(mut doc, mut inlines, spans[k].slice(row), true)
+                table.cells.push(r.range)
+            } else {
+                table.cells.push(PreviewRange { start: doc.inlines.len(), end: doc.inlines.len() })
+            }
+        }
+        next = nl + 1
+    }
+    table
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image sources
+// ---------------------------------------------------------------------------------------------
+
+/// Where an image source written in a document points.
+@derive(Eq, Show)
+pub enum PreviewImageRef {
+    /// A local file to load (absolute and normalized); read it with `preview_read_media`.
+    Local { path: str }
+    /// A URL with a scheme other than `file:` (`https:`, `data:`, ...). Never fetched.
+    Remote { url: str }
+    /// Not loaded: an empty source, a `file:` URL naming another host, or a path outside the
+    /// document's folder and every project root. `reason` is a short message.
+    Refused { reason: str }
+}
+
+/// Resolves image source `src` of a document in folder `doc_dir` (absolute): `<...>` brackets,
+/// `?query` and `#fragment` are dropped, `file://` URLs and `%XX` escapes decoded, and relative
+/// paths joined to `doc_dir`. Any other URL scheme is `Remote`. A local path must stay inside
+/// `doc_dir` or one of `roots` after `..` folding, so a document cannot point the preview at
+/// `/dev/zero` or `~/.ssh`; a symlink inside may still lead elsewhere, which is why
+/// `preview_read_media` only reads bounded regular files.
+pub fn preview_image_ref(doc_dir: str, src: str, roots: [str]) -> PreviewImageRef {
+    let trimmed = src.trim()
+    let raw: [u8] = trimmed
+    let a: u64 = 0
+    let z = raw.len()
+    if z >= 2 && raw[0] == '<' && raw[z - 1] == '>' {
+        a = 1
+        z -= 1
+    }
+    let scheme_end = preview_url_scheme_end(raw[a..z])
+    if scheme_end > 0 {
+        let scheme = preview_ascii_lower(raw[a..a + scheme_end])
+        if scheme != "file" { return .Remote { url: std.text.from_utf8_lossy(raw[a..z]) } }
+        a += scheme_end + 1
+        if z - a >= 2 && raw[a] == '/' && raw[a + 1] == '/' {
+            a += 2
+            let host_end = a
+            while host_end < z && raw[host_end] != '/' { host_end += 1 }
+            let host = preview_ascii_lower(raw[a..host_end])
+            if !host.is_empty() && host != "localhost" { return .Refused { reason: "file URL on another host" } }
+            a = host_end
+        }
+    }
+    let cut = z
+    for i in a..z {
+        if raw[i] == '?' || raw[i] == '#' {
+            cut = i
+            break
+        }
+    }
+    let p = preview_percent_decode(raw[a..cut])
+    if p.is_empty() || std.bytes.find_byte(p, 0, p.len(), 0) < p.len() { return .Refused { reason: "empty image path" } }
+    let dir = std.path.normalize(doc_dir)
+    let path = if std.path.is_abs(p) { std.path.normalize(p) } else { std.path.normalize(std.path.join(dir, p)) }
+    if !std.path.is_abs(path) { return .Refused { reason: "image path is not absolute" } }
+    if project_rel_under(dir, path) is .Some(_) { return .Local { path } }
+    for r in roots {
+        if project_rel_under(std.path.normalize(r), path) is .Some(_) { return .Local { path } }
+    }
+    .Refused { reason: "image outside the document folder and project" }
+}
+
+/// Length of a URL scheme at the start of `s` (`https` in `https://x`), or 0 when there is none.
+/// One-letter schemes are not treated as URLs.
+priv fn preview_url_scheme_end(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if c == ':' { return if i >= 2 { i } else { 0 } }
+        if !(alpha || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))) { return 0 }
+        i += 1
+    }
+    0
+}
+
+/// `%XX` escapes decoded (invalid escapes kept verbatim, invalid UTF-8 replaced).
+priv fn preview_percent_decode(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() {
+            let hi = preview_hex_digit(raw[i + 1])
+            let lo = preview_hex_digit(raw[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The value of hex digit `b`, or 16 when it is not one.
+priv fn preview_hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
+}

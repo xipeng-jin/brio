@@ -1,0 +1,215 @@
+/// Nested binary split-pane tree stored in a flat arena (no recursive `Box`).
+/// Supports arbitrary nested horizontal (`Row`) and vertical (`Column`) splits,
+/// divider resizing clamped to `0.15..=0.85`, pane maximization (`expanded`) while
+/// preserving split shares, and split-ancestor path lookup for UI focus IDs.
+namespace brio
+
+priv const PANE_SHARE_MIN: f32 = 0.15
+priv const PANE_SHARE_MAX: f32 = 0.85
+
+/// Direction along which a split divides its rectangle.
+@derive(Copy, Eq, Hash, Show)
+pub enum SplitAxis {
+    /// Side-by-side (left and right).
+    Row
+    /// Stacked (top and bottom).
+    Column
+}
+
+/// One node in the flat `PaneTree` arena.
+@derive(Copy, Eq)
+pub enum PaneNode {
+    Leaf { pane_id: u64 }
+    Split { axis: SplitAxis, share: f32, first: u64, second: u64 }
+}
+
+/// Arena-backed binary split tree of editor panes.
+pub struct PaneTree {
+    pub nodes: Vec<PaneNode>
+    pub root: u64
+    pub expanded: Option<u64> = .None
+}
+
+/// Creates a tree containing a single pane `pane_id`.
+pub fn PaneTree.single(pane_id: u64) -> PaneTree {
+    PaneTree {
+        nodes: [.Leaf { pane_id }]
+        root: 0
+        expanded: .None
+    }
+}
+
+/// Returns the arena index of the reachable leaf holding `pane_id`, if any.
+priv fn pane_tree_find_leaf(t: PaneTree, idx: u64, pane_id: u64) -> Option<u64> {
+    if idx >= t.nodes.len() { return .None }
+    match t.nodes[idx] {
+        .Leaf { pane_id: id } => if id == pane_id { .Some(idx) } else { .None }
+        .Split { first, second, .. } => {
+            if pane_tree_find_leaf(t, first, pane_id) is .Some(found) {
+                .Some(found)
+            } else {
+                pane_tree_find_leaf(t, second, pane_id)
+            }
+        }
+    }
+}
+
+priv fn pane_tree_contains(t: PaneTree, pane_id: u64) -> bool {
+    pane_tree_find_leaf(t, t.root, pane_id).is_some()
+}
+
+/// Leftmost (first in reading order) leaf `pane_id` inside subtree `idx`.
+priv fn pane_tree_first_leaf(t: PaneTree, idx: u64) -> Option<u64> {
+    let cur = idx
+    let guard: u64 = 0
+    while cur < t.nodes.len() && guard <= t.nodes.len() {
+        match t.nodes[cur] {
+            .Leaf { pane_id } => return .Some(pane_id)
+            .Split { first, .. } => {
+                cur = first
+                guard += 1
+            }
+        }
+    }
+    .None
+}
+
+/// Rightmost (last in reading order) leaf `pane_id` inside subtree `idx`.
+priv fn pane_tree_last_leaf(t: PaneTree, idx: u64) -> Option<u64> {
+    let cur = idx
+    let guard: u64 = 0
+    while cur < t.nodes.len() && guard <= t.nodes.len() {
+        match t.nodes[cur] {
+            .Leaf { pane_id } => return .Some(pane_id)
+            .Split { second, .. } => {
+                cur = second
+                guard += 1
+            }
+        }
+    }
+    .None
+}
+
+/// Splits `target_pane` along `axis` with equal 50/50 share, placing `target_pane` in `first`
+/// and `new_pane_id` in `second`. Returns `false` if `target_pane` is not found.
+pub fn pane_tree_split(mut t: PaneTree, target_pane: u64, axis: SplitAxis, new_pane_id: u64) -> bool {
+    let .Some(idx) = pane_tree_find_leaf(t, t.root, target_pane) else { return false }
+    let first_idx = t.nodes.len()
+    t.nodes.push(.Leaf { pane_id: target_pane })
+    let second_idx = t.nodes.len()
+    t.nodes.push(.Leaf { pane_id: new_pane_id })
+    t.nodes[idx] = .Split { axis, share: 0.5, first: first_idx, second: second_idx }
+    true
+}
+
+/// Finds the parent split of leaf `target_pane`, returning `(parent_idx, is_first_child, sibling_idx)`.
+priv fn pane_tree_find_parent(t: PaneTree, idx: u64, target_pane: u64) -> Option<(u64, bool, u64)> {
+    if idx >= t.nodes.len() { return .None }
+    let .Split { first, second, .. } = t.nodes[idx] else { return .None }
+    if first < t.nodes.len() && t.nodes[first] is .Leaf { pane_id } && pane_id == target_pane {
+        return .Some((idx, true, second))
+    }
+    if second < t.nodes.len() && t.nodes[second] is .Leaf { pane_id } && pane_id == target_pane {
+        return .Some((idx, false, first))
+    }
+    if pane_tree_find_parent(t, first, target_pane) is .Some(res) {
+        .Some(res)
+    } else {
+        pane_tree_find_parent(t, second, target_pane)
+    }
+}
+
+/// Finds the parent split whose `first` or `second` child equals `child_idx`.
+priv fn pane_tree_find_node_parent(t: PaneTree, idx: u64, child_idx: u64) -> Option<(u64, bool)> {
+    if idx >= t.nodes.len() { return .None }
+    let .Split { first, second, .. } = t.nodes[idx] else { return .None }
+    if first == child_idx { return .Some((idx, true)) }
+    if second == child_idx { return .Some((idx, false)) }
+    if pane_tree_find_node_parent(t, first, child_idx) is .Some(res) {
+        .Some(res)
+    } else {
+        pane_tree_find_node_parent(t, second, child_idx)
+    }
+}
+
+/// Removes `target_pane` and collapses its parent split to the surviving sibling subtree.
+/// Returns a surviving neighbor pane ID, or `.None` if `target_pane` is the last pane or absent.
+pub fn pane_tree_remove(mut t: PaneTree, target_pane: u64) -> Option<u64> {
+    if t.root >= t.nodes.len() { return .None }
+    if t.nodes[t.root] is .Leaf { .. } { return .None }
+    let .Some((parent_idx, was_first, sibling_idx)) = pane_tree_find_parent(t, t.root, target_pane) else {
+        return .None
+    }
+    // Prefer the next pane in reading order when removing `first`, else the previous pane.
+    let neighbor = if was_first {
+        pane_tree_first_leaf(t, sibling_idx)
+    } else {
+        pane_tree_last_leaf(t, sibling_idx)
+    }
+    if parent_idx == t.root {
+        t.root = sibling_idx
+    } else if pane_tree_find_node_parent(t, t.root, parent_idx) is .Some((gp_idx, parent_is_first)) {
+        if t.nodes[gp_idx] is .Split { axis, share, first, second } {
+            if parent_is_first {
+                t.nodes[gp_idx] = .Split { axis, share, first: sibling_idx, second }
+            } else {
+                t.nodes[gp_idx] = .Split { axis, share, first, second: sibling_idx }
+            }
+        }
+    }
+    if t.expanded is .Some(exp) && exp == target_pane {
+        t.expanded = .None
+    }
+    if t.root < t.nodes.len() && t.nodes[t.root] is .Leaf { .. } {
+        t.expanded = .None
+    }
+    neighbor
+}
+
+/// Updates the `share` of `split_node`, clamped to `0.15..=0.85`. Ignores non-finite values
+/// and non-split indices.
+priv fn pane_tree_resize(mut t: PaneTree, split_node: u64, share: f32) {
+    if split_node >= t.nodes.len() || !std.f32.is_finite(share) { return }
+    let .Split { axis, first, second, .. } = t.nodes[split_node] else { return }
+    let clamped = std.num.clamp(share, PANE_SHARE_MIN, PANE_SHARE_MAX)
+    t.nodes[split_node] = .Split { axis, share: clamped, first, second }
+}
+
+/// Maximizes `pane_id` while preserving all split shares in `t.nodes`. Toggles off when
+/// `pane_id` is already expanded; ignores single-pane trees or unknown pane IDs.
+pub fn pane_tree_toggle_expand(mut t: PaneTree, pane_id: u64) {
+    if t.expanded is .Some(cur) && cur == pane_id {
+        t.expanded = .None
+        return
+    }
+    if t.root >= t.nodes.len() || t.nodes[t.root] is .Leaf { .. } {
+        t.expanded = .None
+        return
+    }
+    if pane_tree_contains(t, pane_id) {
+        t.expanded = .Some(pane_id)
+    }
+}
+
+priv fn pane_tree_collect_path(t: PaneTree, idx: u64, target_pane: u64, mut path: Vec<u64>) -> bool {
+    if idx >= t.nodes.len() { return false }
+    match t.nodes[idx] {
+        .Leaf { pane_id } => pane_id == target_pane
+        .Split { first, second, .. } => {
+            path.push(idx)
+            if pane_tree_collect_path(t, first, target_pane, mut path) { return true }
+            if pane_tree_collect_path(t, second, target_pane, mut path) { return true }
+            let _ = path.pop() catch { NotFound { .. } => 0 }
+            false
+        }
+    }
+}
+
+/// Returns the ancestor `Split` node IDs from `t.root` down to `.Leaf { pane_id: target_pane }`
+/// (empty when `target_pane` is at the root, maximized via `t.expanded`, or absent).
+pub fn pane_tree_path_to(t: PaneTree, target_pane: u64) -> Vec<u64> {
+    let path: Vec<u64> = []
+    if t.expanded is .Some(exp) && exp == target_pane { return path }
+    let _ = pane_tree_collect_path(t, t.root, target_pane, mut path)
+    path
+}

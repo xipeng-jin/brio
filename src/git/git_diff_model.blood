@@ -1,0 +1,1520 @@
+/// Full-file Winc-parity diff model: line diff with Git's `xdl_change_compact` indent heuristic
+/// (exact port of Winc `compact.rs`), Winc 3-way hunk staging (`staging.rs`), per-side full-file
+/// syntax highlighting runs (theme-independent), multi-line word-level inline marks, context
+/// folding (`DIFF_CONTEXT = 4` unchanged lines with pinned-range splitting), and piecewise-linear
+/// scroll-sync `knots` for Split (viewport-center aligned with S-curve ribbons), Split-Aligned
+/// (used in Combined Project Diff), and Unified/Inline layouts.
+namespace brio
+
+/// Unchanged context lines kept before and after each hunk when context folding is enabled.
+priv const DIFF_CONTEXT: u64 = 4
+/// Hunks with either side longer than this skip word-level inline diffing.
+priv const DIFF_INLINE_LIMIT: u64 = 200
+/// Maximum sliding distance for the indent heuristic (matches Git `xdiffi.c`).
+priv const DIFF_MAX_SLIDING: i64 = 100
+/// Maximum indentation columns considered by the indent heuristic.
+priv const DIFF_MAX_INDENT: i64 = 200
+/// Maximum consecutive blank lines counted by the indent heuristic.
+priv const DIFF_MAX_BLANKS: i64 = 20
+
+/// Kind of a diff hunk (determines shade color and ribbon style).
+@derive(Copy, Eq, Show)
+pub enum DiffHunkKind {
+    Added
+    Deleted
+    Modified
+}
+
+/// Staging inclusion state of one hunk in Winc's `HEAD ↔ Working Tree` diff (`[✓]`, `[ ]`, `[-]`).
+@derive(Copy, Eq, Show)
+pub enum DiffHunkPick {
+    Apply
+    Skip
+    Partial
+}
+
+/// One changed region `[old_start, old_end)` -> `[new_start, new_end)` in 0-based file lines.
+@derive(Copy, Eq, Show)
+pub struct DiffHunk {
+    pub old_start: u64
+    pub old_end: u64
+    pub new_start: u64
+    pub new_end: u64
+    pub kind: DiffHunkKind
+}
+
+/// Visual row spans `[start, end)` of one hunk across split left, split right, and unified views.
+@derive(Copy, Eq, Show)
+pub struct DiffHunkSpan {
+    pub left_start: u64 = 0
+    pub left_end: u64 = 0
+    pub right_start: u64 = 0
+    pub right_end: u64 = 0
+    pub unified_start: u64 = 0
+    pub unified_end: u64 = 0
+}
+
+/// Paired fold bar visual row indices across split left, split right, and unified views.
+@derive(Copy, Eq, Show)
+pub struct DiffFoldRow {
+    pub gap: u64 = 0
+    pub left_row: u64 = 0
+    pub right_row: u64 = 0
+    pub unified_row: u64 = 0
+}
+
+/// Expanded unchanged-gap record for refold chevrons and 160 ms fold/unfold animations.
+@derive(Copy, Eq, Show)
+pub struct DiffOpenFold {
+    pub gap: u64 = 0
+    pub left_row: u64 = 0
+    pub right_row: u64 = 0
+    pub unified_row: u64 = 0
+    pub count: u64 = 0
+}
+
+/// One syntax-highlighted run of a diff line (theme-independent: `tone` resolves at draw time).
+@derive(Eq, Show)
+pub struct DiffCodeRun {
+    pub text: str
+    pub col: u64
+    pub cols: u64
+    pub tone: syntax.Tone
+}
+
+/// One inline word-diff highlight range in tab-expanded display columns `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct DiffWordMark {
+    pub start: u64
+    pub end: u64
+    /// True when the trimmed range consists solely of whitespace (drawn at 40% alpha in split mode).
+    pub whitespace: bool = false
+}
+
+/// One syntax-highlighted, tab-expanded line on either side of a diff.
+pub struct DiffCodeLine {
+    pub text: str = ""
+    pub cols: u64 = 0
+    /// 1-based source file line number displayed in the gutter.
+    pub line_no: u64 = 1
+    pub runs: Vec<DiffCodeRun> = []
+    pub marks: Vec<DiffWordMark> = []
+    /// True when `marks` covers every non-whitespace character on this line.
+    pub marks_cover: bool = false
+    /// True when this line is an interior line of a multi-line inline diff range.
+    pub continuous: bool = false
+}
+
+/// One visual row on the left or right side of a split diff.
+@derive(Copy, Eq, Show)
+pub enum DiffSideRow {
+    /// 0-based line index into `old_lines` / `new_lines` and its enclosing hunk, if any.
+    Line { line: u64, hunk: Option<u64> }
+    /// Collapsed unchanged region `gap` starting at 0-based line `start`, hiding `count` lines.
+    Fold { gap: u64, start: u64, count: u64 }
+    /// Aligned-mode padding row on the shorter side of `hunk` (drawn at 50% shade tint).
+    Pad { hunk: u64 }
+}
+
+/// One visual row in unified/inline diff mode.
+@derive(Copy, Eq, Show)
+pub enum DiffUnifiedRow {
+    /// Unchanged line shown once with both left and right line numbers.
+    Same { old_line: u64, new_line: u64 }
+    /// Deleted line (left side) belonging to `hunk`.
+    Removed { old_line: u64, hunk: u64 }
+    /// Added line (right side) belonging to `hunk`.
+    Added { new_line: u64, hunk: u64 }
+    /// Collapsed unchanged region `gap`.
+    Fold { gap: u64, old_start: u64, new_start: u64, count: u64 }
+}
+
+/// One scroll-synchronization knot mapping shared scroll coordinate `pos` to `(left, right)` rows.
+@derive(Copy, Eq, Show)
+pub struct DiffKnot {
+    pub pos: f64
+    pub left: f64
+    pub right: f64
+}
+
+/// Full-file diff model backing both single-file diff tabs and Combined Project Diff sections.
+pub struct DiffModel {
+    pub path: str = ""
+    pub lang: LangId = LangId.plain()
+    pub old_lines: Vec<DiffCodeLine> = []
+    pub new_lines: Vec<DiffCodeLine> = []
+    pub hunks: Vec<DiffHunk> = []
+    /// Visual row spans aligned 1:1 with `hunks`.
+    pub hunk_spans: Vec<DiffHunkSpan> = []
+    /// Per-hunk staging inclusion states (`[✓]` / `[ ]` / `[-]`), aligned 1:1 with `hunks`.
+    pub picks: Vec<DiffHunkPick> = []
+    pub adds: u64 = 0
+    pub dels: u64 = 0
+    pub widest_cols: u64 = 0
+    pub old_missing: bool = false
+    pub new_missing: bool = false
+    pub collapse: bool = true
+    pub aligned: bool = false
+    pub unified: bool = false
+    /// Gap indices explicitly expanded by the user while `collapse` is true.
+    pub expanded: Vec<u64> = []
+    /// Optional 0-based new-side line range kept unfolded (± `DIFF_CONTEXT`) after reverting a hunk.
+    pub pinned_new: Option<(u64, u64)> = .None
+    /// Visual rows for left and right sides in split mode.
+    pub left_rows: Vec<DiffSideRow> = []
+    pub right_rows: Vec<DiffSideRow> = []
+    /// Visual rows for unified mode.
+    pub unified_rows: Vec<DiffUnifiedRow> = []
+    /// Piecewise-linear scroll sync knots.
+    pub knots: Vec<DiffKnot> = []
+    /// Paired fold bar locations across left, right, and unified views.
+    pub fold_rows: Vec<DiffFoldRow> = []
+    /// Expanded gap locations for refold chevrons and 160 ms fold/unfold animations.
+    pub open_folds: Vec<DiffOpenFold> = []
+    /// Total scroll length in logical rows.
+    pub scroll_rows: f64 = 0.0
+}
+
+// ---- raw line splitting (preserving EOL presence for exact Git/Winc parity) ---------------------
+
+/// One source line with its content (without `\r`/`\n`) and whether it ended with a line break.
+@derive(Eq, Show)
+priv struct DiffRawLine {
+    pub text: str
+    pub eol: str
+}
+
+/// Splits `text` into lines preserving each line's exact terminator (`"\n"`, `"\r\n"`, `"\r"`, `""`).
+priv fn diff_split_raw(text: str) -> Vec<DiffRawLine> {
+    let out: Vec<DiffRawLine> = []
+    if text.is_empty() { return out }
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            if i > start && text.byte(i - 1) == '\r' {
+                out.push(DiffRawLine { text: text[start..i - 1].clone(), eol: "\r\n" })
+            } else {
+                out.push(DiffRawLine { text: text[start..i].clone(), eol: "\n" })
+            }
+            start = i + 1
+        } else if b == '\r' {
+            if i + 1 < n && text.byte(i + 1) == '\n' {
+                out.push(DiffRawLine { text: text[start..i].clone(), eol: "\r\n" })
+                i += 1
+                start = i + 1
+            } else {
+                out.push(DiffRawLine { text: text[start..i].clone(), eol: "\r" })
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(DiffRawLine { text: text[start..n].clone(), eol: "" })
+    }
+    out
+}
+
+/// Whether two raw lines have identical content and EOL presence (matches Winc `(&str, bool)`).
+priv fn diff_raw_eq(a: DiffRawLine, b: DiffRawLine) -> bool {
+    a.text == b.text && a.eol.is_empty() == b.eol.is_empty()
+}
+
+/// Encodes raw lines for `diff.diff_lines`, distinguishing EOF missing-newline via a sentinel byte.
+priv fn diff_encode_for_myers(lines: [DiffRawLine]) -> std.bytes.Bytes {
+    let cap: u64 = 0
+    for l in lines { cap += l.text.len() + 2 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for l in lines {
+        out.push_str(l.text)
+        if l.eol.is_empty() { out.push_byte(0x1F) }
+        out.push_byte('\n')
+    }
+    out
+}
+
+// ---- indent heuristic (exact port of Git xdiffi.c / Winc compact.rs) ----------------------------
+
+/// Indentation width of a line (tabs advance to 8-col stops); `-1` for blank/whitespace-only lines.
+priv fn diff_line_indent(s: str) -> i64 {
+    let indent: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' {
+            indent += 1
+        } else if c == '\t' {
+            indent += 8 - (indent % 8)
+        } else if c != '\r' && c != '\n' && c != 0x0B && c != 0x0C {
+            return indent
+        }
+        if indent >= DIFF_MAX_INDENT { return DIFF_MAX_INDENT }
+    }
+    -1
+}
+
+@derive(Copy)
+priv struct DiffSplitMeasure {
+    priv end_of_file: bool = false
+    priv indent: i64 = -1
+    priv pre_blank: i64 = 0
+    priv pre_indent: i64 = -1
+    priv post_blank: i64 = 0
+    priv post_indent: i64 = -1
+}
+
+@derive(Copy)
+priv struct DiffSplitScore {
+    priv effective_indent: i64 = 0
+    priv penalty: i64 = 0
+}
+
+@derive(Copy)
+priv struct DiffCompactGroup {
+    priv start: u64 = 1
+    priv end: u64 = 1
+}
+
+priv fn diff_group_init(flags: [bool]) -> DiffCompactGroup {
+    let end: u64 = 1
+    while end < flags.len() && flags[end] { end += 1 }
+    DiffCompactGroup { start: 1, end }
+}
+
+priv fn diff_group_next(mut g: DiffCompactGroup, flags: [bool]) -> bool {
+    if g.end + 1 >= flags.len() { return false }
+    g.start = g.end + 1
+    g.end = g.start
+    while g.end < flags.len() && flags[g.end] { g.end += 1 }
+    true
+}
+
+priv fn diff_group_prev(mut g: DiffCompactGroup, flags: [bool]) -> bool {
+    if g.start <= 1 { return false }
+    g.end = g.start - 1
+    g.start = g.end
+    while g.start > 0 && flags[g.start - 1] { g.start -= 1 }
+    true
+}
+
+priv fn diff_measure(side: [DiffRawLine], split: i64) -> DiffSplitMeasure {
+    let rows = side.len().to_i64()
+    let end_of_file = split >= rows
+    let indent: i64 = if split < 0 || split >= rows { -1 } else { diff_line_indent(side[split.to_u64()].text) }
+
+    let pre_blank: i64 = 0
+    let pre_indent: i64 = -1
+    let i = split - 1
+    while i >= 0 {
+        pre_indent = diff_line_indent(side[i.to_u64()].text)
+        if pre_indent != -1 { break }
+        pre_blank += 1
+        if pre_blank == DIFF_MAX_BLANKS {
+            pre_indent = 0
+            break
+        }
+        i -= 1
+    }
+
+    let post_blank: i64 = 0
+    let post_indent: i64 = -1
+    let j = split + 1
+    while j < rows {
+        post_indent = diff_line_indent(side[j.to_u64()].text)
+        if post_indent != -1 { break }
+        post_blank += 1
+        if post_blank == DIFF_MAX_BLANKS {
+            post_indent = 0
+            break
+        }
+        j += 1
+    }
+
+    DiffSplitMeasure { end_of_file, indent, pre_blank, pre_indent, post_blank, post_indent }
+}
+
+priv fn diff_score_add(m: DiffSplitMeasure, mut score: DiffSplitScore) {
+    if m.pre_indent == -1 && m.pre_blank == 0 { score.penalty += 1 }
+    if m.end_of_file { score.penalty += 21 }
+
+    let post_blank: i64 = if m.indent == -1 { 1 + m.post_blank } else { 0 }
+    let total_blank = m.pre_blank + post_blank
+    score.penalty += -30 * total_blank
+    score.penalty += 6 * post_blank
+
+    let indent = if m.indent != -1 { m.indent } else { m.post_indent }
+    let any_blanks = total_blank != 0
+    score.effective_indent += indent
+
+    if indent == -1 || m.pre_indent == -1 { return }
+    if indent > m.pre_indent {
+        score.penalty += if any_blanks { 10 } else { -4 }
+    } else if indent == m.pre_indent {
+        // Same indentation as previous line: no extra penalty.
+    } else if m.post_indent != -1 && m.post_indent > indent {
+        score.penalty += if any_blanks { 17 } else { 24 }
+    } else {
+        score.penalty += if any_blanks { 17 } else { 23 }
+    }
+}
+
+priv fn diff_score_not_worse(a: DiffSplitScore, b: DiffSplitScore) -> bool {
+    let cmp: i64 = if a.effective_indent > b.effective_indent { 1 } else if a.effective_indent < b.effective_indent { -1 } else { 0 }
+    60 * cmp + (a.penalty - b.penalty) <= 0
+}
+
+priv fn diff_slide_up(side: [DiffRawLine], mut flags: Vec<bool>, mut g: DiffCompactGroup) -> bool {
+    if g.start <= 1 || !diff_raw_eq(side[g.start - 2], side[g.end - 2]) { return false }
+    flags[g.start - 1] = true
+    flags[g.end - 1] = false
+    g.start -= 1
+    g.end -= 1
+    while flags[g.start - 1] { g.start -= 1 }
+    true
+}
+
+priv fn diff_slide_down(side: [DiffRawLine], mut flags: Vec<bool>, mut g: DiffCompactGroup) -> bool {
+    if g.end > side.len() || !diff_raw_eq(side[g.start - 1], side[g.end - 1]) { return false }
+    flags[g.start] = false
+    flags[g.end] = true
+    g.start += 1
+    g.end += 1
+    while flags[g.end] { g.end += 1 }
+    true
+}
+
+/// Applies Git's `xdl_change_compact` indent heuristic to one side's changed flags, matching
+/// Winc's `compact.rs` (merging adjacent groups and keeping `go` strictly synchronized).
+priv fn diff_compact_side(side: [DiffRawLine], mut changed: Vec<bool>, other_changed: [bool]) {
+    let n = side.len()
+    let m = other_changed.len()
+    let flags: Vec<bool> = Vec.filled(n + 2, false)
+    for i in 0..n { flags[i + 1] = changed[i] }
+    let other_flags: Vec<bool> = Vec.filled(m + 2, false)
+    for j in 0..m { other_flags[j + 1] = other_changed[j] }
+
+    let g = diff_group_init(flags.view_of())
+    let go = diff_group_init(other_flags.view_of())
+
+    loop () {
+        if g.start == g.end {
+            if !diff_group_next(mut g, flags.view_of()) || !diff_group_next(mut go, other_flags.view_of()) { break }
+            continue
+        }
+        let group_size = g.end - g.start
+        let earliest_end = g.end
+        let matched_other = false
+        let stopped = false
+
+        loop () {
+            matched_other = false
+            while diff_slide_up(side, mut flags, mut g) {
+                if !diff_group_prev(mut go, other_flags.view_of()) {
+                    stopped = true
+                    break
+                }
+            }
+            if stopped {
+                earliest_end = g.end
+                break
+            }
+            earliest_end = g.end
+            if go.start != go.end { matched_other = true }
+
+            while diff_slide_down(side, mut flags, mut g) {
+                if !diff_group_next(mut go, other_flags.view_of()) {
+                    stopped = true
+                    break
+                }
+                if go.start != go.end { matched_other = true }
+            }
+            if stopped || (g.end - g.start) == group_size { break }
+            group_size = g.end - g.start
+        }
+        if stopped { break }
+
+        if g.end != earliest_end {
+            if matched_other {
+                while go.start == go.end {
+                    if !diff_slide_up(side, mut flags, mut g) || !diff_group_prev(mut go, other_flags.view_of()) {
+                        stopped = true
+                        break
+                    }
+                }
+            } else {
+                let end_i = g.end.to_i64()
+                let gsz = group_size.to_i64()
+                let shift = std.num.max(earliest_end.to_i64(), std.num.max(end_i - gsz - 1, end_i - DIFF_MAX_SLIDING))
+                let best_score = DiffSplitScore {}
+                let has_best = false
+                let best_shift = end_i
+                while shift <= end_i {
+                    let sc = DiffSplitScore {}
+                    diff_score_add(diff_measure(side, shift - 1), mut sc)
+                    diff_score_add(diff_measure(side, shift - 1 - gsz), mut sc)
+                    if !has_best || diff_score_not_worse(sc, best_score) {
+                        best_score = sc
+                        best_shift = shift
+                        has_best = true
+                    }
+                    shift += 1
+                }
+                while g.end.to_i64() > best_shift {
+                    if !diff_slide_up(side, mut flags, mut g) || !diff_group_prev(mut go, other_flags.view_of()) {
+                        stopped = true
+                        break
+                    }
+                }
+            }
+        }
+        if stopped || !diff_group_next(mut g, flags.view_of()) || !diff_group_next(mut go, other_flags.view_of()) { break }
+    }
+
+    for i in 0..n { changed[i] = flags[i + 1] }
+}
+
+/// Computes `Vec<DiffHunk>` between raw line sequences (preserving EOL presence) using `pkg/diff`
+/// + exact Git/Winc indent heuristic.
+priv fn diff_compute_hunks_raw(old_raw: [DiffRawLine], new_raw: [DiffRawLine]) -> Vec<DiffHunk> {
+    let na = old_raw.len()
+    let nb = new_raw.len()
+    if na == 0 && nb == 0 { return [] }
+    if na == 0 {
+        return [DiffHunk { old_start: 0, old_end: 0, new_start: 0, new_end: nb, kind: .Added }]
+    }
+    if nb == 0 {
+        return [DiffHunk { old_start: 0, old_end: na, new_start: 0, new_end: 0, kind: .Deleted }]
+    }
+    let old_changed: Vec<bool> = Vec.filled(na, false)
+    let new_changed: Vec<bool> = Vec.filled(nb, false)
+    let a_bytes = diff_encode_for_myers(old_raw)
+    let b_bytes = diff_encode_for_myers(new_raw)
+    for e in diff.diff_lines(a_bytes.view_of(), b_bytes.view_of()) {
+        if e.op == diff.EditOp.Delete {
+            for i in e.a_start..std.num.min(e.a_start + e.a_len, na) { old_changed[i] = true }
+        } else if e.op == diff.EditOp.Insert {
+            for j in e.b_start..std.num.min(e.b_start + e.b_len, nb) { new_changed[j] = true }
+        }
+    }
+    diff_compact_side(old_raw, mut old_changed, new_changed.view_of())
+    diff_compact_side(new_raw, mut new_changed, old_changed.view_of())
+    let hunks: Vec<DiffHunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < na || j < nb {
+        while i < na && j < nb && !old_changed[i] && !new_changed[j] {
+            i += 1
+            j += 1
+        }
+        let os = i
+        let ns = j
+        while i < na && old_changed[i] { i += 1 }
+        while j < nb && new_changed[j] { j += 1 }
+        if i > os || j > ns {
+            let kind: DiffHunkKind = if i > os && j > ns { .Modified } else if j > ns { .Added } else { .Deleted }
+            hunks.push(DiffHunk { old_start: os, old_end: i, new_start: ns, new_end: j, kind })
+        }
+    }
+    hunks
+}
+
+/// Computes `Vec<DiffHunk>` between string line slices (each treated as LF-terminated).
+priv fn diff_compute_hunks(old_raw: [str], new_raw: [str]) -> Vec<DiffHunk> {
+    let a: Vec<DiffRawLine> = []
+    for s in old_raw { a.push(DiffRawLine { text: s.clone(), eol: "\n" }) }
+    let b: Vec<DiffRawLine> = []
+    for s in new_raw { b.push(DiffRawLine { text: s.clone(), eol: "\n" }) }
+    diff_compute_hunks_raw(a.view_of(), b.view_of())
+}
+
+// ---- Winc 3-way hunk staging & direct hunk-level text rebuild (winc-core/src/diff/staging.rs) ---
+
+priv fn diff_hunks_cover(hunks: [DiffHunk], line: u64, old: bool) -> bool {
+    for h in hunks {
+        let s = if old { h.old_start } else { h.new_start }
+        let e = if old { h.old_end } else { h.new_end }
+        if line < s { return false }
+        if line < e { return true }
+    }
+    false
+}
+
+priv fn diff_ranges_touch(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if a0 == a1 || b0 == b1 {
+        a0 <= b1 && b0 <= a1
+    } else {
+        a0 < b1 && b0 < a1
+    }
+}
+
+/// Computes each `HEAD -> Working Tree` hunk's staging state (`Apply` `[✓]`, `Skip` `[ ]`, or
+/// `Partial` `[-]`) by comparing `head` -> `index` and `index` -> `work`, matching Winc's
+/// `winc_core::diff::staging::staged_picks`.
+priv fn diff_staged_picks(head_text: str, index_text: str, work_text: str, hunks: [DiffHunk]) -> Vec<DiffHunkPick> {
+    let head_lines = diff_split_raw(head_text)
+    let index_lines = diff_split_raw(index_text)
+    let work_lines = diff_split_raw(work_text)
+    let staged = diff_compute_hunks_raw(head_lines.view_of(), index_lines.view_of())
+    let unstaged = diff_compute_hunks_raw(index_lines.view_of(), work_lines.view_of())
+    let out: Vec<DiffHunkPick> = Vec.with_capacity(hunks.len())
+    for h in hunks {
+        let old_len = h.old_end - h.old_start
+        let new_len = h.new_end - h.new_start
+        let old_unstaged: u64 = 0
+        for k in 0..old_len {
+            if !diff_hunks_cover(staged.view_of(), h.old_start + k, true) { old_unstaged += 1 }
+        }
+        let new_unstaged: u64 = 0
+        for k in 0..new_len {
+            if diff_hunks_cover(unstaged.view_of(), h.new_start + k, false) { new_unstaged += 1 }
+        }
+        if old_unstaged == 0 && new_unstaged == 0 {
+            out.push(.Apply)
+        } else if old_unstaged == old_len && new_unstaged == new_len {
+            out.push(.Skip)
+        } else {
+            out.push(.Partial)
+        }
+    }
+    out
+}
+
+priv fn diff_push_raw_lines(mut out: std.bytes.Bytes, lines: [DiffRawLine], lo: u64, hi: u64) {
+    let end = std.num.min(hi, lines.len())
+    for i in lo..end {
+        out.push_str(lines[i].text)
+        out.push_str(lines[i].eol)
+    }
+}
+
+/// Replaces untouched `[from_s, from_e)` in `index` (relative to `base`) with `[to_s, to_e)` from
+/// `target`, returning `.None` if `index` already diverges inside `[from_s, from_e)`.
+priv fn diff_replace_untouched(
+    base: [DiffRawLine],
+    index: [DiffRawLine],
+    target: [DiffRawLine],
+    from_s: u64,
+    from_e: u64,
+    to_s: u64,
+    to_e: u64,
+) -> Option<str> {
+    let mapping = diff_compute_hunks_raw(base, index)
+    for h in mapping {
+        let overlap = if from_s == from_e { h.old_start == from_s && h.old_end == from_e } else { h.old_start < from_e && from_s < h.old_end }
+        if overlap { return .None }
+    }
+    let start: i64 = from_s.to_i64()
+    for h in mapping {
+        if h.old_end <= from_s {
+            start += (h.new_end - h.new_start).to_i64() - (h.old_end - h.old_start).to_i64()
+        } else {
+            break
+        }
+    }
+    if start < 0 { return .None }
+    let st = start.to_u64()
+    let from_len = from_e - from_s
+    if st + from_len > index.len() || to_e > target.len() { return .None }
+    // Ensure no non-final line loses its line terminator on splice.
+    let total_lines = st + (to_e - to_s) + (index.len() - (st + from_len))
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    for i in 0..st {
+        emitted += 1
+        out.push_str(index[i].text)
+        out.push_str(if !index[i].eol.is_empty() { index[i].eol } else if emitted < total_lines { "\n" } else { "" })
+    }
+    for i in to_s..to_e {
+        emitted += 1
+        out.push_str(target[i].text)
+        out.push_str(if !target[i].eol.is_empty() { target[i].eol } else if emitted < total_lines { "\n" } else { "" })
+    }
+    for i in (st + from_len)..index.len() {
+        emitted += 1
+        out.push_str(index[i].text)
+        out.push_str(if !index[i].eol.is_empty() { index[i].eol } else if emitted < total_lines { "\n" } else { "" })
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Computes the new index text after staging `hunk` (a `HEAD -> Work` hunk), keeping all other
+/// staged hunks intact (matching Winc `staging::stage`).
+priv fn diff_stage_hunk_text(head_text: str, index_text: str, work_text: str, hunk: DiffHunk) -> str {
+    let head = diff_split_raw(head_text)
+    let index = diff_split_raw(index_text)
+    let work = diff_split_raw(work_text)
+    if diff_replace_untouched(head.view_of(), index.view_of(), work.view_of(), hunk.old_start, hunk.old_end, hunk.new_start, hunk.new_end) is .Some(next) {
+        return next
+    }
+    let hunks = diff_compute_hunks_raw(index.view_of(), work.view_of())
+    let out = std.bytes.Bytes.new()
+    let cur: u64 = 0
+    for h in hunks {
+        diff_push_raw_lines(mut out, index.view_of(), cur, h.old_start)
+        if diff_ranges_touch(h.new_start, h.new_end, hunk.new_start, hunk.new_end) {
+            diff_push_raw_lines(mut out, work.view_of(), h.new_start, h.new_end)
+        } else {
+            diff_push_raw_lines(mut out, index.view_of(), h.old_start, h.old_end)
+        }
+        cur = h.old_end
+    }
+    diff_push_raw_lines(mut out, index.view_of(), cur, index.len())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes the new index text after unstaging `hunk` (a `HEAD -> Work` hunk), keeping all other
+/// staged hunks intact (matching Winc `staging::unstage`).
+priv fn diff_unstage_hunk_text(head_text: str, index_text: str, work_text: str, hunk: DiffHunk) -> str {
+    let head = diff_split_raw(head_text)
+    let index = diff_split_raw(index_text)
+    let work = diff_split_raw(work_text)
+    if diff_replace_untouched(work.view_of(), index.view_of(), head.view_of(), hunk.new_start, hunk.new_end, hunk.old_start, hunk.old_end) is .Some(next) {
+        return next
+    }
+    let hunks = diff_compute_hunks_raw(head.view_of(), index.view_of())
+    let out = std.bytes.Bytes.new()
+    let cur: u64 = 0
+    for h in hunks {
+        diff_push_raw_lines(mut out, head.view_of(), cur, h.old_start)
+        if diff_ranges_touch(h.old_start, h.old_end, hunk.old_start, hunk.old_end) {
+            diff_push_raw_lines(mut out, head.view_of(), h.old_start, h.old_end)
+        } else {
+            diff_push_raw_lines(mut out, index.view_of(), h.new_start, h.new_end)
+        }
+        cur = h.old_end
+    }
+    diff_push_raw_lines(mut out, head.view_of(), cur, head.len())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Replaces `[hunk.new_start, hunk.new_end)` in `new_text` with `[hunk.old_start, hunk.old_end)`
+/// from `old_text` (exact direct hunk revert without `-U3` merged-hunk ambiguity).
+priv fn diff_revert_hunk_text(old_text: str, new_text: str, hunk: DiffHunk) -> str {
+    let old = diff_split_raw(old_text)
+    let new = diff_split_raw(new_text)
+    let out = std.bytes.Bytes.new()
+    let total = hunk.new_start + (hunk.old_end - hunk.old_start) + (if new.len() > hunk.new_end { new.len() - hunk.new_end } else { 0 })
+    let emitted: u64 = 0
+    for i in 0..std.num.min(hunk.new_start, new.len()) {
+        emitted += 1
+        out.push_str(new[i].text)
+        out.push_str(if !new[i].eol.is_empty() { new[i].eol } else if emitted < total { "\n" } else { "" })
+    }
+    for i in hunk.old_start..std.num.min(hunk.old_end, old.len()) {
+        emitted += 1
+        out.push_str(old[i].text)
+        out.push_str(if !old[i].eol.is_empty() { old[i].eol } else if emitted < total { "\n" } else { "" })
+    }
+    for i in hunk.new_end..new.len() {
+        emitted += 1
+        out.push_str(new[i].text)
+        out.push_str(if !new[i].eol.is_empty() { new[i].eol } else if emitted < total { "\n" } else { "" })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- syntax highlighting (full-file, theme-independent) -----------------------------------------
+
+/// Highlights every line in `raw_lines` sequentially from `langs.start_state(lang)` so multi-line
+/// strings and block comments stay 100% accurate across hunks.
+priv fn diff_highlight_lines(langs: LangTable, lang: LangId, raw_lines: [str], line_nos: [u64], tab_size: u64) -> Vec<DiffCodeLine> {
+    let tab = if tab_size == 0 { 4 } else { tab_size }
+    let out: Vec<DiffCodeLine> = Vec.with_capacity(raw_lines.len())
+    let state = langs.start_state(lang)
+    let spans: Vec<syntax.Span> = []
+    for li in 0..raw_lines.len() {
+        let raw = raw_lines[li]
+        let lb: [u8] = raw
+        let (expanded, cols) = diff_expand_slice(lb, 0, tab)
+        spans.clear()
+        langs.highlight_line(lang, mut state, raw, mut spans)
+        let runs: Vec<DiffCodeRun> = []
+        if spans.is_empty() {
+            if cols > 0 {
+                runs.push(DiffCodeRun { text: expanded.clone(), col: 0, cols, tone: syntax.Tone.Plain })
+            }
+        } else {
+            let col: u64 = 0
+            for sp in spans {
+                if sp.start >= lb.len() || col >= GIT_UI_LINE_COLS { break }
+                let end = std.num.min(sp.end, lb.len())
+                if end <= sp.start { continue }
+                let (seg, w) = diff_expand_slice(lb[sp.start..end], col, tab)
+                if w == 0 { continue }
+                let k = runs.len()
+                let joins = k > 0 && runs[k - 1].col + runs[k - 1].cols == col
+                if sp.tone == syntax.Tone.Space {
+                    if joins {
+                        runs[k - 1].text.push(seg)
+                        runs[k - 1].cols += w
+                    }
+                } else if joins && runs[k - 1].tone == sp.tone {
+                    runs[k - 1].text.push(seg)
+                    runs[k - 1].cols += w
+                } else {
+                    runs.push(DiffCodeRun { text: seg, col, cols: w, tone: sp.tone })
+                }
+                col += w
+            }
+        }
+        let line_no = if li < line_nos.len() { line_nos[li] } else { li + 1 }
+        out.push(DiffCodeLine { text: expanded, cols, line_no, runs })
+    }
+    out
+}
+
+priv fn diff_expand_slice(bs: [u8], start_col: u64, tab: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let col = start_col
+    for b in bs {
+        let lead = (b & 0xC0) != 0x80
+        if lead && col >= GIT_UI_LINE_COLS { break }
+        if b == '\t' {
+            let n = (col / tab + 1) * tab - col
+            let rem = if col + n > GIT_UI_LINE_COLS { GIT_UI_LINE_COLS - col } else { n }
+            for _ in 0..rem { out.push_byte(' ') }
+            col += rem
+        } else if b != '\r' {
+            out.push_byte(b)
+            if lead { col += 1 }
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), col - start_col)
+}
+
+// ---- word-level inline diff (Winc diff_view/inline.rs) ------------------------------------------
+
+priv fn diff_has_non_ws(s: str, a: u64, b: u64) -> bool {
+    let end = std.num.min(b, s.len())
+    for i in a..end {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return true }
+    }
+    false
+}
+
+priv fn diff_trim_mark(s: str, a: u64, b: u64) -> (u64, u64, bool) {
+    let lo = std.num.min(a, s.len())
+    let hi = std.num.min(b, s.len())
+    if lo >= hi { return (lo, hi, true) }
+    if !diff_has_non_ws(s, lo, hi) { return (lo, hi, true) }
+    while lo < hi {
+        let c = s.byte(lo)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { lo += 1 } else { break }
+    }
+    while hi > lo {
+        let c = s.byte(hi - 1)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { hi -= 1 } else { break }
+    }
+    (lo, hi, false)
+}
+
+priv fn diff_col_of(s: str, off: u64, tab: u64) -> u64 {
+    let col: u64 = 0
+    let end = std.num.min(off, s.len())
+    for i in 0..end {
+        let b = s.byte(i)
+        if b == '\t' {
+            col = (col / tab + 1) * tab
+        } else if b != '\r' && (b & 0xC0) != 0x80 {
+            col += 1
+        }
+    }
+    col
+}
+
+priv fn diff_marks_cover_raw(raw: str, ranges: [(u64, u64)]) -> bool {
+    let any_non_ws = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        any_non_ws = true
+        let covered = for r in ranges {
+            if i >= r.0 && i < r.1 { break true }
+        } else {
+            false
+        }
+        if !covered { return false }
+    }
+    any_non_ws
+}
+
+priv fn diff_inline_tokens(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        out.push(i)
+        let c = s.byte(i)
+        if c == '\n' {
+            i += 1
+            while i < n && s.byte(i) == '\n' { i += 1 }
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r') { i += 1 }
+        } else if git_word_char_at(s, i) {
+            i += git_char_len(s, i)
+            while i < n && git_word_char_at(s, i) { i += git_char_len(s, i) }
+        } else {
+            i += git_char_len(s, i)
+        }
+    }
+    out.push(n)
+    out
+}
+
+priv fn diff_inline_token_lines(s: str, toks: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + toks.len() * 2)
+    for k in 0..toks.len() - 1 {
+        let a = toks[k]
+        let b = toks[k + 1]
+        if a < b && s.byte(a) == '\n' {
+            out.push_byte(1)
+            out.push_u64(b - a)
+        } else {
+            out.push_str(s[a..b])
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn diff_apply_hunk_marks(
+    raw_lines: [str],
+    line_start: u64,
+    line_end: u64,
+    starts: [u64],
+    ranges: [(u64, u64)],
+    tab: u64,
+    mut dst: Vec<DiffCodeLine>,
+) {
+    let count = line_end - line_start
+    if count == 0 || ranges.is_empty() { return }
+    let per_line: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..count { per_line.push([]) }
+    let cont: Vec<bool> = Vec.filled(count, false)
+    for rg in ranges {
+        let a = rg.0
+        let b = rg.1
+        if a >= b { continue }
+        let first: u64 = 0
+        while first + 1 < count && starts[first + 1] <= a { first += 1 }
+        let last = first
+        while last + 1 < count && starts[last + 1] < b { last += 1 }
+        for li in first..last + 1 {
+            let line_off = starts[li]
+            let line_len = raw_lines[line_start + li].len()
+            let la = if a > line_off { a - line_off } else { 0 }
+            let lb = if b > line_off { std.num.min(b - line_off, line_len) } else { 0 }
+            if lb > la { git_push_range(mut per_line[li], la, lb) }
+        }
+        if last > first + 1 {
+            let first_raw = raw_lines[line_start + first]
+            let first_local = if a > starts[first] { a - starts[first] } else { 0 }
+            let last_raw = raw_lines[line_start + last]
+            let last_local = if b > starts[last] { std.num.min(b - starts[last], last_raw.len()) } else { 0 }
+            if diff_has_non_ws(first_raw, 0, first_local) && diff_has_non_ws(last_raw, last_local, last_raw.len()) {
+                for li in first + 1..last { cont[li] = true }
+            }
+        }
+    }
+    for li in 0..count {
+        let idx = line_start + li
+        let raw = raw_lines[idx]
+        let rgs = per_line[li]
+        dst[idx].marks_cover = diff_marks_cover_raw(raw, rgs.view_of())
+        dst[idx].continuous = cont[li]
+        let marks: Vec<DiffWordMark> = []
+        for rg in rgs {
+            let (ta, tb, ws) = diff_trim_mark(raw, rg.0, rg.1)
+            let ca = diff_col_of(raw, ta, tab)
+            let cb = std.num.min(diff_col_of(raw, tb, tab), GIT_UI_LINE_COLS)
+            if cb > ca {
+                marks.push(DiffWordMark { start: ca, end: cb, whitespace: ws })
+            }
+        }
+        dst[idx].marks = marks
+    }
+}
+
+priv fn diff_compute_inline_marks(
+    old_raw: [str],
+    new_raw: [str],
+    hunks: [DiffHunk],
+    tab: u64,
+    mut old_lines: Vec<DiffCodeLine>,
+    mut new_lines: Vec<DiffCodeLine>,
+) {
+    let budget: u64 = GIT_WORD_DIFF_BUDGET
+    for h in hunks {
+        if h.kind != DiffHunkKind.Modified { continue }
+        let olen = h.old_end - h.old_start
+        let nlen = h.new_end - h.new_start
+        if olen == 0 || nlen == 0 || olen > DIFF_INLINE_LIMIT || nlen > DIFF_INLINE_LIMIT { continue }
+        let old_cat = std.bytes.Bytes.new()
+        let old_starts: Vec<u64> = []
+        for i in h.old_start..h.old_end {
+            old_starts.push(old_cat.len())
+            old_cat.push_str(old_raw[i])
+            if i + 1 < h.old_end { old_cat.push_byte('\n') }
+        }
+        let new_cat = std.bytes.Bytes.new()
+        let new_starts: Vec<u64> = []
+        for j in h.new_start..h.new_end {
+            new_starts.push(new_cat.len())
+            new_cat.push_str(new_raw[j])
+            if j + 1 < h.new_end { new_cat.push_byte('\n') }
+        }
+        let os = std.text.from_utf8_lossy(old_cat.view_of())
+        let ns = std.text.from_utf8_lossy(new_cat.view_of())
+        if os.len() > 65536 || ns.len() > 65536 { continue }
+        let ta = diff_inline_tokens(os)
+        let tb = diff_inline_tokens(ns)
+        let cost = ta.len() + tb.len()
+        if cost > budget || ta.len() > 4096 || tb.len() > 4096 { continue }
+        budget -= cost
+        let la = diff_inline_token_lines(os, ta.view_of())
+        let lb = diff_inline_token_lines(ns, tb.view_of())
+        let old_ranges: Vec<(u64, u64)> = []
+        let new_ranges: Vec<(u64, u64)> = []
+        for e in diff.diff_lines(la.view_of(), lb.view_of()) {
+            if e.op == diff.EditOp.Delete {
+                git_push_range(mut old_ranges, ta[e.a_start], ta[e.a_start + e.a_len])
+            } else if e.op == diff.EditOp.Insert {
+                git_push_range(mut new_ranges, tb[e.b_start], tb[e.b_start + e.b_len])
+            }
+        }
+        diff_apply_hunk_marks(old_raw, h.old_start, h.old_end, old_starts.view_of(), old_ranges.view_of(), tab, mut old_lines)
+        diff_apply_hunk_marks(new_raw, h.new_start, h.new_end, new_starts.view_of(), new_ranges.view_of(), tab, mut new_lines)
+    }
+}
+
+// ---- DiffModel construction & layout ------------------------------------------------------------
+
+/// Shared finalizer for `diff_model_build` and `diff_model_from_patch`.
+priv fn diff_model_finish(
+    langs: LangTable,
+    path: str,
+    old_raw: [str],
+    new_raw: [str],
+    old_nos: [u64],
+    new_nos: [u64],
+    move hunks: Vec<DiffHunk>,
+    move picks: Vec<DiffHunkPick>,
+    tab_size: u64,
+    old_missing: bool,
+    new_missing: bool,
+    collapse: bool,
+    aligned: bool,
+    unified: bool,
+) -> DiffModel {
+    let tab = if tab_size == 0 { 4 } else { tab_size }
+    let first_line = if new_raw.len() > 0 { new_raw[0].clone() } else if old_raw.len() > 0 { old_raw[0].clone() } else { "" }
+    let lang = langs.detect(path, first_line)
+    let old_lines = diff_highlight_lines(langs, lang, old_raw, old_nos, tab)
+    let new_lines = diff_highlight_lines(langs, lang, new_raw, new_nos, tab)
+    diff_compute_inline_marks(old_raw, new_raw, hunks.view_of(), tab, mut old_lines, mut new_lines)
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for h in hunks {
+        adds += h.new_end - h.new_start
+        dels += h.old_end - h.old_start
+    }
+    let widest: u64 = 0
+    for l in old_lines { if l.cols > widest { widest = l.cols } }
+    for l in new_lines { if l.cols > widest { widest = l.cols } }
+    let m = DiffModel {
+        path: path.clone(),
+        lang,
+        old_lines,
+        new_lines,
+        hunks,
+        picks,
+        adds,
+        dels,
+        widest_cols: widest,
+        old_missing,
+        new_missing,
+        collapse,
+        aligned,
+        unified,
+    }
+    m.relayout()
+    m
+}
+
+/// Builds a complete syntax-highlighted, word-diffed, context-folded `DiffModel` from full old
+/// and new texts.
+priv fn diff_model_build(
+    langs: LangTable,
+    path: str,
+    old_text: Option<str>,
+    new_text: Option<str>,
+    tab_size: u64,
+    collapse: bool,
+    aligned: bool,
+    unified: bool,
+) -> DiffModel {
+    let old_missing = old_text.is_none()
+    let new_missing = new_text.is_none()
+    let old_r = if old_text is .Some(s) { diff_split_raw(s) } else { [] }
+    let new_r = if new_text is .Some(s) { diff_split_raw(s) } else { [] }
+    let hunks = diff_compute_hunks_raw(old_r.view_of(), new_r.view_of())
+    let old_raw: Vec<str> = Vec.with_capacity(old_r.len())
+    for l in old_r { old_raw.push(l.text.clone()) }
+    let new_raw: Vec<str> = Vec.with_capacity(new_r.len())
+    for l in new_r { new_raw.push(l.text.clone()) }
+    diff_model_finish(
+        langs, path, old_raw.view_of(), new_raw.view_of(), [], [], move hunks, [],
+        tab_size, old_missing, new_missing, collapse, aligned, unified,
+    )
+}
+
+/// Fallback constructor from a `GitFileDiff` when full file snapshots are unavailable (e.g. files
+/// over 4 MiB). Preserves real 1-based line numbers from the patch hunks.
+priv fn diff_model_from_patch(langs: LangTable, f: GitFileDiff, tab_size: u64, collapse: bool, aligned: bool, unified: bool) -> DiffModel {
+    let old_raw: Vec<str> = []
+    let new_raw: Vec<str> = []
+    let old_nos: Vec<u64> = []
+    let new_nos: Vec<u64> = []
+    let hunks: Vec<DiffHunk> = []
+    for h in f.hunks {
+        let next_old = if h.old_start > 0 { h.old_start } else { 1 }
+        let next_new = if h.new_start > 0 { h.new_start } else { 1 }
+        let i: u64 = 0
+        while i < h.lines.len() {
+            let l = h.lines[i]
+            if l.kind == GitLineKind.Context {
+                let on = l.old_no ?? next_old
+                let nn = l.new_no ?? next_new
+                old_raw.push(l.text.clone())
+                new_raw.push(l.text.clone())
+                old_nos.push(on)
+                new_nos.push(nn)
+                next_old = on + 1
+                next_new = nn + 1
+                i += 1
+            } else {
+                let os = old_raw.len()
+                let ns = new_raw.len()
+                while i < h.lines.len() && h.lines[i].kind != GitLineKind.Context {
+                    let cur = h.lines[i]
+                    if cur.kind == GitLineKind.Del {
+                        let on = cur.old_no ?? next_old
+                        old_raw.push(cur.text.clone())
+                        old_nos.push(on)
+                        next_old = on + 1
+                    } else {
+                        let nn = cur.new_no ?? next_new
+                        new_raw.push(cur.text.clone())
+                        new_nos.push(nn)
+                        next_new = nn + 1
+                    }
+                    i += 1
+                }
+                let oe = old_raw.len()
+                let ne = new_raw.len()
+                let kind: DiffHunkKind = if oe > os && ne > ns { .Modified } else if ne > ns { .Added } else { .Deleted }
+                hunks.push(DiffHunk { old_start: os, old_end: oe, new_start: ns, new_end: ne, kind })
+            }
+        }
+    }
+    diff_model_finish(
+        langs, f.new_path, old_raw.view_of(), new_raw.view_of(), old_nos.view_of(), new_nos.view_of(),
+        move hunks, [], tab_size, f.status == GitChange.Added, f.status == GitChange.Deleted,
+        collapse, aligned, unified,
+    )
+}
+
+/// Whether one side has no lines at all (new or deleted file: ribbons & overview marks suppressed).
+pub fn DiffModel.one_side_empty(m: DiffModel) -> bool {
+    m.old_lines.is_empty() || m.new_lines.is_empty()
+}
+
+/// Whether any gap is currently folded.
+pub fn DiffModel.shows_folds(m: DiffModel) -> bool {
+    !m.fold_rows.is_empty()
+}
+
+/// Whether left and right sides share one 1:1 scroll coordinate (`aligned` or `unified`).
+pub fn DiffModel.shares_scroll(m: DiffModel) -> bool {
+    m.aligned || m.unified
+}
+
+/// Emits plain unchanged lines `[old_from, old_from + len)` / `[new_from, new_from + len)`.
+priv fn diff_push_same_lines(mut m: DiffModel, old_from: u64, new_from: u64, len: u64, mut pos: f64) {
+    for k in 0..len {
+        m.left_rows.push(.Line { line: old_from + k, hunk: .None })
+        m.right_rows.push(.Line { line: new_from + k, hunk: .None })
+        m.unified_rows.push(.Same { old_line: old_from + k, new_line: new_from + k })
+    }
+    pos += len.to_f64()
+}
+
+/// Emits one collapsible span (folding interior when `can_fold && !is_expanded`), splitting around
+/// `pinned_new` so only `[pinned - DIFF_CONTEXT, pinned + DIFF_CONTEXT)` stays unfolded after a
+/// revert (matching Winc `diff_view/layout.rs:94-118`).
+priv fn diff_push_gap(
+    mut m: DiffModel,
+    gap: u64,
+    old_from: u64,
+    new_from: u64,
+    len: u64,
+    head: u64,
+    tail: u64,
+    mut pos: f64,
+) {
+    if len == 0 { return }
+    let can_fold = m.collapse && !m.hunks.is_empty() && len > head + tail + 1
+    let is_expanded = m.expanded.contains(gap)
+    if can_fold && !is_expanded {
+        // Check if `pinned_new` overlaps the foldable interior; if so, keep only pinned ± CONTEXT open.
+        if m.pinned_new is .Some((pa, pb)) {
+            let p_lo = if pa > DIFF_CONTEXT { pa - DIFF_CONTEXT } else { 0 }
+            let p_hi = pb + DIFF_CONTEXT
+            if p_hi > new_from && p_lo < new_from + len {
+                let keep_lo = if p_lo > new_from { p_lo - new_from } else { 0 }
+                let keep_hi = std.num.min(len, p_hi - new_from)
+                // Prefix before pinned range.
+                if keep_lo > head + 1 {
+                    diff_push_same_lines(mut m, old_from, new_from, head, mut pos)
+                    let h1 = keep_lo - head
+                    m.fold_rows.push(DiffFoldRow { gap, left_row: m.left_rows.len(), right_row: m.right_rows.len(), unified_row: m.unified_rows.len() })
+                    m.left_rows.push(.Fold { gap, start: old_from + head, count: h1 })
+                    m.right_rows.push(.Fold { gap, start: new_from + head, count: h1 })
+                    m.unified_rows.push(.Fold { gap, old_start: old_from + head, new_start: new_from + head, count: h1 })
+                    pos += 1.0
+                } else {
+                    diff_push_same_lines(mut m, old_from, new_from, keep_lo, mut pos)
+                }
+                // Pinned visible lines.
+                diff_push_same_lines(mut m, old_from + keep_lo, new_from + keep_lo, keep_hi - keep_lo, mut pos)
+                // Suffix after pinned range.
+                let rem = len - keep_hi
+                if rem > tail + 1 {
+                    let h2 = rem - tail
+                    m.fold_rows.push(DiffFoldRow { gap, left_row: m.left_rows.len(), right_row: m.right_rows.len(), unified_row: m.unified_rows.len() })
+                    m.left_rows.push(.Fold { gap, start: old_from + keep_hi, count: h2 })
+                    m.right_rows.push(.Fold { gap, start: new_from + keep_hi, count: h2 })
+                    m.unified_rows.push(.Fold { gap, old_start: old_from + keep_hi, new_start: new_from + keep_hi, count: h2 })
+                    pos += 1.0
+                    diff_push_same_lines(mut m, old_from + len - tail, new_from + len - tail, tail, mut pos)
+                } else {
+                    diff_push_same_lines(mut m, old_from + keep_hi, new_from + keep_hi, rem, mut pos)
+                }
+                return
+            }
+        }
+        diff_push_same_lines(mut m, old_from, new_from, head, mut pos)
+        let hidden = len - head - tail
+        m.fold_rows.push(DiffFoldRow {
+            gap,
+            left_row: m.left_rows.len(),
+            right_row: m.right_rows.len(),
+            unified_row: m.unified_rows.len(),
+        })
+        m.left_rows.push(.Fold { gap, start: old_from + head, count: hidden })
+        m.right_rows.push(.Fold { gap, start: new_from + head, count: hidden })
+        m.unified_rows.push(.Fold { gap, old_start: old_from + head, new_start: new_from + head, count: hidden })
+        pos += 1.0
+        diff_push_same_lines(mut m, old_from + len - tail, new_from + len - tail, tail, mut pos)
+        return
+    }
+    if can_fold && is_expanded {
+        let hidden = len - head - tail
+        m.open_folds.push(DiffOpenFold {
+            gap,
+            left_row: m.left_rows.len() + head,
+            right_row: m.right_rows.len() + head,
+            unified_row: m.unified_rows.len() + head,
+            count: hidden,
+        })
+    }
+    diff_push_same_lines(mut m, old_from, new_from, len, mut pos)
+}
+
+/// Rebuilds `left_rows`, `right_rows`, `unified_rows`, `knots`, `hunk_spans`, and fold records
+/// according to `collapse`, `aligned`, `unified`, and `expanded`.
+pub fn DiffModel.relayout(mut m: DiffModel) {
+    m.left_rows.clear()
+    m.right_rows.clear()
+    m.unified_rows.clear()
+    m.knots.clear()
+    m.hunk_spans.clear()
+    m.fold_rows.clear()
+    m.open_folds.clear()
+
+    let old_cursor: u64 = 0
+    let new_cursor: u64 = 0
+    let pos: f64 = 0.0
+    let nh = m.hunks.len()
+    m.knots.push(DiffKnot { pos: 0.0, left: 0.0, right: 0.0 })
+
+    for hi in 0..nh {
+        let h = m.hunks[hi]
+        let gap_len = if h.old_start > old_cursor { h.old_start - old_cursor } else { 0 }
+        let head: u64 = if hi == 0 { 0 } else { DIFF_CONTEXT }
+        let tail: u64 = DIFF_CONTEXT
+        diff_push_gap(mut m, hi, old_cursor, new_cursor, gap_len, head, tail, mut pos)
+
+        let l0 = m.left_rows.len()
+        let r0 = m.right_rows.len()
+        let u0 = m.unified_rows.len()
+        m.knots.push(DiffKnot { pos, left: l0.to_f64(), right: r0.to_f64() })
+
+        for l in h.old_start..h.old_end {
+            m.left_rows.push(.Line { line: l, hunk: .Some(hi) })
+            m.unified_rows.push(.Removed { old_line: l, hunk: hi })
+        }
+        for r in h.new_start..h.new_end {
+            m.right_rows.push(.Line { line: r, hunk: .Some(hi) })
+            m.unified_rows.push(.Added { new_line: r, hunk: hi })
+        }
+        let l1 = m.left_rows.len()
+        let r1 = m.right_rows.len()
+        let u1 = m.unified_rows.len()
+        let l_cnt = l1 - l0
+        let r_cnt = r1 - r0
+        let max_cnt = std.num.max(l_cnt, r_cnt)
+
+        if m.aligned && !m.unified {
+            let l_need = l0 + max_cnt
+            if m.left_rows.len() < l_need {
+                let extra = l_need - m.left_rows.len()
+                m.left_rows.reserve(extra)
+                for _ in 0..extra { m.left_rows.push(.Pad { hunk: hi }) }
+            }
+            let r_need = r0 + max_cnt
+            if m.right_rows.len() < r_need {
+                let extra = r_need - m.right_rows.len()
+                m.right_rows.reserve(extra)
+                for _ in 0..extra { m.right_rows.push(.Pad { hunk: hi }) }
+            }
+        }
+        m.hunk_spans.push(DiffHunkSpan {
+            left_start: l0, left_end: l1,
+            right_start: r0, right_end: r1,
+            unified_start: u0, unified_end: u1,
+        })
+
+        pos += if m.unified { (l_cnt + r_cnt).to_f64() } else { max_cnt.to_f64() }
+        m.knots.push(DiffKnot { pos, left: m.left_rows.len().to_f64(), right: m.right_rows.len().to_f64() })
+        old_cursor = h.old_end
+        new_cursor = h.new_end
+    }
+
+    let tail_len = if m.old_lines.len() > old_cursor { m.old_lines.len() - old_cursor } else { 0 }
+    let head_last: u64 = if nh == 0 { 0 } else { DIFF_CONTEXT }
+    diff_push_gap(mut m, nh, old_cursor, new_cursor, tail_len, head_last, 0, mut pos)
+    m.knots.push(DiffKnot { pos, left: m.left_rows.len().to_f64(), right: m.right_rows.len().to_f64() })
+    m.scroll_rows = if m.unified { m.unified_rows.len().to_f64() } else { pos }
+}
+
+/// Expands gap `gap` and relayouts.
+pub fn DiffModel.expand_gap(mut m: DiffModel, gap: u64) {
+    if !m.expanded.contains(gap) {
+        m.expanded.push(gap)
+        m.relayout()
+    }
+}
+
+/// Collapses gap `gap` and relayouts.
+pub fn DiffModel.collapse_gap(mut m: DiffModel, gap: u64) {
+    if m.expanded.contains(gap) {
+        m.expanded.retain { g => g != gap }
+        m.relayout()
+    }
+}
+
+/// Toggles collapse-unchanged mode; clears per-gap overrides on switch.
+pub fn DiffModel.toggle_collapse(mut m: DiffModel) {
+    m.collapse = !m.collapse
+    m.expanded.clear()
+    m.relayout()
+}
+
+/// Toggles Split vs Unified mode.
+pub fn DiffModel.toggle_unified(mut m: DiffModel) {
+    m.unified = !m.unified
+    m.relayout()
+}
+
+/// Visual row index corresponding to 0-based file line `target_line` on `right` (or unified rows
+/// when `m.unified` is true), matching Winc's `DiffView::row_of`.
+pub fn DiffModel.row_of(m: DiffModel, right: bool, target_line: u64) -> u64 {
+    if m.unified {
+        for ri in 0..m.unified_rows.len() {
+            match m.unified_rows[ri] {
+                .Same { old_line, new_line } => {
+                    let ln = if right { new_line } else { old_line }
+                    if ln >= target_line { return ri }
+                }
+                .Removed { old_line, .. } => if !right && old_line >= target_line { return ri }
+                .Added { new_line, .. } => if right && new_line >= target_line { return ri }
+                .Fold { old_start, new_start, count, .. } => {
+                    let s = if right { new_start } else { old_start }
+                    if target_line < s + count { return ri }
+                }
+            }
+        }
+        return m.unified_rows.len()
+    }
+    let rows = if right { m.right_rows } else { m.left_rows }
+    for ri in 0..rows.len() {
+        match rows[ri] {
+            .Line { line, .. } => if line >= target_line { return ri }
+            .Fold { start, count, .. } => if target_line < start + count { return ri }
+            .Pad { .. } => {}
+        }
+    }
+    rows.len()
+}
+
+/// Approximate 0-based right-side file line at scroll coordinate `pos` (used to preserve reading
+/// position accurately when toggling Split <-> Unified layout).
+pub fn DiffModel.new_line_at_scroll(m: DiffModel, pos: f64) -> u64 {
+    if m.unified {
+        let ri = if pos <= 0.0 { 0 } else { std.num.min(pos.floor().to_u64(), if m.unified_rows.len() > 0 { m.unified_rows.len() - 1 } else { 0 }) }
+        if ri < m.unified_rows.len() {
+            match m.unified_rows[ri] {
+                .Same { new_line, .. } => return new_line
+                .Added { new_line, .. } => return new_line
+                .Fold { new_start, .. } => return new_start
+                .Removed { hunk, .. } => if hunk < m.hunks.len() { return m.hunks[hunk].new_start }
+            }
+        }
+        return 0
+    }
+    let rrow = m.row_at(true, pos)
+    let ri = if rrow <= 0.0 { 0 } else { std.num.min(rrow.floor().to_u64(), if m.right_rows.len() > 0 { m.right_rows.len() - 1 } else { 0 }) }
+    if ri < m.right_rows.len() {
+        match m.right_rows[ri] {
+            .Line { line, .. } => return line
+            .Fold { start, .. } => return start
+            .Pad { hunk } => if hunk < m.hunks.len() { return m.hunks[hunk].new_end }
+        }
+    }
+    0
+}
+
+// ---- piecewise-linear scroll sync (Winc diff_view/layout.rs) ------------------------------------
+
+/// Maps shared scroll coordinate `pos` to fractional row index on left (`!right`) or right (`right`).
+pub fn DiffModel.row_at(m: DiffModel, right: bool, pos: f64) -> f64 {
+    if m.unified { return pos }
+    let n = m.knots.len()
+    if n == 0 { return pos }
+    if pos <= m.knots[0].pos {
+        let base = if right { m.knots[0].right } else { m.knots[0].left }
+        return base + (pos - m.knots[0].pos)
+    }
+    let last = m.knots[n - 1]
+    if pos >= last.pos {
+        let base = if right { last.right } else { last.left }
+        return base + (pos - last.pos)
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.knots[mid].pos < pos { lo = mid } else { hi = mid }
+    }
+    let a = m.knots[lo]
+    let b = m.knots[hi]
+    let va = if right { a.right } else { a.left }
+    let vb = if right { b.right } else { b.left }
+    let dp = b.pos - a.pos
+    if dp <= 0.000001 { return va }
+    va + (vb - va) * ((pos - a.pos) / dp)
+}
+
+/// Exact inverse of `row_at`: maps a side's row index to the shared scroll coordinate `pos`.
+pub fn DiffModel.pos_of(m: DiffModel, right: bool, row: f64) -> f64 {
+    if m.unified { return row }
+    let n = m.knots.len()
+    if n == 0 { return row }
+    let v0 = if right { m.knots[0].right } else { m.knots[0].left }
+    if row <= v0 { return m.knots[0].pos + (row - v0) }
+    let last = m.knots[n - 1]
+    let vn = if right { last.right } else { last.left }
+    if row >= vn { return last.pos + (row - vn) }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        let vm = if right { m.knots[mid].right } else { m.knots[mid].left }
+        if vm < row { lo = mid } else { hi = mid }
+    }
+    let a = m.knots[lo]
+    let b = m.knots[hi]
+    let va = if right { a.right } else { a.left }
+    let vb = if right { b.right } else { b.left }
+    let dv = vb - va
+    if dv <= 0.000001 { return a.pos }
+    a.pos + (b.pos - a.pos) * ((row - va) / dv)
+}
+
+/// Top fractional row shown on left (`!right`) or right (`right`) for shared scroll `pos` and
+/// `visible` rows tall viewport. Anchors at top when `pos == 0` and shifts smoothly to viewport
+/// midline (`visible / 2.0`), matching Winc's `side_scroll`.
+pub fn DiffModel.side_scroll(m: DiffModel, right: bool, pos: f64, visible: f64) -> f64 {
+    if m.shares_scroll() { return pos }
+    let side_len = (if right { m.right_rows.len() } else { m.left_rows.len() }).to_f64()
+    let half = visible * 0.5
+    let anchor = if pos < 0.0 { 0.0 } else if pos > half { half } else { pos }
+    let center = m.row_at(right, pos + anchor)
+    let raw = center - anchor
+    if raw < 0.0 { 0.0 } else if raw > side_len { side_len } else { raw }
+}
+
+/// Shared scroll position where hunk `h` starts.
+pub fn DiffModel.hunk_pos(m: DiffModel, h: u64) -> f64 {
+    if h >= m.hunks.len() { return 0.0 }
+    if m.unified { return m.hunk_spans[h].unified_start.to_f64() }
+    let ki = 1 + h * 2
+    if ki < m.knots.len() { m.knots[ki].pos } else { 0.0 }
+}
+
+/// `(old_start_pos, old_end_pos, new_start_pos, new_end_pos)` in scroll coordinates for the
+/// two-lane scrollbar overview ruler (`DIFF_LANES`).
+pub fn DiffModel.hunk_halves(m: DiffModel, h: u64) -> (f64, f64, f64, f64) {
+    if h >= m.hunks.len() { return (0.0, 0.0, 0.0, 0.0) }
+    let hk = m.hunks[h]
+    let ol = (hk.old_end - hk.old_start).to_f64()
+    let nl = (hk.new_end - hk.new_start).to_f64()
+    let base = m.hunk_pos(h)
+    if m.unified {
+        (base, base + ol, base + ol, base + ol + nl)
+    } else {
+        (base, base + ol, base, base + nl)
+    }
+}
+
+/// Maximum vertical scroll coordinate allowing Winc's 40% overscroll below the last row (plus
+/// keeping the hunk after any expanded near-EOF fold reachable at viewport top).
+pub fn DiffModel.max_scroll(m: DiffModel, visible: f64) -> f64 {
+    let total = m.scroll_rows
+    let normal = if total <= visible * 0.6 { 0.0 } else { total - visible * 0.6 }
+    let best = if normal < 0.0 { 0.0 } else { normal }
+    for of in m.open_folds {
+        if of.gap < m.hunks.len() {
+            let hp = m.hunk_pos(of.gap)
+            if hp > best { best = hp }
+        }
+    }
+    best
+}
+
+/// Which 0-based hunk index is closest to the viewport anchor (`2 / 7` counter in header).
+pub fn DiffModel.current_hunk(m: DiffModel, pos: f64, visible: f64) -> u64 {
+    let nh = m.hunks.len()
+    if nh == 0 { return 0 }
+    let focus_pos = pos + std.num.min(3.5, visible * 0.25)
+    let best: u64 = 0
+    for hi in 0..nh {
+        if m.hunk_pos(hi) <= focus_pos + 0.5 { best = hi } else { break }
+    }
+    best
+}

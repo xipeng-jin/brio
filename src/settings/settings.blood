@@ -1,0 +1,933 @@
+/// Editor settings: defaults, VS Code-style JSON keys, and the user-then-project merge
+/// (`$XDG_CONFIG_HOME/brio/settings.json` or `~/.config/brio/settings.json`, then
+/// `<project>/.brio/settings.json`). Files are JSONC (`//` and `/* */` comments, trailing
+/// commas); malformed files and values become warnings, never failures. Unknown keys are ignored.
+///
+/// Also here, in the same user config folder: workspace trust (`trust.json`: project folders
+/// allowed to run their own programs) and the user state store (`state.json`: setup flag, last
+/// version, recent folders, sessions). Until a project is trusted, the keys of its settings file
+/// that pick programs (`SETTINGS_PROJECT_GATED`) are skipped and reported in
+/// `SettingsLoad.gated`.
+namespace brio
+
+/// How whitespace is drawn (`editor.renderWhitespace`).
+@derive(Copy, Eq, Show)
+pub enum SettingsWhitespace { Off, Boundary, Selection, Trailing, All }
+
+/// When dirty buffers save themselves (`files.autoSave`).
+@derive(Copy, Eq, Show)
+pub enum SettingsAutoSave { Off, AfterDelay, OnFocusChange, OnWindowChange }
+
+/// Terminal palette choice (`terminal.integrated.theme`); `Follow` uses the editor theme.
+@derive(Copy, Eq, Show)
+pub enum SettingsTerminalTheme { Dark, Light, Follow }
+
+/// Light or dark UI (`workbench.appearance`); `Auto` follows the system.
+@derive(Copy, Eq, Show)
+pub enum SettingsAppearance { Auto, Light, Dark }
+
+/// An external program configured for one language (formatter or language server).
+@derive(Eq, Show)
+pub struct SettingsTool {
+    pub lang_id: str
+    pub command: str
+    pub args: Vec<str> = []
+}
+
+/// Every setting with its default; `Settings.default()` adds the default exclude globs.
+pub struct Settings {
+    /// `workbench.colorTheme`: `"dark"`, `"light"`, or a custom theme name.
+    pub theme: str = "dark"
+    /// `workbench.appearance`.
+    pub appearance: SettingsAppearance = .Auto
+    /// `workbench.lightTheme` / `workbench.darkTheme`: the theme for each appearance; empty
+    /// means `theme` (see `Settings.theme_name`).
+    pub light_theme: str = ""
+    pub dark_theme: str = ""
+    /// `workbench.fontSize` (UI text).
+    pub ui_font_size: f32 = 13.0
+    /// `workbench.fontFamily` (UI text); empty means the built-in UI face.
+    pub ui_font_family: str = ""
+    pub editor_font_size: f32 = 13.0
+    /// `editor.fontFamily`; empty means the built-in monospace face.
+    pub editor_font_family: str = ""
+    /// Line height as a multiple of the editor font size.
+    pub line_height: f32 = 1.5
+    pub tab_size: u64 = 4
+    pub insert_spaces: bool = true
+    pub word_wrap: bool = false
+    pub render_whitespace: SettingsWhitespace = .Selection
+    pub minimap: bool = true
+    pub sticky_scroll: bool = true
+    pub bracket_pair_colorization: bool = true
+    pub relative_line_numbers: bool = false
+    pub rulers: Vec<u64> = []
+    pub vim_mode: bool = false
+    pub keymap_preset: str = "vscode"
+    pub hot_exit: bool = true
+    pub update_url: str = ""
+    /// `files.exclude` as `(glob, enabled)`; a `false` entry disables a default.
+    pub files_exclude: Vec<(str, bool)> = []
+    /// `search.exclude`, applied on top of `files_exclude` for project search.
+    pub search_exclude: Vec<(str, bool)> = []
+    pub format_on_save: bool = false
+    pub formatters: Vec<SettingsTool> = []
+    pub language_servers: Vec<SettingsTool> = []
+    /// `lsp.select`: language id -> language-server program to use for it.
+    pub lsp_select: Vec<(str, str)> = []
+    /// `modules.lsp`.
+    pub lsp_enabled: bool = true
+    pub terminal_theme: SettingsTerminalTheme = .Follow
+    pub terminal_shell: str = "/bin/sh"
+    pub terminal_font_size: f32 = 13.0
+    pub auto_save: SettingsAutoSave = .Off
+    pub auto_save_delay_ms: u64 = 1000
+    /// `modules.git`.
+    pub git_enabled: bool = true
+    /// `modules.terminal`.
+    pub terminal_enabled: bool = true
+    /// `modules.plugins`.
+    pub plugins_enabled: bool = true
+    /// `locale`: UI language (`en`, `zh-CN`, `zh-TW`, ...).
+    pub locale: str = "en"
+}
+
+/// Settings plus the warnings collected while loading them.
+pub struct SettingsLoad {
+    pub settings: Settings
+    pub warnings: Vec<str> = []
+    /// Keys of the project settings file skipped because the project is not trusted (see
+    /// `SETTINGS_PROJECT_GATED`); empty when trusted or when it sets none of them.
+    pub gated: Vec<str> = []
+}
+
+/// Project settings keys that make brio run a program; ignored until the project is trusted
+/// (`trust_is_trusted`).
+pub const SETTINGS_PROJECT_GATED: [str; 4] = ["brio.formatters", "brio.languageServers", "lsp.select", "terminal.integrated.shell"]
+
+/// The built-in defaults (VS Code's default `files.exclude` / `search.exclude` globs plus
+/// Python caches).
+pub fn Settings.default() -> Settings {
+    Settings {
+        files_exclude: [
+            ("**/.git", true), ("**/.svn", true), ("**/.hg", true), ("**/CVS", true),
+            ("**/.DS_Store", true), ("**/Thumbs.db", true), ("**/__pycache__", true), ("**/*.pyc", true),
+        ],
+        search_exclude: [("**/node_modules", true), ("**/bower_components", true), ("**/*.code-search", true)],
+    }
+}
+
+/// `files.exclude` followed by `search.exclude`, the exclude list project search uses.
+pub fn Settings.search_excludes(s: Settings) -> Vec<(str, bool)> {
+    let out = s.files_exclude.clone()
+    for e in s.search_exclude { settings_put_glob(mut out, e.0, e.1) }
+    out
+}
+
+/// The configured formatter for `lang_id`, if any.
+pub fn Settings.formatter_for(s: Settings, lang_id: str) -> Option<SettingsTool> {
+    for t in s.formatters {
+        if t.lang_id == lang_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The configured language server for `lang_id`, if any.
+pub fn Settings.language_server_for(s: Settings, lang_id: str) -> Option<SettingsTool> {
+    for t in s.language_servers {
+        if t.lang_id == lang_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The program `lsp.select` picks for `lang_id`, if any.
+pub fn Settings.lsp_selected(s: Settings, lang_id: str) -> Option<str> {
+    for e in s.lsp_select {
+        if e.0 == lang_id { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+/// Whether the UI should be dark, given whether the system prefers dark.
+pub fn Settings.wants_dark(s: Settings, system_dark: bool) -> bool {
+    match s.appearance {
+        .Auto => system_dark,
+        .Light => false,
+        .Dark => true,
+    }
+}
+
+/// The theme name for a dark (or light) UI: `workbench.darkTheme` / `workbench.lightTheme`
+/// when set, else `workbench.colorTheme`.
+pub fn Settings.theme_name(s: Settings, dark: bool) -> str {
+    let picked: str = if dark { s.dark_theme.clone() } else { s.light_theme.clone() }
+    if picked.is_empty() { s.theme.clone() } else { picked }
+}
+
+/// Brio's user configuration folder: `$XDG_CONFIG_HOME/brio`, else `$HOME/.config/brio`;
+/// `None` when neither variable is set. Themes and plugins live below it.
+pub fn settings_config_dir() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() { return .Some(std.path.join(xdg, "brio")) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, ".config/brio"))
+}
+
+/// Settings files in merge order: the user file (when a config folder is known), then
+/// `<project_root>/.brio/settings.json`.
+pub fn settings_paths(project_root: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if settings_config_dir() is .Some(dir) { out.push(std.path.join(dir, "settings.json")) }
+    out.push(std.path.join(project_root, ".brio/settings.json"))
+    out
+}
+
+/// Defaults, `$SHELL` as the terminal shell, then every existing file of `settings_paths`. The
+/// project file's `SETTINGS_PROJECT_GATED` keys apply only when `trust_is_trusted(project_root)`.
+pub fn settings_load(project_root: str) -> SettingsLoad needs { std.sys.Fs, std.sys.Env } {
+    settings_load_with(project_root, trust_is_trusted(project_root))
+}
+
+/// `settings_load` with the project's trust decided by the caller.
+pub fn settings_load_with(project_root: str, trusted: bool) -> SettingsLoad needs { std.sys.Fs, std.sys.Env } {
+    let s = Settings.default()
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    if !shell.is_empty() { s.terminal_shell = shell }
+    let warnings: Vec<str> = []
+    let gated: Vec<str> = []
+    let project_file = std.path.join(project_root, ".brio/settings.json")
+    for p in settings_paths(project_root) {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(p)
+        let gate = !trusted && p == project_file
+        match text {
+            .Some(t) => warnings.append_move(settings_apply_doc(mut s, t, p, gate, mut gated)),
+            .None => warnings.push("$p: cannot read settings file"),
+        }
+    }
+    SettingsLoad { settings: s, warnings, gated }
+}
+
+/// Applies one JSONC settings document over `s`; returns warnings naming `origin`.
+priv fn settings_apply_json(mut s: Settings, text: str, origin: str) -> Vec<str> {
+    let gated: Vec<str> = []
+    settings_apply_doc(mut s, text, origin, false, mut gated)
+}
+
+/// Applies one document; with `gate`, `SETTINGS_PROJECT_GATED` keys are skipped and collected
+/// into `gated`. `editor.lineHeight` applies last so a pixel height divides by the document's
+/// own `editor.fontSize` wherever it appears.
+priv fn settings_apply_doc(mut s: Settings, text: str, origin: str, gate: bool, mut gated: Vec<str>) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let src = settings_strip_jsonc(text)
+    let c = std.json.Cursor.new(src)
+    let line_height: Option<std.json.Cursor> = .None
+    let parsed = try {
+        if !(c.kind()? is .Object) { c.as_null()? }
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if gate && settings_is_gated(key) {
+                if !gated.contains(key) { gated.push(key) }
+                continue
+            }
+            if key == "editor.lineHeight" {
+                line_height = .Some(f.value)
+                continue
+            }
+            if (try settings_apply_key(mut s, key, f.value)) is .Err(bad) {
+                warnings.push("$origin: invalid value for \"$key\": ${bad.format_in(src)}")
+            }
+        }
+    }
+    if parsed is .Err(bad) { warnings.push("$origin: ${bad.format_in(src)}") }
+    if line_height is .Some(v) {
+        if (try settings_apply_line_height(mut s, v)) is .Err(bad) {
+            warnings.push("$origin: invalid value for \"editor.lineHeight\": ${bad.format_in(src)}")
+        }
+    }
+    warnings
+}
+
+priv fn settings_is_gated(key: str) -> bool {
+    for k in SETTINGS_PROJECT_GATED {
+        if k == key { return true }
+    }
+    false
+}
+
+/// A multiple of the font size below 8, else a height in points.
+priv fn settings_apply_line_height(mut s: Settings, v: std.json.Cursor) fails { std.json.Bad } {
+    let h = settings_f32(v)?
+    if h > 0.0 { s.line_height = if h < 8.0 { h } else { h / s.editor_font_size } }
+}
+
+priv fn settings_f32(v: std.json.Cursor) -> f32 fails { std.json.Bad } { v.as_f64()?.to_f32() }
+
+priv fn settings_apply_key(mut s: Settings, key: str, v: std.json.Cursor) fails { std.json.Bad } {
+    match key {
+        "editor.fontSize" => s.editor_font_size = settings_f32(v)?,
+        "editor.fontFamily" => s.editor_font_family = v.as_str()?.trim(),
+        "editor.lineHeight" => settings_apply_line_height(mut s, v)?,
+        "editor.tabSize" => s.tab_size = std.num.max(v.as_u64()?, 1),
+        "editor.insertSpaces" => s.insert_spaces = v.as_bool()?,
+        "editor.wordWrap" => {
+            s.word_wrap = if v.kind()? is .Bool { v.as_bool()? } else { v.as_str()? != "off" }
+        },
+        "editor.renderWhitespace" => {
+            s.render_whitespace = match v.as_str()? {
+                "none" => .Off,
+                "boundary" => .Boundary,
+                "trailing" => .Trailing,
+                "all" => .All,
+                _ => .Selection,
+            }
+        },
+        "editor.formatOnSave" => s.format_on_save = v.as_bool()?,
+        "editor.minimap" => s.minimap = v.as_bool()?,
+        "editor.stickyScroll" => s.sticky_scroll = v.as_bool()?,
+        "editor.bracketPairColorization" => s.bracket_pair_colorization = v.as_bool()?,
+        "editor.relativeLineNumbers" => s.relative_line_numbers = v.as_bool()?,
+        "editor.rulers" => {
+            let rs: Vec<u64> = []
+            let c = v
+            while c.next_elem()? is .Some(e) {
+                let col = e.as_u64()?
+                if col > 0 { rs.push(col) }
+            }
+            s.rulers = rs
+        },
+        "editor.vimMode" => s.vim_mode = v.as_bool()?,
+        "keymap.preset" => {
+            let p = v.as_str()?.trim()
+            if !p.is_empty() { s.keymap_preset = p }
+        },
+        "files.hotExit" => s.hot_exit = v.as_bool()?,
+        "update.url" => s.update_url = v.as_str()?.trim(),
+        "workbench.colorTheme" => s.theme = v.as_str()?,
+        "workbench.appearance" => {
+            s.appearance = match v.as_str()? {
+                "light" => .Light,
+                "dark" => .Dark,
+                _ => .Auto,
+            }
+        },
+        "workbench.lightTheme" => s.light_theme = v.as_str()?,
+        "workbench.darkTheme" => s.dark_theme = v.as_str()?,
+        "workbench.fontSize" => s.ui_font_size = settings_f32(v)?,
+        "workbench.fontFamily" => s.ui_font_family = v.as_str()?.trim(),
+        "locale" => {
+            let l = v.as_str()?.trim()
+            if !l.is_empty() { s.locale = l }
+        },
+        "files.exclude" => settings_merge_globs(mut s.files_exclude, v)?,
+        "search.exclude" => settings_merge_globs(mut s.search_exclude, v)?,
+        "files.autoSave" => {
+            s.auto_save = match v.as_str()? {
+                "afterDelay" => .AfterDelay,
+                "onFocusChange" => .OnFocusChange,
+                "onWindowChange" => .OnWindowChange,
+                _ => .Off,
+            }
+        },
+        "files.autoSaveDelay" => s.auto_save_delay_ms = v.as_u64()?,
+        "terminal.integrated.theme" => {
+            s.terminal_theme = match v.as_str()? {
+                "dark" => .Dark,
+                "light" => .Light,
+                _ => .Follow,
+            }
+        },
+        "terminal.integrated.shell" => {
+            let sh = v.as_str()?
+            if !sh.is_empty() { s.terminal_shell = sh }
+        },
+        "terminal.integrated.fontSize" => s.terminal_font_size = settings_f32(v)?,
+        "brio.formatters" => settings_merge_tools(mut s.formatters, v)?,
+        "brio.languageServers" => settings_merge_tools(mut s.language_servers, v)?,
+        "lsp.select" => settings_merge_pairs(mut s.lsp_select, v)?,
+        "modules.git" => s.git_enabled = v.as_bool()?,
+        "modules.terminal" => s.terminal_enabled = v.as_bool()?,
+        "modules.lsp" => s.lsp_enabled = v.as_bool()?,
+        "modules.plugins" => s.plugins_enabled = v.as_bool()?,
+        _ => {},
+    }
+}
+
+/// Sets `glob` to `on`, replacing an existing entry for the same glob.
+priv fn settings_put_glob(mut list: Vec<(str, bool)>, glob: str, on: bool) {
+    for e in mut list {
+        if e.0 == glob {
+            e.1 = on
+            return
+        }
+    }
+    list.push((glob.clone(), on))
+}
+
+priv fn settings_merge_globs(mut list: Vec<(str, bool)>, v: std.json.Cursor) fails { std.json.Bad } {
+    let c = v
+    if !(c.kind()? is .Object) { c.as_null()? }
+    while c.next_field()? is .Some(f) {
+        // VS Code also allows `{"when": ...}` objects; treat them as enabled.
+        let on = if f.value.kind()? is .Bool { f.value.as_bool()? } else { true }
+        settings_put_glob(mut list, f.key_str()?, on)
+    }
+}
+
+/// Merges a `{"key": "value"}` object into `list`, a later key replacing an earlier one.
+priv fn settings_merge_pairs(mut list: Vec<(str, str)>, v: std.json.Cursor) fails { std.json.Bad } {
+    let c = v
+    if !(c.kind()? is .Object) { c.as_null()? }
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let value = f.value.as_str()?
+        list.retain { e => e.0 != key }
+        list.push((key, value))
+    }
+}
+
+priv fn settings_merge_tools(mut list: Vec<SettingsTool>, v: std.json.Cursor) fails { std.json.Bad } {
+    let c = v
+    if !(c.kind()? is .Object) { c.as_null()? }
+    while c.next_field()? is .Some(f) {
+        let lang = f.key_str()?
+        let command = f.value.field("command")?.as_str()?
+        let args: Vec<str> = []
+        if f.value.opt_field("args")? is .Some(a) {
+            let ac = a
+            while ac.next_elem()? is .Some(e) { args.push(e.as_str()?) }
+        }
+        list.retain { t => t.lang_id != lang }
+        list.push(SettingsTool { lang_id: lang, command, args })
+    }
+}
+
+/// `text` with a leading UTF-8 byte-order mark, JSONC comments and trailing commas blanked to
+/// spaces (byte offsets and line numbers are preserved, so `std.json` error positions still
+/// point into the original).
+pub fn settings_strip_jsonc(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i: u64 = 0
+    if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        b[0] = ' '
+        b[1] = ' '
+        b[2] = ' '
+        i = 3
+    }
+    let in_str = false
+    while i < n {
+        let c = b[i]
+        if in_str {
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            i += 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            while i < n && b[i] != '\n' {
+                b[i] = ' '
+                i += 1
+            }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            b[i] = ' '
+            b[i + 1] = ' '
+            i += 2
+            while i < n && !(b[i] == '*' && i + 1 < n && b[i + 1] == '/') {
+                if b[i] != '\n' { b[i] = ' ' }
+                i += 1
+            }
+            if i < n {
+                b[i] = ' '
+                if i + 1 < n { b[i + 1] = ' ' }
+                i += 2
+            }
+        } else {
+            i += 1
+        }
+    }
+    // Trailing commas: a `,` followed only by whitespace before `}` or `]`.
+    in_str = false
+    i = 0
+    while i < n {
+        let c = b[i]
+        if in_str {
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+        } else if c == '"' {
+            in_str = true
+        } else if c == ',' {
+            let k = i + 1
+            while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') { k += 1 }
+            if k < n && (b[k] == '}' || b[k] == ']') { b[i] = ' ' }
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+// ---- Writing user settings ----
+
+/// A settings file that could not be updated.
+@derive(Eq, Show)
+pub struct SettingsError {
+    pub message: str
+}
+
+/// The user settings file, `<settings_config_dir>/settings.json`.
+pub fn settings_user_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = settings_config_dir() else { return .None }
+    .Some(std.path.join(dir, "settings.json"))
+}
+
+/// `text` (a JSONC settings document; blank counts as `{}`) with top-level `key` set to the raw
+/// JSON `json_value`, pretty-printed. Every other key and its value is kept in order (comments
+/// are not); duplicates of `key` collapse into one. Fails, changing nothing, when `text` is not
+/// a JSON object or `json_value` is not valid JSON.
+pub fn settings_set_key(text: str, key: str, json_value: str) -> str fails { SettingsError } {
+    let _ = std.json.format_pretty(json_value) catch {
+        std.json.Bad { .. } => fail SettingsError { message: "value for \"$key\" is not valid JSON" },
+    }
+    let src = settings_strip_jsonc(text)
+    let entries = settings_doc_entries(src) catch {
+        SettingsError { message } => fail SettingsError { message },
+        bad => fail SettingsError { message: "settings file is not valid JSON: ${bad.format_in(src)}" },
+    }
+    let opts = std.json.PutStrOptions {}
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let wrote = false
+    for e in entries {
+        let is_key = e.0 == key
+        if is_key && wrote { continue }
+        if b.len() > 1 { b.push_byte(',') }
+        std.json.push_str_with(mut b, e.0, opts)
+        b.push_byte(':')
+        b.push_str(if is_key { json_value.trim() } else { e.1.clone() })
+        if is_key { wrote = true }
+    }
+    if !wrote {
+        if b.len() > 1 { b.push_byte(',') }
+        std.json.push_str_with(mut b, key, opts)
+        b.push_byte(':')
+        b.push_str(json_value.trim())
+    }
+    b.push_byte('}')
+    let raw = b.into_str_lossy()
+    let pretty = std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => fail SettingsError { message: "cannot rebuild the settings document" },
+    }
+    "$pretty\n"
+}
+
+/// Top-level `(key, raw value)` pairs of an object document (none for a blank one).
+priv fn settings_doc_entries(src: str) -> Vec<(str, str)> fails { std.json.Bad, SettingsError } {
+    let out: Vec<(str, str)> = []
+    if src.trim().is_empty() { return out }
+    let c = std.json.Cursor.new(src)
+    if !(c.kind()? is .Object) { fail SettingsError { message: "settings file is not a JSON object" } }
+    while c.next_field()? is .Some(f) {
+        out.push((f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?)))
+    }
+    out
+}
+
+/// Sets user setting `key` to raw JSON `json_value` in the user `settings.json` (creating it and
+/// its folder), keeping every other key; written atomically (temp file + rename). Fails without
+/// touching the file when it cannot be read or parsed.
+pub fn settings_write_user(key: str, json_value: str) needs { std.sys.Fs, std.sys.Env } fails { SettingsError } {
+    let .Some(path) = settings_user_path() else { fail SettingsError { message: "no user config folder (set XDG_CONFIG_HOME or HOME)" } }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => fail SettingsError { message: "$path: $kind" },
+    }
+    let text = if exists {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail SettingsError { message: "$path: $kind" },
+            std.Malformed { .. } => fail SettingsError { message: "$path: not UTF-8" },
+        }
+    } else {
+        ""
+    }
+    let out = settings_set_key(text, key, json_value)?
+    settings_write_file(path, out) catch {
+        std.sys.IoError { kind, .. } => fail SettingsError { message: "$path: $kind" },
+    }
+}
+
+/// Writes `text` to `path` atomically, creating the parent folder.
+priv fn settings_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir.to_owned())? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+/// `p` with `.`/`..` folded and no trailing slash (except the root).
+priv fn settings_path_key(p: str) -> str {
+    let n = std.path.normalize(p)
+    if n.len() > 1 && n.ends_with("/") { n[..n.len() - 1].clone() } else { n }
+}
+
+/// Whether `path` is folder `dir` or lies below it (both already `settings_path_key`ed).
+priv fn settings_path_within(dir: str, path: str) -> bool {
+    if path == dir { return true }
+    if dir == "/" { return path.starts_with("/") }
+    path.starts_with(dir) && path.len() > dir.len() && path.byte(dir.len()) == '/'
+}
+
+// ---- Workspace trust ----
+
+/// A project-local capability that runs programs chosen by the project, so it waits until the
+/// project is trusted (`trust_is_trusted`).
+@derive(Copy, Eq, Show)
+pub enum TrustCap {
+    /// `.brio/run.json` run configurations.
+    RunConfigs,
+    /// Plugins in `.brio/plugins/` (commands, language servers, formatters).
+    Plugins,
+    /// Language servers, formatters, or `lsp.select` picked by `.brio/settings.json`.
+    Tools,
+    /// The terminal shell picked by `.brio/settings.json`.
+    Shell,
+}
+
+/// Trusted project folders, stored as `{"trusted": ["/abs/folder", ...]}` in `trust.json`.
+/// Trusting a folder trusts everything below it.
+@derive(Eq, Show)
+pub struct TrustStore {
+    pub roots: Vec<str> = []
+}
+
+/// Reads a `trust.json` document; anything malformed reads as untrusted.
+pub fn TrustStore.parse(text: str) -> TrustStore {
+    let t = TrustStore {}
+    let src = settings_strip_jsonc(text)
+    let listed = trust_parse_roots(std.json.Cursor.new(src)) catch {
+        std.json.Bad { .. } => [],
+    }
+    for r in listed { t.grant(r) }
+    t
+}
+
+/// The strings of the `trusted` array.
+priv fn trust_parse_roots(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.opt_field("trusted")? else { return out }
+    let it = list
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Str { out.push(e.as_str()?) }
+    }
+    out
+}
+
+/// The store as `trust.json` text.
+pub fn TrustStore.format(t: TrustStore) -> str {
+    let opts = std.json.PutStrOptions {}
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"trusted\":[")
+    for i in 0..t.roots.len() {
+        if i > 0 { b.push_byte(',') }
+        std.json.push_str_with(mut b, t.roots[i], opts)
+    }
+    b.push_str("]}")
+    let raw = b.into_str_lossy()
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+/// Whether absolute folder `root` or one of its ancestors is trusted (compared lexically).
+pub fn TrustStore.contains(t: TrustStore, root: str) -> bool {
+    if root.is_empty() || !std.path.is_abs(root) { return false }
+    let k = settings_path_key(root)
+    for r in t.roots {
+        if settings_path_within(r, k) { return true }
+    }
+    false
+}
+
+/// Trusts absolute folder `root` (relative paths are ignored).
+pub fn TrustStore.grant(mut t: TrustStore, root: str) {
+    if root.is_empty() || !std.path.is_abs(root) { return }
+    let k = settings_path_key(root)
+    if !t.roots.contains(k) { t.roots.push(k) }
+}
+
+/// Stops trusting `root` and every trusted folder below it. A trusted ancestor of `root`
+/// still covers it.
+pub fn TrustStore.revoke(mut t: TrustStore, root: str) {
+    if root.is_empty() { return }
+    let k = settings_path_key(root)
+    t.roots.retain { r => !settings_path_within(k, r) }
+}
+
+/// `<settings_config_dir>/trust.json`.
+pub fn trust_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = settings_config_dir() else { return .None }
+    .Some(std.path.join(dir, "trust.json"))
+}
+
+/// The persisted trust store (empty when missing or unreadable).
+pub fn trust_load() -> TrustStore needs { std.sys.Fs, std.sys.Env } {
+    let .Some(p) = trust_path() else { return TrustStore {} }
+    let text: Option<str> = try std.sys.Fs.read_text(p)
+    TrustStore.parse(text ?? "")
+}
+
+/// Persists `t` atomically (temp file + rename).
+pub fn trust_save(t: TrustStore) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(p) = trust_path() else { fail std.sys.io(.NotFound, "trust.json") }
+    settings_write_file(p, t.format())?
+}
+
+/// `root` with symlinks resolved when it exists, else folded lexically.
+priv fn trust_canonical(root: str) -> str needs { std.sys.Fs } {
+    settings_path_key((try std.sys.Fs.resolve(root)).ok() ?? root.clone())
+}
+
+/// Whether project folder `root` (or an ancestor) is trusted to run its own programs: project
+/// run configurations, project plugins, and tools or a shell picked by project settings.
+pub fn trust_is_trusted(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if root.is_empty() { return false }
+    let t = trust_load()
+    t.contains(trust_canonical(root)) || t.contains(root)
+}
+
+/// Trusts project folder `root` (stored with symlinks resolved) and persists the choice.
+pub fn trust_grant(root: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let t = trust_load()
+    t.grant(trust_canonical(root))
+    trust_save(t)?
+}
+
+/// Stops trusting `root` and folders below it, and persists the choice. A trusted ancestor
+/// still covers it: check `trust_is_trusted` afterwards.
+pub fn trust_revoke(root: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let t = trust_load()
+    t.revoke(trust_canonical(root))
+    t.revoke(root)
+    trust_save(t)?
+}
+
+/// The program-running capabilities project `root` asks for on disk, trusted or not:
+/// a `.brio/run.json`, plugins under `.brio/plugins/`, and gated keys in `.brio/settings.json`.
+pub fn trust_project_caps(root: str) -> Vec<TrustCap> needs { std.sys.Fs } {
+    let out: Vec<TrustCap> = []
+    if std.sys.Fs.exists(run_config_path(root)) ?? false { out.push(.RunConfigs) }
+    let pdir = std.path.join(root, ".brio/plugins")
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(pdir) ?? []
+    let has_plugin = for e in entries {
+        if std.sys.Fs.exists(std.path.join(std.path.join(pdir, e.name), "plugin.json")) ?? false { break true }
+    } else {
+        false
+    }
+    if has_plugin { out.push(.Plugins) }
+    let sp = std.path.join(root, ".brio/settings.json")
+    let text: Option<str> = try std.sys.Fs.read_text(sp)
+    if text is .Some(t) {
+        let scratch = Settings.default()
+        let gated: Vec<str> = []
+        let _ = settings_apply_doc(mut scratch, t, sp, true, mut gated)
+        if gated.contains("brio.formatters") || gated.contains("brio.languageServers") || gated.contains("lsp.select") { out.push(.Tools) }
+        if gated.contains("terminal.integrated.shell") { out.push(.Shell) }
+    }
+    out
+}
+
+/// The capabilities of project `root` that are blocked right now: `trust_project_caps` when the
+/// project is not trusted, else none. Non-empty means the UI should offer to trust the folder.
+pub fn trust_gated_caps(root: str) -> Vec<TrustCap> needs { std.sys.Fs, std.sys.Env } {
+    if trust_is_trusted(root) { return [] }
+    trust_project_caps(root)
+}
+
+// ---- User state (`state.json`) ----
+
+/// Recent folders/files kept, most recent first.
+pub const STATE_RECENT_MAX: u64 = 20
+
+/// Project sessions kept, most recently saved first.
+pub const STATE_SESSIONS_MAX: u64 = 50
+
+/// One open file of a session and the (0-based) line its caret was on.
+@derive(Eq, Show)
+pub struct UserSessionFile {
+    pub path: str
+    pub line: u64 = 0
+}
+
+/// The open files of one project folder, in tab order, and the active one (empty for none).
+@derive(Eq, Show)
+pub struct UserSession {
+    pub root: str
+    pub files: Vec<UserSessionFile> = []
+    pub active: str = ""
+}
+
+/// What brio remembers between runs, apart from settings: whether first-run setup finished,
+/// the version that last ran (to offer release notes after an update), recent folders/files,
+/// and per-project sessions. Stored as JSON in `<settings_config_dir>/state.json`.
+@derive(Eq, Show)
+pub struct UserState {
+    pub setup_done: bool = false
+    pub last_version: str = ""
+    pub recent: Vec<str> = []
+    pub sessions: Vec<UserSession> = []
+}
+
+/// Reads a `state.json` document; malformed parts read as their defaults.
+pub fn UserState.parse(text: str) -> UserState {
+    let s = UserState {}
+    let src = settings_strip_jsonc(text)
+    let c = std.json.Cursor.new(src)
+    s.setup_done = (try c.bool_or("setupDone", false)).ok() ?? false
+    s.last_version = (try c.str_or("lastVersion", "")).ok() ?? ""
+    s.recent = state_parse_recent(c) catch {
+        std.json.Bad { .. } => [],
+    }
+    s.sessions = state_parse_sessions(c) catch {
+        std.json.Bad { .. } => [],
+    }
+    s
+}
+
+/// The `recent` strings, deduped and capped.
+priv fn state_parse_recent(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.opt_field("recent")? else { return out }
+    let it = list
+    while it.next_elem()? is .Some(e) {
+        if !(e.kind()? is .Str) { continue }
+        let p = e.as_str()?
+        if !p.is_empty() && !out.contains(p) && out.len() < STATE_RECENT_MAX { out.push(p) }
+    }
+    out
+}
+
+/// The well-formed `sessions` entries (malformed ones are skipped), capped.
+priv fn state_parse_sessions(c: std.json.Cursor) -> Vec<UserSession> fails { std.json.Bad } {
+    let out: Vec<UserSession> = []
+    let .Some(list) = c.opt_field("sessions")? else { return out }
+    let it = list
+    while it.next_elem()? is .Some(e) {
+        if out.len() >= STATE_SESSIONS_MAX { break }
+        let parsed = state_parse_session(e) catch {
+            std.json.Bad { .. } => continue,
+        }
+        out.push(parsed)
+    }
+    out
+}
+
+priv fn state_parse_session(e: std.json.Cursor) -> UserSession fails { std.json.Bad } {
+    let sess = UserSession { root: e.field("root")?.as_str()?, active: e.str_or("active", "")? }
+    if e.opt_field("files")? is .Some(files) {
+        let it = files
+        while it.next_elem()? is .Some(f) {
+            let path = f.str_or("path", "")?
+            if !path.is_empty() { sess.files.push(UserSessionFile { path, line: f.u64_or("line", 0)? }) }
+        }
+    }
+    sess
+}
+
+/// The state as `state.json` text.
+pub fn UserState.format(s: UserState) -> str {
+    let opts = std.json.PutStrOptions {}
+    let b = std.bytes.Bytes.new()
+    b.push_str(if s.setup_done { "{\"setupDone\":true" } else { "{\"setupDone\":false" })
+    b.push_str(",\"lastVersion\":")
+    std.json.push_str_with(mut b, s.last_version, opts)
+    b.push_str(",\"recent\":[")
+    for i in 0..s.recent.len() {
+        if i > 0 { b.push_byte(',') }
+        std.json.push_str_with(mut b, s.recent[i], opts)
+    }
+    b.push_str("],\"sessions\":[")
+    for i in 0..s.sessions.len() {
+        let sess = s.sessions[i]
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"root\":")
+        std.json.push_str_with(mut b, sess.root, opts)
+        b.push_str(",\"active\":")
+        std.json.push_str_with(mut b, sess.active, opts)
+        b.push_str(",\"files\":[")
+        for k in 0..sess.files.len() {
+            if k > 0 { b.push_byte(',') }
+            b.push_str("{\"path\":")
+            std.json.push_str_with(mut b, sess.files[k].path, opts)
+            b.push_str(",\"line\":")
+            b.push_u64(sess.files[k].line)
+            b.push_byte('}')
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    let raw = b.into_str_lossy()
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+/// Puts `path` (folded with `std.path.normalize`) first in `s.recent`, dropping an older entry
+/// for it and anything past `STATE_RECENT_MAX`.
+pub fn state_push_recent(mut s: UserState, path: str) {
+    if path.is_empty() { return }
+    let k = settings_path_key(path)
+    let out: Vec<str> = [k.clone()]
+    for r in s.recent {
+        if r != k && out.len() < STATE_RECENT_MAX { out.push(r.clone()) }
+    }
+    s.recent = out
+}
+
+/// The saved session of project folder `root`.
+pub fn UserState.session(s: UserState, root: str) -> Option<UserSession> {
+    let k = settings_path_key(root)
+    for sess in s.sessions {
+        if sess.root == k { return .Some(sess.clone()) }
+    }
+    .None
+}
+
+/// Saves `session` (replacing the one for the same folder) as the most recent.
+pub fn UserState.put_session(mut s: UserState, move session: UserSession) {
+    let sess = session
+    sess.root = settings_path_key(sess.root)
+    let k = sess.root.clone()
+    let out: Vec<UserSession> = [sess]
+    for old in s.sessions {
+        if old.root != k && out.len() < STATE_SESSIONS_MAX { out.push(old.clone()) }
+    }
+    s.sessions = out
+}
+
+/// Whether to offer release notes: a different version ran last (not on the first run ever).
+pub fn UserState.release_notes_due(s: UserState, current_version: str) -> bool {
+    !s.last_version.is_empty() && s.last_version != current_version
+}
+
+/// `<settings_config_dir>/state.json`.
+pub fn state_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = settings_config_dir() else { return .None }
+    .Some(std.path.join(dir, "state.json"))
+}
+
+/// The persisted user state (defaults when missing or unreadable).
+pub fn state_load() -> UserState needs { std.sys.Fs, std.sys.Env } {
+    let .Some(p) = state_path() else { return UserState {} }
+    let text: Option<str> = try std.sys.Fs.read_text(p)
+    UserState.parse(text ?? "")
+}
+
+/// Persists `s` atomically (temp file + rename), creating the config folder.
+pub fn state_save(s: UserState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(p) = state_path() else { fail std.sys.io(.NotFound, "state.json") }
+    settings_write_file(p, s.format())?
+}

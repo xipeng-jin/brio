@@ -1,0 +1,508 @@
+/// Update manifests, signatures, downloads and the update state machine, without network access:
+/// manifests are signed here with a throwaway test seed, and finished `curl` jobs are faked.
+namespace brio
+
+priv const UPDATE_TEST_SEED: [u8; 32] = [7u8; 32]
+/// The bytes of the fake new build.
+priv const UPDATE_TEST_BUILD: str = "new brio"
+
+priv fn update_test_key() -> [u8; 32] { std.crypto.ed25519_public(UPDATE_TEST_SEED) }
+
+priv fn update_test_asset(platform: str, data: str) -> UpdateAsset {
+    let bytes = std.bytes.of_str(data)
+    UpdateAsset {
+        platform: platform.clone()
+        url: "https://example.invalid/brio-${platform}"
+        sha256: std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        size: bytes.len()
+    }
+}
+
+/// A manifest for `version` signed with the test seed.
+priv fn update_test_manifest(version: str) -> UpdateManifest {
+    let m = UpdateManifest {
+        version: version.clone()
+        notes: "## Fixed\n\n- Faster `open`.\n"
+        assets: [update_test_asset("linux-x86_64", UPDATE_TEST_BUILD), update_test_asset("macos-arm64", "mac build")]
+    }
+    m.signature = std.crypto.ed25519_sign(UPDATE_TEST_SEED, update_signed_bytes(m))
+    m
+}
+
+/// `m` as `latest.json` text, with the assets in reverse order and extra whitespace.
+priv fn update_test_json(m: UpdateManifest) -> str {
+    let s = "{\n  \"version\": \"${m.version}\",\n  \"notes\": "
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, m.notes, std.json.PutStrOptions {})
+    s.push(b.to_str() ?? "\"\"")
+    s.push(",\n  \"assets\": {")
+    let i = m.assets.len()
+    while i > 0 {
+        i -= 1
+        let a = m.assets[i]
+        s.push(" \"${a.platform}\": { \"size\": ${a.size}, \"url\": \"${a.url}\", \"sha256\": \"${a.sha256}\" }")
+        if i > 0 { s.push(",") }
+    }
+    s.push(" },\n  \"signature\": \"${std.enc.base64_str(m.signature.view_of(), .Standard)}\"\n}\n")
+    s
+}
+
+priv fn update_test_done(id: u64, kind: str, end: HostJobEnd, code: i64, stdout: str, stderr: str) -> HostJobDone {
+    HostJobDone { id, kind: kind.clone(), end, code, stdout: std.bytes.Bytes.from_vec(std.bytes.of_str(stdout)), stderr: stderr.clone() }
+}
+
+priv fn update_test_last_toast(app: App) -> str {
+    if app.toasts.len() == 0 { return "" }
+    app.toasts[app.toasts.len() - 1].text.clone()
+}
+
+/// The args of the last queued job command, or `[]`.
+priv fn update_test_last_job(app: App) -> (str, Vec<str>) {
+    if app.job_ops.len() == 0 { return ("", []) }
+    match app.job_ops[app.job_ops.len() - 1] {
+        .Command { cmd, .. } => (cmd.program.clone(), cmd.args.clone())
+        .Spec(_) | .Cancel(_) => ("", [])
+    }
+}
+
+// ---- manifest -------------------------------------------------------------------------------------
+
+test "a signed manifest parses from JSON in any key order and verifies with its key" {
+    let m = update_test_manifest("0.2.1")
+    let back = UpdateManifest.parse(update_test_json(m))?
+    assert back.version == "0.2.1"
+    assert back.notes == m.notes
+    assert back.assets.len() == 2
+    assert update_signed_bytes(back) == update_signed_bytes(m)
+    assert update_manifest_verified(back, update_test_key())
+}
+
+test "the embedded placeholder key does not verify a manifest signed by another key" {
+    let m = update_test_manifest("0.2.1")
+    assert !update_manifest_verified(m, UPDATE_PUBLIC_KEY)
+}
+
+test "changing any signed field breaks the signature" {
+    let key = update_test_key()
+    let v = update_test_manifest("0.2.1")
+    v.version = "0.2.2"
+    assert !update_manifest_verified(v, key)
+    let n = update_test_manifest("0.2.1")
+    n.notes = "## Fixed\n\n- Nothing.\n"
+    assert !update_manifest_verified(n, key)
+    let u = update_test_manifest("0.2.1")
+    u.assets[0].url = "https://evil.invalid/brio"
+    assert !update_manifest_verified(u, key)
+    let h = update_test_manifest("0.2.1")
+    h.assets[1].sha256 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("other").view_of()))
+    assert !update_manifest_verified(h, key)
+    let extra = update_test_manifest("0.2.1")
+    extra.assets.push(update_test_asset("windows-x86_64", "win"))
+    assert !update_manifest_verified(extra, key)
+    let short = update_test_manifest("0.2.1")
+    short.signature = []
+    assert !update_manifest_verified(short, key)
+}
+
+test "the signed form lists assets sorted by platform after the version and notes digest" {
+    let m = update_test_manifest("0.2.1")
+    let text = std.text.from_utf8_lossy(update_signed_bytes(m).view_of())
+    let lines = text.lines()
+    assert lines.len() == 5
+    assert lines[0] == "brio-update-manifest-v1"
+    assert lines[1] == "version=0.2.1"
+    assert lines[2].starts_with("notes-sha256=") && lines[2].len() == 13 + 64
+    assert lines[3].starts_with("asset=linux-x86_64 8 ")
+    assert lines[4].starts_with("asset=macos-arm64 ")
+}
+
+test "malformed or unsafe manifests are refused with a reason" {
+    let good = update_test_manifest("0.2.1")
+    assert (try UpdateManifest.parse("[1]")) is .Err(_)
+    assert (try UpdateManifest.parse("{\"version\": ")) is .Err(_)
+    let unsigned = good.clone()
+    unsigned.signature = []
+    let unsigned_json = update_test_json(unsigned).replace("\"signature\": \"\"", "\"x\": 1")
+    assert (try UpdateManifest.parse(unsigned_json)) is .Err(UpdateError { message }) && message.contains("not signed")
+    let http = good.clone()
+    http.assets[0].url = "http://example.invalid/brio"
+    assert (try UpdateManifest.parse(update_test_json(http))) is .Err(UpdateError { message }) && message.contains("https")
+    let upper = good.clone()
+    upper.assets[0].sha256 = upper.assets[0].sha256.replace("a", "A").replace("b", "B").replace("c", "C")
+    assert (try UpdateManifest.parse(update_test_json(upper))) is .Err(_)
+    let huge = good.clone()
+    huge.assets[0].size = 1u64 << 40
+    assert (try UpdateManifest.parse(update_test_json(huge))) is .Err(_)
+    let bad_version = good.clone()
+    bad_version.version = "v0.2.1"
+    assert (try UpdateManifest.parse(update_test_json(bad_version))) is .Err(_)
+    let dup = update_test_json(good).replace("\"version\": \"0.2.1\",", "\"version\": \"0.2.1\", \"version\": \"9.0.0\",")
+    assert (try UpdateManifest.parse(dup)) is .Err(UpdateError { message }) && message.contains("repeats")
+}
+
+// ---- downloads, versions, platforms ---------------------------------------------------------------
+
+test "a download matches only with the signed length and SHA-256" {
+    let a = update_test_asset("linux-x86_64", UPDATE_TEST_BUILD)
+    assert a.size == 8
+    assert update_asset_matches(std.bytes.of_str(UPDATE_TEST_BUILD).view_of(), a)
+    assert !update_asset_matches(std.bytes.of_str("new briO").view_of(), a)
+    assert !update_asset_matches(std.bytes.of_str("new brio!").view_of(), a)
+    let hello = update_test_asset("x", "hello")
+    assert hello.sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+
+test "versions compare by semantic version precedence" {
+    assert update_version_newer("0.2.1", "0.2.0")
+    assert !update_version_newer("0.2.0", "0.2.0")
+    assert !update_version_newer("0.1.9", "0.2.0")
+    assert update_version_newer("0.10.0", "0.9.9")
+    assert update_version_newer("1.0.0", "1.0.0-rc.1")
+    assert update_version_newer("1.0.0-rc.2", "1.0.0-rc.1")
+    assert update_version_newer("1.0.0-rc.10", "1.0.0-rc.9")
+    assert update_version_newer("1.0.0-alpha.beta", "1.0.0-alpha.1")
+    assert update_version_newer("1.0.0-alpha.1", "1.0.0-alpha")
+    assert !update_version_newer("1.0.0+build.2", "1.0.0+build.1")
+}
+
+test "malformed versions never count as newer" {
+    assert (try semver.Version.parse("1.2")).is_err()
+    assert (try semver.Version.parse("01.2.3")).is_err()
+    assert (try semver.Version.parse("v1.2.3")).is_err()
+    assert (try semver.Version.parse("1.2.3-")).is_err()
+    assert (try semver.Version.parse("1.2.3-01")).is_err()
+    assert (try semver.Version.parse("1.2.3+")).is_err()
+    let v = semver.Version.parse("1.2.3-rc.1+b.5")?
+    assert v.major == 1 && v.minor == 2 && v.patch == 3
+    assert v.pre.as_str() == "rc.1"
+    assert v.build.as_str() == "b.5"
+    assert !update_version_newer("99", "0.2.0")
+    assert !update_version_newer("9.0.0", "garbage")
+}
+
+test "the build for this platform is picked by its exact key" {
+    let m = update_test_manifest("0.2.1")
+    assert update_pick_asset(m, "macos-arm64") is .Some(a) && a.platform == "macos-arm64"
+    assert update_pick_asset(m, "linux-arm64") is .None
+    let p = update_platform()
+    assert p.contains("-") && !p.ends_with("-")
+}
+
+test "the manifest URL defaults to the releases page and BRIO_UPDATE_URL overrides it" {
+    provide { std.sys.Env.Empty } {
+        assert update_manifest_url() == "${UPDATE_DEFAULT_URL}/latest.json"
+        assert update_manifest_url_with("") == "${UPDATE_DEFAULT_URL}/latest.json"
+        assert update_manifest_url_with("  ") == "${UPDATE_DEFAULT_URL}/latest.json"
+        assert update_manifest_url_with("https://mirror.example/brio/") == "https://mirror.example/brio/latest.json"
+        assert update_manifest_url_with("https://mirror.example/nightly.json") == "https://mirror.example/nightly.json"
+    }
+    let base = std.sys.EnvMap.from([("BRIO_UPDATE_URL", "https://updates.example/brio/")])?
+    provide { std.sys.Env.Fixed(move base) } {
+        assert update_manifest_url() == "https://updates.example/brio/latest.json"
+        assert update_manifest_url_with("https://mirror.example/brio/") == "https://updates.example/brio/latest.json"
+    }
+    let full = std.sys.EnvMap.from([("BRIO_UPDATE_URL", "https://updates.example/beta.json")])?
+    provide { std.sys.Env.Fixed(move full) } {
+        assert update_manifest_url() == "https://updates.example/beta.json"
+        assert update_manifest_url_with("https://mirror.example/nightly.json") == "https://updates.example/beta.json"
+    }
+}
+
+test "curl runs https-only without a curlrc and with size and time caps" {
+    let c = update_curl("https://u.example/latest.json", "/tmp/x.json", 1024, 30)
+    assert c.program == "curl"
+    assert c.args[0] == "--disable"
+    let joined = std.text.join(c.args, " ")
+    assert joined.contains("--fail") && joined.contains("--proto =https") && joined.contains("--proto-redir =https")
+    assert joined.contains("--max-filesize 1024") && joined.contains("--max-time 30")
+    assert joined.ends_with("--output /tmp/x.json --url https://u.example/latest.json")
+    assert c.timeout_ns > 30_000_000_000
+}
+
+test "job failures read as reasons, naming curl when it is missing" {
+    assert update_job_error(update_test_done(1, "update.check", .SpawnFailed, -1, "", "")).contains("curl was not found")
+    assert update_job_error(update_test_done(1, "update.check", .Exited, 22, "", "curl: (22) The requested URL returned error: 404\n")) == "curl: (22) The requested URL returned error: 404"
+    assert update_job_error(update_test_done(1, "update.check", .TimedOut, -1, "", "")) == "it timed out"
+}
+
+test "sizes read in bytes, KB and MB" {
+    assert update_size_text(512) == "512 bytes"
+    assert update_size_text(840_000) == "840 KB"
+    assert update_size_text(12_345_678) == "12.3 MB"
+}
+
+// ---- release notes --------------------------------------------------------------------------------
+
+test "release notes split into headings, bullets, paragraphs and code spans" {
+    let notes = update_notes_parse("# brio 1.0\n\nIntro line one\nline two.\n\n## New\n\n- Use `curl` now\n  continued.\n* Second **bold** item\n### Fixed\nA `tick` and an `unclosed\n")
+    assert notes.len() == 7
+    assert notes[0].kind == UpdateNoteKind.Title && update_note_text(notes[0]) == "brio 1.0"
+    assert notes[1].kind == UpdateNoteKind.Paragraph && update_note_text(notes[1]) == "Intro line one line two."
+    assert notes[2].kind == UpdateNoteKind.Heading && update_note_text(notes[2]) == "New"
+    assert notes[3].kind == UpdateNoteKind.Bullet && notes[3].runs == [UpdateNoteRun { text: "Use " }, UpdateNoteRun { text: "curl", code: true }, UpdateNoteRun { text: " now continued." }]
+    assert notes[4].kind == UpdateNoteKind.Bullet && update_note_text(notes[4]) == "Second bold item"
+    assert notes[5].kind == UpdateNoteKind.Heading && update_note_text(notes[5]) == "Fixed"
+    assert notes[6].kind == UpdateNoteKind.Paragraph && notes[6].runs == [UpdateNoteRun { text: "A " }, UpdateNoteRun { text: "tick", code: true }, UpdateNoteRun { text: " and an `unclosed" }]
+}
+
+test "the embedded release notes are about this version" {
+    let notes = update_notes_parse(UPDATE_RELEASE_NOTES)
+    assert notes.len() > 5
+    assert update_note_text(notes[0]) == "brio ${BRIO_VERSION_NUMBER}"
+}
+
+test "the embedded release notes match RELEASE_NOTES.md" {
+    provide { std.sys.Host } {
+        // Tests run from the workspace root that holds `examples/brio` or standalone `brio`.
+        let path = if (std.sys.Fs.exists("examples/brio/RELEASE_NOTES.md") ?? false) { "examples/brio/RELEASE_NOTES.md" } else { "brio/RELEASE_NOTES.md" }
+        let text = std.sys.Fs.read_text(path)?
+        assert text.trim() == UPDATE_RELEASE_NOTES.trim()
+    }
+}
+
+// ---- state machine over a real App ----------------------------------------------------------------
+
+/// An environment whose config and cache folders live in temp dir `td`.
+priv fn update_test_env(td: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("XDG_CONFIG_HOME", std.path.join(td, "cfg")), ("XDG_CACHE_HOME", std.path.join(td, "cache")), ("PATH", "/usr/bin:/bin")])?
+}
+
+test "release notes open on the first run after an update only" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(td.path())
+            app.state.last_version = ""
+            updates_startup(mut app)
+            assert app.updates.card == UpdateCard.Closed
+            app.state.last_version = BRIO_VERSION_NUMBER.clone()
+            updates_startup(mut app)
+            assert app.updates.card == UpdateCard.Closed
+            app.state.last_version = "0.1.0"
+            updates_startup(mut app)
+            assert app.updates.card == UpdateCard.Notes
+            assert app.updates.notes.len() > 5
+            let cmds = ui.Cmds.new<Msg>()
+            updates_on(mut app, .Dismiss, mut cmds)
+            assert app.updates.card == UpdateCard.Closed
+            updates_command(mut app, .ShowReleaseNotes, mut cmds)
+            assert app.updates.card == UpdateCard.Notes
+        }
+    }
+}
+
+test "checking queues a curl job into the cache folder and a verified newer manifest opens the offer" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(td.path())
+            let cmds = ui.Cmds.new<Msg>()
+            updates_command(mut app, .CheckForUpdates, mut cmds)
+            assert app.updates.phase == UpdatePhase.Checking
+            let (program, args) = update_test_last_job(app)
+            assert program == "curl" && args.contains("--proto") && args.contains("=https")
+            assert app.updates.manifest_file == std.path.join(td.path(), "cache/brio/updates/latest.json")
+            assert update_test_last_toast(app).starts_with("Checking for updates")
+            // A second check while one runs queues nothing.
+            let queued = app.job_ops.len()
+            updates_command(mut app, .CheckForUpdates, mut cmds)
+            assert app.job_ops.len() == queued
+            std.sys.write_text(app.updates.manifest_file, update_test_json(update_test_manifest("99.0.0")))?
+            app.updates.public_key = update_test_key()
+            app.updates.platform = "linux-x86_64"
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.check", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Available
+            assert app.updates.card == UpdateCard.Offer
+            assert app.updates.asset is .Some(a) && a.platform == "linux-x86_64"
+            assert app.updates.offer_notes.len() == 2
+            assert !(std.sys.Fs.exists(app.updates.manifest_file) ?? true)
+            assert !(app.toasts.any { n => n.text.starts_with("Checking for updates") })
+        }
+    }
+}
+
+test "manifests that fail verification, are not newer, or never arrived offer nothing" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(td.path())
+            let cmds = ui.Cmds.new<Msg>()
+            let file = std.path.join(td.path(), "latest.json")
+            app.updates.manifest_file = file.clone()
+            app.updates.platform = "linux-x86_64"
+            // Signed by a key brio does not trust.
+            app.updates.job = 41
+            app.updates.phase = .Checking
+            std.sys.write_text(file, update_test_json(update_test_manifest("99.0.0")))?
+            updates_job_done(mut app, update_test_done(41, "update.check", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Idle && app.updates.manifest is .None
+            assert update_test_last_toast(app).contains("signature")
+            // Trusted but not newer.
+            app.updates.public_key = update_test_key()
+            app.updates.job = 42
+            std.sys.write_text(file, update_test_json(update_test_manifest(BRIO_VERSION_NUMBER)))?
+            updates_job_done(mut app, update_test_done(42, "update.check", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.manifest is .None
+            assert update_test_last_toast(app).contains("up to date")
+            // Trusted and newer, but no build for this platform.
+            app.updates.platform = "plan9-mips"
+            app.updates.job = 43
+            std.sys.write_text(file, update_test_json(update_test_manifest("99.0.0")))?
+            updates_job_done(mut app, update_test_done(43, "update.check", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.manifest is .None
+            assert update_test_last_toast(app).contains("no build for plan9-mips")
+            // curl missing.
+            app.updates.job = 44
+            updates_job_done(mut app, update_test_done(44, "update.check", .SpawnFailed, -1, "", ""), mut cmds)
+            assert update_test_last_toast(app).contains("curl was not found")
+            // A stale job id is ignored.
+            let toasts = app.toasts.len()
+            updates_job_done(mut app, update_test_done(7, "update.check", .Exited, 0, "", ""), mut cmds)
+            assert app.toasts.len() == toasts
+        }
+    }
+}
+
+/// An App holding a verified offer for 99.0.0 whose "running executable" is `<td>/brio`.
+priv fn update_test_offer(td: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let app = App.open(td)
+    let exe = std.path.join(td, "brio")
+    std.sys.write_text(exe, "old brio")?
+    let m = update_test_manifest("99.0.0")
+    let a = update_pick_asset(m, "linux-x86_64") ?? update_test_asset("linux-x86_64", UPDATE_TEST_BUILD)
+    updates_offer(mut app, move m, move a)
+    app.updates.exe_path = exe
+    app.updates.install_blocker = ""
+    app
+}
+
+test "a download that does not match the signed SHA-256 is discarded and nothing is staged" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = update_test_offer(td.path())?
+            let cmds = ui.Cmds.new<Msg>()
+            updates_on(mut app, .Download, mut cmds)
+            assert app.updates.phase == UpdatePhase.Downloading
+            let (program, args) = update_test_last_job(app)
+            assert program == "curl" && args.contains("https://example.invalid/brio-linux-x86_64") && args.contains("8")
+            // Same length, different bytes.
+            std.sys.write_text(app.updates.download_file, "new briO")?
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Available
+            assert app.updates.error.contains("SHA-256")
+            assert !(std.sys.Fs.exists(app.updates.download_file) ?? true)
+            assert app.updates.staged_file.is_empty()
+            assert std.sys.Fs.read_text(app.updates.exe_path)? == "old brio"
+            // Longer than promised.
+            updates_on(mut app, .Download, mut cmds)
+            std.sys.write_text(app.updates.download_file, "new brio, longer")?
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Available && app.updates.error.contains("discarded")
+            // A failed curl run.
+            updates_on(mut app, .Download, mut cmds)
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 22, "", "curl: (22) error: 404"), mut cmds)
+            assert app.updates.error.contains("404")
+            assert std.sys.Fs.read_text(app.updates.exe_path)? == "old brio"
+        }
+    }
+}
+
+test "a verified download is staged executable, test-started, then renamed over the executable" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = update_test_offer(td.path())?
+            let cmds = ui.Cmds.new<Msg>()
+            updates_on(mut app, .Download, mut cmds)
+            std.sys.write_text(app.updates.download_file, UPDATE_TEST_BUILD)?
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Installing
+            let staged = app.updates.staged_file.clone()
+            assert staged == std.path.join(td.path(), ".brio-update-99.0.0")
+            assert std.sys.Fs.read_text(staged)? == UPDATE_TEST_BUILD
+            let (program, args) = update_test_last_job(app)
+            assert program == staged && args == ["--version"]
+            // The probe reports another version: refused, the executable stays.
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.probe", .Exited, 0, "brio 98.0.0\n", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Available && app.updates.error.contains("test start")
+            assert !(std.sys.Fs.exists(staged) ?? true)
+            assert std.sys.Fs.read_text(app.updates.exe_path)? == "old brio"
+            // Again, with a probe that reports the signed version.
+            updates_on(mut app, .Download, mut cmds)
+            std.sys.write_text(app.updates.download_file, UPDATE_TEST_BUILD)?
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 0, "", ""), mut cmds)
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.probe", .Exited, 0, "brio 99.0.0\n", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Ready
+            assert std.sys.Fs.read_text(app.updates.exe_path)? == UPDATE_TEST_BUILD
+            assert !(std.sys.Fs.exists(staged) ?? true)
+            assert update_test_last_toast(app).contains("Restart")
+        }
+    }
+}
+
+test "a verified download is saved to the cache folder when the executable cannot be replaced" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = update_test_offer(td.path())?
+            app.updates.install_blocker = "brio cannot write to /usr/bin."
+            let cmds = ui.Cmds.new<Msg>()
+            updates_on(mut app, .Download, mut cmds)
+            std.sys.write_text(app.updates.download_file, UPDATE_TEST_BUILD)?
+            updates_job_done(mut app, update_test_done(app.updates.job, "update.download", .Exited, 0, "", ""), mut cmds)
+            assert app.updates.phase == UpdatePhase.Saved
+            assert app.updates.saved_file == std.path.join(td.path(), "cache/brio/updates/brio-99.0.0")
+            assert std.sys.Fs.read_text(app.updates.saved_file)? == UPDATE_TEST_BUILD
+            assert std.sys.Fs.read_text(app.updates.exe_path)? == "old brio"
+            updates_on(mut app, .CopyPath, mut cmds)
+            assert app.host.clipboard_write == .Some(app.updates.saved_file.clone())
+        }
+    }
+}
+
+test "update cards and the status pill draw headlessly" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_upd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let env = update_test_env(td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = update_test_offer(td.path())?
+            let w = ui.Scene.open<Msg>(32768, 1200.0, 800.0)
+            let sh = ui.FakeShell {}
+            let phases: [UpdatePhase; 5] = [.Available, .Downloading, .Installing, .Ready, .Saved]
+            for p in phases {
+                app.updates.phase = p
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+                w.invalidate()
+            }
+            app.updates.error = "The download failed: it timed out."
+            app.updates.phase = .Available
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+            let cmds = ui.Cmds.new<Msg>()
+            updates_command(mut app, .ShowReleaseNotes, mut cmds)
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            assert app.updates.card == UpdateCard.Notes
+        }
+    }
+}

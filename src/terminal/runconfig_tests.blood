@@ -1,0 +1,279 @@
+namespace brio
+
+test "run.json parses configurations with env and defaults" {
+    let text = """
+        {
+          // run targets
+          "configurations": [
+            {"name": "Run server", "command": "cargo run", "cwd": "$${workspace}/server", "env": {"RUST_LOG": "debug"}, "python": false},
+            {"name": "Tests", "command": "pytest", "python": true},
+          ]
+        }
+        """
+    let cfgs = run_config_parse(text)?
+    assert cfgs.len() == 2
+    assert cfgs[0] == RunConfig { name: "Run server", command: "cargo run", cwd: r"${workspace}/server", env: [("RUST_LOG", "debug")] }
+    assert cfgs[1].python && cfgs[1].cwd.is_empty()
+    let resolved = cfgs[0].resolve("/w")
+    assert resolved.cwd == "/w/server"
+    assert cfgs[1].resolve("/w").cwd == "/w"
+}
+
+test "invalid run.json fails with a reason" {
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"x\"}]}")) is .Err(e) && e.message.contains("command")
+    assert (try run_config_parse("{\"configurations\": [")) is .Err(_)
+    assert run_config_parse("{}")?.is_empty()
+}
+
+test "run configs save as pretty json and load back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        assert run_config_load(root)?.is_empty()
+        let cfgs: Vec<RunConfig> = [
+            RunConfig { name: "A \"quoted\"", command: "make all", env: [("K", "v 1"), ("PATH2", "/x")] },
+            RunConfig { name: "B", command: "pytest", cwd: "tests", python: true },
+        ]
+        run_config_save(root, cfgs)?
+        let text = std.sys.Fs.read_text(run_config_path(root))?
+        assert text.contains("\n  \"configurations\"")
+        assert run_config_load(root)? == cfgs
+    }
+}
+
+test "ad-hoc configs run python and shell scripts" {
+    let py = run_config_for_file("/w/app/main.py", "python", .None)
+    assert py is .Some(c) && c.command == "python3 /w/app/main.py" && c.cwd == "/w/app" && c.name == "Run main.py"
+    let env = RunPythonEnv { kind: .Venv, name: ".venv", root_dir: "/w/.venv", bin_dir: "/w/.venv/bin", python: "/w/.venv/bin/python", activate_env: [("VIRTUAL_ENV", "/w/.venv")] }
+    let vpy = run_config_for_file("/w/my app/x.py", "", .Some(env))
+    assert vpy is .Some(v) && v.command == "/w/.venv/bin/python '/w/my app/x.py'" && v.python && v.env.len() == 1
+    assert run_config_for_file("/w/s.sh", "shellscript", .None) is .Some(s) && s.command == "bash /w/s.sh"
+    assert run_config_for_file("/w/s.zsh", "", .None) is .Some(z) && z.command == "zsh /w/s.zsh"
+    assert run_config_for_file("/w/a.txt", "plaintext", .None) is .None
+}
+
+test "an in-project venv is detected with activation variables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_venv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        assert run_detect_python_env(root) is .None
+        std.sys.Fs.make_dir_all(std.path.join(root, ".venv/bin"))?
+        std.sys.write_text(std.path.join(root, ".venv/pyvenv.cfg"), "home = /usr/bin\n")?
+        std.sys.write_text(std.path.join(root, ".venv/bin/python"), "")?
+        let env = run_detect_python_env(root)
+        assert env is .Some(e) && e.kind == .Venv && e.python == std.path.join(root, ".venv/bin/python")
+        assert env is .Some(e2) && e2.activate_env[0] == ("VIRTUAL_ENV", std.path.join(root, ".venv"))
+        assert env is .Some(e3) && e3.activate_env[1].1.starts_with(std.path.join(root, ".venv/bin"))
+        std.sys.write_text(std.path.join(root, "uv.lock"), "")?
+        assert run_detect_python_env(root) is .Some(u) && u.kind == .Uv
+    }
+}
+
+test "a conda environment file is reported by name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_conda")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(root, "environment.yml"), "# env\nname: \"science\"\ndependencies:\n  - numpy\n")?
+        let env = run_detect_python_env(root)
+        assert env is .Some(e) && e.kind == .Conda && e.name == "science"
+    }
+}
+
+test "run configs live in the project's .brio folder" {
+    assert run_config_path("/w/proj") == "/w/proj/.brio/run.json"
+}
+
+test "run config args parse, save and fold into the command quoted" {
+    let cfgs = run_config_parse("{\"configurations\": [{\"name\": \"Test\", \"command\": \"cargo test\", \"args\": [\"--\", \"a b\", \"$${workspace}/x\"]}]}")?
+    assert cfgs[0].args == ["--", "a b", r"${workspace}/x"]
+    assert run_config_parse(run_config_format(cfgs))? == cfgs
+    let r = cfgs[0].resolve("/w/my proj")
+    assert r.command == "cargo test -- 'a b' '/w/my proj/x'"
+    assert r.args.is_empty()
+    assert RunConfig { name: "n", command: "make", args: ["it's"] }.command_line() == "make 'it'\\''s'"
+}
+
+test "a workspace folder with shell syntax stays one quoted word in the command" {
+    let cfg = RunConfig { name: "n", command: r"cd ${workspace} && make", cwd: r"${workspace}/sub" }
+    let r = cfg.resolve("/w/$(rm -rf ~) x")
+    assert r.command == "cd '/w/$(rm -rf ~) x' && make"
+    assert r.cwd == "/w/$(rm -rf ~) x/sub"
+}
+
+test "run config args and env names are validated" {
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"args\": \"--x\"}]}")) is .Err(e) && e.message.contains("args")
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"args\": [1]}]}")) is .Err(_)
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"env\": {\"A=B\": \"c\"}}]}")) is .Err(e2) && e2.message.contains("A=B")
+}
+
+test "pyenv resolves a version prefix to the newest install and ignores path-like versions" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_pyenv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let proj = std.path.join(base, "proj")
+        let pyenv = std.path.join(base, "pyenv")
+        for v in ["3.12.2", "3.12.10", "3.11.9"] {
+            std.sys.Fs.make_dir_all(std.path.join(pyenv, "versions/$v/bin"))?
+            std.sys.write_text(std.path.join(pyenv, "versions/$v/bin/python"), "")?
+        }
+        std.sys.Fs.make_dir_all(std.path.join(base, "evil/bin"))?
+        std.sys.write_text(std.path.join(base, "evil/bin/python"), "")?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text(std.path.join(proj, ".python-version"), "3.12\n")?
+        let env = std.sys.EnvMap.from([("PYENV_ROOT", pyenv.clone()), ("PATH", "/usr/bin")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let found = run_detect_python_env(proj)
+            assert found is .Some(e) && e.kind == .Pyenv && e.name == "3.12.10"
+            assert found is .Some(e2) && e2.activate_env == [("PYENV_VERSION", "3.12.10"), ("PATH", "${std.path.join(pyenv, "versions/3.12.10/bin")}:/usr/bin")]
+            std.sys.write_text(std.path.join(proj, ".python-version"), "../../evil\n")?
+            assert run_detect_python_env(proj) is .None
+        }
+    }
+}
+
+test "a conda environment name drops an inline comment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_conda2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(root, "environment.yml"), "name: lab # data work\n")?
+        assert run_detect_python_env(root) is .Some(e) && e.name == "lab"
+    }
+}
+
+test "run config dependsOn and dependsOrder parse, validate, and round-trip" {
+    let text = """
+        {
+          "configurations": [
+            {"name": "build", "command": "cargo build"},
+            {"name": "lint", "command": "cargo clippy", "dependsOn": "build"},
+            {"name": "test", "command": "cargo test", "dependsOn": ["build", "lint"], "dependsOrder": "parallel"}
+          ]
+        }
+        """
+    let cfgs = run_config_parse(text)?
+    assert cfgs.len() == 3
+    assert cfgs[0].depends_on.is_empty() && cfgs[0].depends_order == "sequence"
+    assert cfgs[1].depends_on == ["build"] && cfgs[1].depends_order == "sequence"
+    assert cfgs[2].depends_on == ["build", "lint"] && cfgs[2].depends_order == "parallel"
+    let formatted = run_config_format(cfgs)
+    assert formatted.contains("\"dependsOn\"")
+    assert formatted.contains("\"dependsOrder\"")
+    assert run_config_parse(formatted)? == cfgs
+    let resolved = cfgs[2].resolve("/w")
+    assert resolved.depends_on == ["build", "lint"]
+    assert resolved.depends_order == "parallel"
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"dependsOn\": 42}]}")) is .Err(e1) && e1.message.contains("dependsOn")
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"dependsOn\": [\"\"]}]}")) is .Err(e2) && e2.message.contains("dependsOn")
+    assert (try run_config_parse("{\"configurations\": [{\"name\": \"a\", \"command\": \"b\", \"dependsOrder\": \"random\"}]}")) is .Err(e3) && e3.message.contains("dependsOrder")
+}
+
+test "run config DAG resolves topological order without duplicates" {
+    let cfgs: Vec<RunConfig> = [
+        RunConfig { name: "codegen", command: "make gen" },
+        RunConfig { name: "build", command: "make build", depends_on: ["codegen"] },
+        RunConfig { name: "lint", command: "make lint", depends_on: ["codegen"] },
+        RunConfig { name: "test", command: "make test", depends_on: ["build", "lint"] },
+        RunConfig { name: "dead_a", command: "a", depends_on: ["dead_b"] },
+        RunConfig { name: "dead_b", command: "b", depends_on: ["dead_a"] },
+    ]
+    let order = run_config_resolve_dag(cfgs, "test")?
+    let names: Vec<str> = []
+    for c in order { names.push(c.name.clone()) }
+    assert names == ["codegen", "build", "lint", "test"]
+    let single = run_config_resolve_dag(cfgs, "codegen")?
+    assert single.len() == 1 && single[0].name == "codegen"
+}
+
+test "run config DAG detects cycles and missing dependencies" {
+    let self_cycle: Vec<RunConfig> = [
+        RunConfig { name: "loop", command: "echo", depends_on: ["loop"] },
+    ]
+    assert (try run_config_resolve_dag(self_cycle, "loop")) is .Err(e1) && e1.message.contains("cycle")
+
+    let ring: Vec<RunConfig> = [
+        RunConfig { name: "a", command: "echo a", depends_on: ["b"] },
+        RunConfig { name: "b", command: "echo b", depends_on: ["c"] },
+        RunConfig { name: "c", command: "echo c", depends_on: ["a"] },
+    ]
+    assert (try run_config_resolve_dag(ring, "a")) is .Err(e2) && e2.message.contains("cycle") && e2.message.contains("a -> b -> c -> a")
+
+    let missing_dep: Vec<RunConfig> = [
+        RunConfig { name: "deploy", command: "echo", depends_on: ["ghost"] },
+    ]
+    assert (try run_config_resolve_dag(missing_dep, "deploy")) is .Err(e3) && e3.message.contains("ghost")
+    assert (try run_config_resolve_dag(missing_dep, "nope")) is .Err(e4) && e4.message.contains("nope")
+}
+
+test "run config auto-detects workspace scripts from project manifests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_detect")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        assert run_config_detect_scripts(root).is_empty()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"demo\" }\n")?
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), "[package]\nname = \"demo\"\n")?
+        std.sys.write_text(std.path.join(root, "package.json"), "{\"scripts\": {\"dev\": \"vite\", \"build:prod\": \"vite build\", \"unit test\": \"vitest\"}}\n")?
+        std.sys.write_text(std.path.join(root, "Makefile"), """
+            # comment
+            .PHONY: all clean
+            CC := clang
+            FLAGS = a:b
+            export PATH := /usr/bin
+
+            all: build
+            	@echo done
+
+            %.o: %.c
+            	$(CC) -c $<
+
+            build test:
+            	cargo test
+
+            build:
+            	cargo build
+
+            clean:
+            	rm -rf target
+            """)?
+        std.sys.write_text(std.path.join(root, "pyproject.toml"), "[project]\nname = \"demo\"\n")?
+
+        let detected = run_config_detect_scripts(root)
+        let cmds: Vec<str> = []
+        for c in detected { cmds.push(c.command.clone()) }
+        assert cmds.contains("blood check")
+        assert cmds.contains("blood test")
+        assert cmds.contains("blood build")
+        assert cmds.contains("cargo build")
+        assert cmds.contains("cargo test")
+        assert cmds.contains("cargo run")
+        assert cmds.contains("npm run dev")
+        assert cmds.contains("npm run build:prod")
+        assert cmds.contains("npm run 'unit test'")
+        assert cmds.contains("make all")
+        assert cmds.contains("make build")
+        assert cmds.contains("make test")
+        assert cmds.contains("make clean")
+        assert !cmds.contains("make .PHONY")
+        assert !cmds.contains("make CC")
+        assert !cmds.contains("make FLAGS")
+        assert !cmds.contains("make %.o")
+        assert cmds.contains("pytest")
+        let build_count: u64 = 0
+        for cmd in cmds {
+            if cmd == "make build" { build_count += 1 }
+        }
+        assert build_count == 1
+        let has_py_pytest = false
+        for c in detected {
+            if c.command == "pytest" && c.python { has_py_pytest = true }
+        }
+        assert has_py_pytest
+    }
+}

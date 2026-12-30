@@ -1,0 +1,485 @@
+/// Commit history model: `git log` records, a lane layout for drawing the commit graph,
+/// branches with upstream tracking, a `/`-segment branch tree, and files changed since a commit.
+namespace brio
+
+@derive(Copy, Eq, Show)
+pub enum GitRefKind {
+    /// The checked-out branch (`HEAD -> name`), or `HEAD` itself when detached.
+    Head
+    Branch
+    Remote
+    Tag
+}
+
+@derive(Eq, Show)
+pub struct GitRefLabel {
+    pub name: str
+    pub kind: GitRefKind
+}
+
+/// One commit. `time` is the author time in Unix seconds.
+@derive(Eq, Show)
+pub struct GitCommit {
+    pub hash: str
+    pub parents: Vec<str> = Vec.new()
+    pub author: str = ""
+    pub email: str = ""
+    pub time: i64 = 0
+    pub refs: Vec<GitRefLabel> = Vec.new()
+    pub subject: str = ""
+}
+
+/// The `--format` that [[brio.git_parse_log]] reads (with `-z` and `--decorate=full`).
+pub const GIT_LOG_FORMAT: str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s"
+
+/// Labels from a `%D` field under `--decorate=full` (`HEAD -> refs/heads/main, tag: refs/tags/v1`).
+/// Symbolic `*/HEAD` remote refs and other namespaces (stash, notes) are skipped.
+pub fn git_parse_refs(d: str) -> Vec<GitRefLabel> {
+    let out: Vec<GitRefLabel> = []
+    if d.trim().is_empty() {
+        return out
+    }
+    for raw in d.split(", ") {
+        let r: str = raw.trim()
+        if r == "HEAD" {
+            out.push(GitRefLabel { name: "HEAD", kind: .Head })
+        } else if r.starts_with("HEAD -> ") {
+            let full: str = r[8..r.len()].clone()
+            out.push(GitRefLabel { name: std.text.strip_prefix(full, "refs/heads/") ?? full, kind: .Head })
+        } else if r.starts_with("tag: ") {
+            let full: str = r[5..r.len()].clone()
+            out.push(GitRefLabel { name: std.text.strip_prefix(full, "refs/tags/") ?? full, kind: .Tag })
+        } else if r.starts_with("refs/heads/") {
+            out.push(GitRefLabel { name: r[11..r.len()].clone(), kind: .Branch })
+        } else if r.starts_with("refs/remotes/") && !r.ends_with("/HEAD") {
+            out.push(GitRefLabel { name: r[13..r.len()].clone(), kind: .Remote })
+        }
+    }
+    out
+}
+
+/// Parses `git log -z --decorate=full GIT_LOG_FORMAT` output: seven NUL-separated fields per
+/// commit. A trailing partial record is dropped.
+pub fn git_parse_log(text: str) -> Vec<GitCommit> {
+    let out: Vec<GitCommit> = []
+    let fields: Vec<str> = []
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.text.find_byte_in(text, at, n, 0)
+        let f: str = text[at..end].clone()
+        at = end + 1
+        // `-z` puts a newline-free NUL between records; a stray newline can lead a hash.
+        if fields.is_empty() {
+            fields.push(f.trim())
+        } else {
+            fields.push(f)
+        }
+        if fields.len() == 7 {
+            let parents: Vec<str> = []
+            for p in fields[1].split(" ") {
+                if !p.is_empty() {
+                    parents.push(p.clone())
+                }
+            }
+            out.push(GitCommit {
+                hash: fields[0].clone(),
+                parents,
+                author: fields[2].clone(),
+                email: fields[3].clone(),
+                time: std.text.parse_i64(fields[4]) ?? 0,
+                refs: git_parse_refs(fields[5]),
+                subject: fields[6].clone(),
+            })
+            fields.clear()
+        }
+    }
+    out
+}
+
+/// The `git log` arguments for one page of the graph: `limit` commits after the first `skip`.
+/// `with_head` adds `HEAD` (dropped on an unborn branch, where naming it fails).
+pub fn git_log_args(skip: u64, limit: u64, with_head: bool) -> Vec<str> {
+    let args: Vec<str> = ["log", "--branches", "--remotes", "--tags"]
+    if with_head {
+        args.push("HEAD")
+    }
+    for a in ["--date-order", "--decorate=full", "--no-show-signature", "-z", GIT_LOG_FORMAT] {
+        args.push(a.clone())
+    }
+    args.push("--skip=$skip")
+    args.push("-n")
+    args.push("$limit")
+    args.push("--")
+    args
+}
+
+/// Whether `e` is git saying there is no history to show (an unborn `HEAD`, no refs at all).
+priv fn git_no_history(e: GitError) -> bool {
+    e.message.contains("does not have any commits") || e.message.contains("unknown revision") || e.message.contains("bad default revision")
+}
+
+/// Commits `skip..skip + limit` of every branch, remote branch, tag, and `HEAD` (no stash),
+/// newest first in `--date-order` (children always before parents), for paging through long
+/// histories with [[brio.git_graph_extend]]. On an unborn branch the other branches still show;
+/// a repository without commits yields none.
+pub fn git_log_page(repo: GitRepo, skip: u64, limit: u64) -> Vec<GitCommit> needs { std.sys.Process } fails { GitError } {
+    let text: str = try {
+        git_run(repo, git_log_args(skip, limit, true))?
+    } catch {
+        e => {
+            if !git_no_history(e) {
+                fail e
+            }
+            try {
+                git_run(repo, git_log_args(skip, limit, false))?
+            } catch {
+                e2 => {
+                    if !git_no_history(e2) {
+                        fail e2
+                    }
+                    ""
+                },
+            }
+        },
+    }
+    git_parse_log(text)
+}
+
+/// Up to `limit` commits; the first page of [[brio.git_log_page]].
+priv fn git_log(repo: GitRepo, limit: u64) -> Vec<GitCommit> needs { std.sys.Process } fails { GitError } {
+    git_log_page(repo, 0, limit)?
+}
+
+/// The history of one file (`git log --follow`, so it continues across renames): commits
+/// `skip..skip + limit`, newest first. Empty on an unborn branch or for a never-committed path.
+/// (`--follow` loses commits past a rename when combined with `--skip`, so earlier pages are
+/// read again and dropped here.)
+pub fn git_file_log(repo: GitRepo, path: str, skip: u64, limit: u64) -> Vec<GitCommit> needs { std.sys.Process } fails { GitError } {
+    let n: u64 = skip + limit
+    let args: Vec<str> = ["log", "--follow", "--decorate=full", "--no-show-signature", "-z", GIT_LOG_FORMAT, "-n", "$n", "--", path.clone()]
+    let text: str = try {
+        git_run(repo, args)?
+    } catch {
+        e => {
+            if !git_no_history(e) {
+                fail e
+            }
+            ""
+        },
+    }
+    let all: Vec<GitCommit> = git_parse_log(text)
+    if skip == 0 {
+        return all
+    }
+    if skip >= all.len() {
+        return []
+    }
+    all.slice(skip, all.len())
+}
+
+// ---- lane layout ----
+
+/// How an edge crosses its row: `Pass` runs top-to-bottom in one lane, `In` joins a top lane into
+/// the commit node, and `Out` leaves the node toward a bottom lane.
+@derive(Copy, Eq, Show)
+pub enum GitEdgeKind {
+    Pass
+    In
+    Out
+}
+
+/// One graph segment within a row. Lanes index `lanes_before` (top) for `Pass`/`In` sources and
+/// `lanes_after` (bottom) for `Pass`/`Out` targets; the node sits at the row's `lane`.
+@derive(Copy, Eq, Show)
+pub struct GitGraphEdge {
+    pub from_lane: u64
+    pub to_lane: u64
+    pub color_ix: u64
+    pub kind: GitEdgeKind
+}
+
+/// One drawn row: commit `commit_ix` sits in `lane` with color `color_ix`. `lanes_before` and
+/// `lanes_after` hold each lane's color at the row's top and bottom edges (`.None` = empty).
+@derive(Eq, Show)
+pub struct GitGraphRow {
+    pub commit_ix: u64
+    pub lane: u64
+    pub color_ix: u64
+    pub lanes_before: Vec<Option<u64>> = Vec.new()
+    pub lanes_after: Vec<Option<u64>> = Vec.new()
+    pub edges: Vec<GitGraphEdge> = Vec.new()
+}
+
+/// A lane waiting for commit `want`.
+@derive(Eq)
+priv struct GitLane {
+    want: str
+    color: u64
+}
+
+priv fn git_lane_colors(lanes: [Option<GitLane>]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for l in lanes {
+        out.push(if l is .Some(x) { .Some(x.color) } else { .None })
+    }
+    out
+}
+
+priv fn git_lane_wanting(lanes: [Option<GitLane>], hash: str) -> Option<u64> {
+    for k in 0..lanes.len() {
+        if lanes[k] is .Some(l) && l.want == hash {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn git_free_lane(mut lanes: Vec<Option<GitLane>>) -> u64 {
+    for k in 0..lanes.len() {
+        if lanes[k].is_none() {
+            return k
+        }
+    }
+    lanes.push(.None)
+    lanes.len() - 1
+}
+
+/// Lane state between pages of history: [[brio.git_graph_extend]] continues the layout where
+/// the previous page ended, so loading more commits never lays out the loaded rows again.
+@derive(Eq)
+pub struct GitGraphState {
+    priv lanes: Vec<Option<GitLane>> = Vec.new()
+    priv next_color: u64 = 0
+    /// Commits laid out so far; the next page's first row gets this `commit_ix`.
+    pub count: u64 = 0
+}
+
+/// Assigns every commit (children before parents, as `git log` prints them) a lane and the edges
+/// to draw around it. Each lane keeps one color from the commit that opened it; merge parents
+/// open new lanes with new colors unless a lane already waits for them. Empty trailing lanes are
+/// trimmed, and parents missing from `commits` keep their lane to the bottom.
+priv fn git_graph_layout(commits: [GitCommit]) -> Vec<GitGraphRow> {
+    let st = GitGraphState {}
+    git_graph_extend(mut st, commits)
+}
+
+/// Lays out the next page of `commits` after those `st` has seen, as `git_graph_layout`
+/// would for all pages at once. Rows' `commit_ix` count from the first page.
+pub fn git_graph_extend(mut st: GitGraphState, commits: [GitCommit]) -> Vec<GitGraphRow> {
+    let rows: Vec<GitGraphRow> = []
+    let lanes: Vec<Option<GitLane>> = std.mem.take(mut st.lanes)
+    let next_color: u64 = st.next_color
+    for ix in 0..commits.len() {
+        let c: view GitCommit = commits[ix]
+        let before: Vec<Option<u64>> = git_lane_colors(lanes)
+        let edges: Vec<GitGraphEdge> = []
+        let found: Option<u64> = git_lane_wanting(lanes, c.hash)
+        let node: u64 = 0
+        let color: u64 = 0
+        if found is .Some(k) {
+            node = k
+            color = if lanes[k] is .Some(l) { l.color } else { 0 }
+        } else {
+            node = git_free_lane(mut lanes)
+            color = next_color
+            next_color += 1
+        }
+        for k in 0..lanes.len() {
+            let joins: bool = lanes[k] is .Some(l) && l.want == c.hash
+            if joins {
+                let lc: u64 = if lanes[k] is .Some(l) { l.color } else { 0 }
+                edges.push(GitGraphEdge { from_lane: k, to_lane: node, color_ix: lc, kind: .In })
+                lanes[k] = .None
+            }
+        }
+        for k in 0..lanes.len() {
+            if lanes[k] is .Some(l) {
+                edges.push(GitGraphEdge { from_lane: k, to_lane: k, color_ix: l.color, kind: .Pass })
+            }
+        }
+        for p in 0..c.parents.len() {
+            let parent: str = c.parents[p].clone()
+            if git_lane_wanting(lanes, parent) is .Some(e) {
+                let ec: u64 = if p == 0 { color } else if lanes[e] is .Some(l) { l.color } else { 0 }
+                edges.push(GitGraphEdge { from_lane: node, to_lane: e, color_ix: ec, kind: .Out })
+            } else if p == 0 {
+                lanes[node] = .Some(GitLane { want: parent, color })
+                edges.push(GitGraphEdge { from_lane: node, to_lane: node, color_ix: color, kind: .Out })
+            } else {
+                let slot: u64 = git_free_lane(mut lanes)
+                let pc: u64 = next_color
+                next_color += 1
+                lanes[slot] = .Some(GitLane { want: parent, color: pc })
+                edges.push(GitGraphEdge { from_lane: node, to_lane: slot, color_ix: pc, kind: .Out })
+            }
+        }
+        while lanes.len() > 0 && lanes[lanes.len() - 1].is_none() {
+            lanes.truncate(lanes.len() - 1)
+        }
+        rows.push(GitGraphRow { commit_ix: st.count + ix, lane: node, color_ix: color, lanes_before: before, lanes_after: git_lane_colors(lanes), edges })
+    }
+    st.lanes = lanes
+    st.next_color = next_color
+    st.count += commits.len()
+    rows
+}
+
+// ---- branches ----
+
+/// A local or remote-tracking branch. `name` is short (`main`, `origin/main`); `ahead`/`behind`
+/// count against `upstream`, and `gone` means the upstream was deleted.
+@derive(Eq, Show)
+pub struct GitBranch {
+    pub name: str
+    pub full_ref: str
+    pub hash: str
+    pub remote: bool = false
+    pub current: bool = false
+    pub upstream: Option<str> = .None
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub gone: bool = false
+}
+
+/// The `for-each-ref` format [[brio.git_parse_branches]] reads.
+pub const GIT_BRANCH_FORMAT: str = "--format=%(refname)%00%(objectname)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)%00%(symref)"
+
+priv fn git_track_count(track: str, word: str) -> u64 {
+    let at: u64 = std.text.find(track, word) ?? track.len()
+    if at >= track.len() {
+        return 0
+    }
+    let i: u64 = at + word.len()
+    git_take_num(track, mut i)
+}
+
+/// Parses `git for-each-ref GIT_BRANCH_FORMAT refs/heads refs/remotes` lines; symbolic refs
+/// (`origin/HEAD`) are skipped.
+pub fn git_parse_branches(text: str) -> Vec<GitBranch> {
+    let out: Vec<GitBranch> = []
+    for line in text.lines() {
+        let f: Vec<str> = line.split("\0")
+        if f.len() < 6 || !f[5].is_empty() {
+            continue
+        }
+        let full: str = f[0].clone()
+        let remote: bool = full.starts_with("refs/remotes/")
+        let name: str = if remote { full[13..full.len()].clone() } else { std.text.strip_prefix(full, "refs/heads/") ?? full }
+        let track: str = f[4].clone()
+        out.push(GitBranch {
+            name,
+            full_ref: full.clone(),
+            hash: f[1].clone(),
+            remote,
+            current: f[3] == "*",
+            upstream: if f[2].is_empty() { .None } else { .Some(f[2].clone()) },
+            ahead: git_track_count(track, "ahead "),
+            behind: git_track_count(track, "behind "),
+            gone: track.contains("gone"),
+        })
+    }
+    out
+}
+
+/// Every local and remote-tracking branch, sorted by ref name.
+priv fn git_branches(repo: GitRepo) -> Vec<GitBranch> needs { std.sys.Process } fails { GitError } {
+    git_parse_branches(git_run(repo, ["for-each-ref", GIT_BRANCH_FORMAT, "refs/heads", "refs/remotes"])?)
+}
+
+/// A node of the branch tree arena. Folders have `branch: .None`; leaves index the branch list.
+/// `path` is the `/`-joined name from the group root (`feature/ui`).
+@derive(Eq, Show)
+pub struct GitBranchNode {
+    pub name: str
+    pub path: str = ""
+    pub branch: Option<u64> = .None
+    pub parent: Option<u64> = .None
+    pub children: Vec<u64> = Vec.new()
+}
+
+/// Arena index of the tree root.
+pub const GIT_BRANCH_ROOT: u64 = 0
+/// Arena index of the local-branch group.
+pub const GIT_BRANCH_LOCAL: u64 = 1
+/// Arena index of the remote-branch group (first level is the remote name).
+pub const GIT_BRANCH_REMOTE: u64 = 2
+
+/// The child of `parent` named `name`: an existing folder (looked up in `folders`, keyed by
+/// parent index and name) when `branch` is `.None`, else a new leaf.
+priv fn git_tree_child(mut nodes: Vec<GitBranchNode>, mut folders: Map<str, u64>, parent: u64, name: str, path: str, branch: Option<u64>) -> u64 {
+    let key: str = "$parent/$name"
+    if branch.is_none() {
+        if folders.get_view(key) is .Some(c) {
+            return c
+        }
+    }
+    let ix: u64 = nodes.len()
+    nodes.push(GitBranchNode { name: name.clone(), path: path.clone(), branch, parent: .Some(parent) })
+    nodes[parent].children.push(ix)
+    if branch.is_none() {
+        folders.insert(key, ix)
+    }
+    ix
+}
+
+/// Groups `branches` into a tree by `/` segments under fixed `GIT_BRANCH_LOCAL` and
+/// `GIT_BRANCH_REMOTE` groups, keeping input order among siblings. A name that is both a branch
+/// and a folder (`feat`, `feat/x`) gets a leaf and a folder node.
+pub fn git_branch_tree(branches: [GitBranch]) -> Vec<GitBranchNode> {
+    let nodes: Vec<GitBranchNode> = [
+        GitBranchNode { name: "" },
+        GitBranchNode { name: "Local", parent: .Some(GIT_BRANCH_ROOT) },
+        GitBranchNode { name: "Remotes", parent: .Some(GIT_BRANCH_ROOT) },
+    ]
+    nodes[GIT_BRANCH_ROOT].children.push(GIT_BRANCH_LOCAL)
+    nodes[GIT_BRANCH_ROOT].children.push(GIT_BRANCH_REMOTE)
+    let folders: Map<str, u64> = Map.new()
+    for b in 0..branches.len() {
+        let segs: Vec<str> = branches[b].name.split("/")
+        let at: u64 = if branches[b].remote { GIT_BRANCH_REMOTE } else { GIT_BRANCH_LOCAL }
+        let path: str = ""
+        for k in 0..segs.len() {
+            if k > 0 {
+                path.push("/")
+            }
+            path.push(segs[k])
+            let leaf: Option<u64> = if k + 1 == segs.len() { .Some(b) } else { .None }
+            at = git_tree_child(mut nodes, mut folders, at, segs[k], path, leaf)
+        }
+    }
+    nodes
+}
+
+/// One `git diff --name-status` entry; `orig_path` is set for renames and copies.
+@derive(Eq, Show)
+pub struct GitNameStatus {
+    pub status: GitChange
+    pub path: str
+    pub orig_path: Option<str> = .None
+}
+
+/// Parses `git diff --name-status -z` output (`M\0path\0R075\0old\0new\0`).
+pub fn git_parse_name_status(text: str) -> Vec<GitNameStatus> {
+    let f: Vec<str> = git_nul_fields(text)
+    let out: Vec<GitNameStatus> = []
+    let i: u64 = 0
+    while i + 1 < f.len() {
+        let code: u8 = f[i].byte(0)
+        let status: GitChange = GitChange.from_code(code)
+        if (code == 'R' || code == 'C') && i + 2 < f.len() {
+            out.push(GitNameStatus { status, path: f[i + 2].clone(), orig_path: .Some(f[i + 1].clone()) })
+            i += 3
+        } else {
+            out.push(GitNameStatus { status, path: f[i + 1].clone() })
+            i += 2
+        }
+    }
+    out
+}
+
+/// Files that differ between commit `rev` and the working tree (tracked files only).
+pub fn git_changed_files(repo: GitRepo, rev: str) -> Vec<GitNameStatus> needs { std.sys.Process } fails { GitError } {
+    git_check_rev(rev)?
+    git_parse_name_status(git_run(repo, ["diff", "--name-status", "-z", "--no-ext-diff", rev.clone(), "--"])?)
+}

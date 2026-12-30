@@ -1,0 +1,801 @@
+/// Integrated terminal: tab groups of side-by-side split panes, each a `ui.terminal.PaneState`.
+/// `TermUi` (inside `App`) holds only pure pane state, layout, and a queue of `TermOp`s; the
+/// linear PTY sessions live in `TermHost` (`term_ui_host.blood`), which the window loop owns, runs
+/// the queued ops on, and polls for output and exits (delivered back as `Msg.Term`). Input
+/// translation and key routing live in `term_ui_input.blood`, drawing in `term_ui_view.blood`.
+///
+/// Shells start in the project root with the project's Python environment (`App.python`)
+/// activated and run under `settings.terminal_shell` (else `$SHELL`, else `/bin/sh`), drawn in the
+/// editor's code face. The terminal palette comes from the editor theme (card background, caret,
+/// selection, ANSI colors) and is light or dark independently of it: when the kinds differ, the
+/// built-in theme of the other kind supplies the colors. A shell that exits with code 0 closes its
+/// pane; any other exit, and every run tab, keeps the output with an exit banner and closes on
+/// Enter, Space, or Escape. Closing a pane whose process still runs asks first.
+namespace brio
+
+/// Splits per tab group.
+priv const TERM_UI_MAX_SPLITS: u64 = 6
+/// Height of the panel card's own header row (`draw_panel` in `view.blood`).
+priv const TERM_UI_PANEL_HEADER_H: f32 = 36.0
+/// Height of the terminal group strip.
+priv const TERM_UI_STRIP_H: f32 = 26.0
+/// Height of the line above each pane (accent on the focused pane of a split).
+priv const TERM_UI_FOCUS_LINE_H: f32 = 1.0
+/// Longest secondary title (the shell's own OSC title) shown on the active tab, in bytes.
+priv const TERM_UI_DETAIL_MAX: u64 = 40
+
+/// One terminal pane (one PTY session in `TermHost`, keyed by `id`).
+pub struct TermUiPane {
+    pub id: u64
+    pub state: ui.terminal.PaneState
+    /// Base tab title: the shell's name or the run's title.
+    pub title: str
+    /// Python environment name applied to the session (empty when none).
+    pub env_name: str = ""
+    /// `TermUi.palette_gen` last applied to `state` (0 = never).
+    pub palette_gen: u64 = 0
+    /// Started by `term_ui_run` (keeps its output after exiting).
+    pub run: bool = false
+    pub alive: bool = true
+    pub exit_code: Option<i64> = .None
+    /// Working directory the session started in (resolves relative links).
+    pub cwd: str = ""
+    /// Size last given to `state`, in points.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    /// Size computed from the window layout when last applied (see `term_ui_sync`).
+    pub layout_w: f32 = 0.0
+    pub layout_h: f32 = 0.0
+    /// A pointer button is held on the pane (moves are forwarded only then).
+    pub pressed: bool = false
+    /// Fractional wheel lines not yet scrolled.
+    pub scroll_acc: f32 = 0.0
+}
+
+/// A terminal tab: one or more panes side by side.
+pub struct TermUiGroup {
+    pub id: u64
+    pub panes: Vec<TermUiPane> = []
+    /// Index of the focused pane.
+    pub focus: u64 = 0
+}
+
+pub struct TermUi {
+    pub groups: Vec<TermUiGroup> = []
+    /// Index of the visible group.
+    pub active: u64 = 0
+    pub next_id: u64 = 1
+    pub ops: Vec<TermOp> = []
+    /// Set by `ToggleTerminalTheme`; otherwise `settings.terminal_theme` decides.
+    pub theme_override: Option<ui.terminal.ThemeKind> = .None
+    /// The palette every pane uses (see `term_ui_palette`), its kind, and whether it came from the
+    /// editor theme (else from the built-in theme of the other kind).
+    pub palette: ui.terminal.Theme
+    pub palette_kind: ui.terminal.ThemeKind = .Dark
+    pub palette_from_editor: bool = false
+    /// Bumped whenever `palette` changes (0 = not computed yet).
+    pub palette_gen: u64 = 0
+    pub metrics: ui.terminal.CellMetrics
+    pub font_pt: f32 = 0.0
+    /// Pane that asked for the clipboard (answered by `term_ui_paste`).
+    pub paste_target: Option<u64> = .None
+    /// A terminal pane holds keyboard focus.
+    pub has_focus: bool = false
+}
+
+pub fn TermUi.new() -> TermUi { TermUi { metrics: ui.terminal.CellMetrics.default_mono(), palette: ui.terminal.Theme.dark() } }
+
+/// Terminal messages, delivered as `Msg.Term`.
+pub enum TermMsg {
+    /// Raw input on pane `id` (translated in `term_ui_on`).
+    Input { id: u64, ev: ui.InputEvent }
+    /// Bytes the session printed.
+    Output { id: u64, bytes: std.bytes.Bytes }
+    /// The session ended: the exit code, `128 + signal`, or `-1` when unknown.
+    Exited { id: u64, code: i64 }
+    SpawnFailed { id: u64, message: str }
+    SelectGroup(u64)
+    /// Closes group `id`, asking first when one of its processes still runs.
+    CloseGroup(u64)
+    /// Closes the focused pane of the visible group, asking first when its process still runs.
+    CloseFocused
+    /// Closes group `id` without asking (the confirmation's answer).
+    TerminateGroup(u64)
+    /// Closes pane `id` without asking (the confirmation's answer).
+    TerminatePane(u64)
+    /// Opens the terminal menu for group `gid` at window point `(x, y)`.
+    Menu { gid: u64, x: f32, y: f32 }
+    /// An action on the focused pane of the visible group.
+    Pane(TermUiAction)
+}
+
+/// Menu actions on a terminal pane.
+@derive(Copy, Eq, Show)
+pub enum TermUiAction {
+    Copy
+    Paste
+    Find
+    /// Clears the scrollback and the screen (the shell redraws its prompt).
+    Clear
+}
+
+/// What a group's status dot shows.
+@derive(Copy, Eq, Show)
+pub enum TermUiStatus {
+    Running
+    /// Every process ended with code 0.
+    Done
+    /// A process ended with another code or could not start.
+    Failed
+}
+
+/// A terminal-process operation for `TermHost`, queued by `on` in `TermUi`.
+pub enum TermOp {
+    Spawn { id: u64, program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, rows: u64, cols: u64 }
+    Write { id: u64, bytes: std.bytes.Bytes }
+    Resize { id: u64, rows: u64, cols: u64, pixels: Option<vt.PixelSize> }
+    Kill { id: u64 }
+}
+
+// ---- pure helpers ---------------------------------------------------------------------------
+
+/// The terminal palette for `setting` when no toggle overrides it (`Follow` uses the editor's).
+pub fn term_ui_theme_for(over: Option<ui.terminal.ThemeKind>, setting: SettingsTerminalTheme, editor_dark: bool) -> ui.terminal.ThemeKind {
+    if over is .Some(k) { return k }
+    match setting {
+        .Dark => .Dark
+        .Light => .Light
+        .Follow => if editor_dark { .Dark } else { .Light }
+    }
+}
+
+/// The terminal palette kind for `app` (`term_ui_theme_for` over its toggle and setting).
+pub fn term_ui_theme_kind(app: App) -> ui.terminal.ThemeKind {
+    term_ui_theme_for(app.term.theme_override, app.settings.terminal_theme, app.theme.dark)
+}
+
+/// `c` over the card `card` (theme colors may carry alpha) as a terminal sRGB color.
+priv fn term_ui_rgb(card: ui.Color, c: ui.Color) -> vt.Rgb {
+    let o = ui.Color.over_srgb(card, c, c.a)
+    vt.Rgb { r: ui.linear_to_srgb_u8(o.r), g: ui.linear_to_srgb_u8(o.g), b: ui.linear_to_srgb_u8(o.b) }
+}
+
+/// The terminal palette drawn from editor theme `t`: the card as background, the terminal text,
+/// caret and selection colors, the theme's 16 ANSI colors (missing ones fall back to the
+/// `ui.terminal` preset of the same kind), its find highlights, and the accent for links.
+pub fn term_ui_palette(t: Theme) -> ui.terminal.Theme {
+    let card = t.editor_background
+    let ansi = if t.dark { ui.terminal.Theme.dark().ansi } else { ui.terminal.Theme.light().ansi }
+    for i in 0..16 {
+        if i < t.ansi.len() { ansi[i] = term_ui_rgb(card, t.ansi[i]) }
+    }
+    let bg = term_ui_rgb(card, t.terminal_background)
+    ui.terminal.Theme {
+        fg: term_ui_rgb(card, t.terminal_foreground)
+        bg
+        cursor: term_ui_rgb(card, t.terminal_cursor)
+        cursor_text: bg
+        selection_bg: term_ui_rgb(card, t.terminal_selection)
+        selection_alpha: 1.0
+        match_bg: term_ui_rgb(card, t.find_match)
+        active_match_bg: term_ui_rgb(card, t.find_match_current)
+        link_color: term_ui_rgb(card, t.accent)
+        ansi
+    }
+}
+
+/// A copy of palette `p` (`ui.terminal.Theme` is not `Copy`).
+priv fn term_ui_palette_copy(p: ui.terminal.Theme) -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: p.fg, bg: p.bg, cursor: p.cursor, cursor_text: p.cursor_text, selection_bg: p.selection_bg,
+        selection_alpha: p.selection_alpha, match_bg: p.match_bg, active_match_bg: p.active_match_bg,
+        link_color: p.link_color, ansi: p.ansi,
+    }
+}
+
+/// Cell metrics for a `font_pt` terminal font whose monospace advance is `advance` points
+/// (falling back to `0.6 * font_pt`); heights scale the `ui.terminal` 13 pt defaults. The grid
+/// sits 10 pt from the pane's sides and 6 pt from its top and bottom.
+pub fn term_ui_metrics(font_pt: f32, advance: f32) -> ui.terminal.CellMetrics {
+    let d = ui.terminal.CellMetrics.default_mono()
+    let fs = if font_pt < 6.0 { 6.0 } else { font_pt }
+    let ratio = fs / 13.0
+    let cw = if advance > 1.0 { advance } else { fs * 0.6 }
+    ui.terminal.CellMetrics {
+        cell_w: cw
+        cell_h: (d.cell_h * ratio).round()
+        ascent: d.ascent * ratio
+        descent: d.descent * ratio
+        pad_x: 10.0
+        pad_y: 6.0
+        scale_factor: 1.0
+    }
+}
+
+/// Height of the panel chrome above a terminal pane (panel header, group strip, focus line).
+pub const TERM_UI_CHROME_H: f32 = TERM_UI_PANEL_HEADER_H + TERM_UI_STRIP_H + TERM_UI_FOCUS_LINE_H
+
+/// Points one of `n` side-by-side panes gets in an `avail`-wide panel card `panel_h` tall: panes
+/// are separated by 1 pt rules; the height is the panel minus `TERM_UI_CHROME_H`.
+pub fn term_ui_pane_size(avail: f32, panel_h: f32, n: u64) -> (f32, f32) {
+    let k = if n == 0 { 1u64 } else { n }
+    let w = (avail - (k - 1).to_f32()) / k.to_f32()
+    let h = panel_h - TERM_UI_CHROME_H
+    (if w < 40.0 { 40.0 } else { w }, if h < 20.0 { 20.0 } else { h })
+}
+
+/// `(group index, pane index)` of pane `id`.
+pub fn term_ui_find(t: TermUi, id: u64) -> Option<(u64, u64)> {
+    for gi in 0..t.groups.len() {
+        for pi in 0..t.groups[gi].panes.len() {
+            if t.groups[gi].panes[pi].id == id { return .Some((gi, pi)) }
+        }
+    }
+    .None
+}
+
+/// The environment for a new session: the Python activation first, then `extra` (later
+/// duplicates win when spawning), then `TERM_PROGRAM`.
+pub fn term_ui_env(python: Option<RunPythonEnv>, extra: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if python is .Some(env) {
+        for e in env.activate_env { out.push((e.0.clone(), e.1.clone())) }
+    }
+    for e in extra { out.push((e.0.clone(), e.1.clone())) }
+    out.push(("TERM_PROGRAM", "brio"))
+    out
+}
+
+/// The line shown when a session ends (it also hides the cursor): a green or red dot (the status
+/// dot colors), "Completed" or "Failed (exit code N)", and how to close the pane.
+pub fn term_ui_exit_banner(code: i64) -> str {
+    let (dot, what) = if code == 0 { ("32", "Completed") } else if code < 0 { ("31", "Process ended") } else { ("31", "Failed (exit code ${code})") }
+    "\r\n\x1b[0;${dot}m●\x1b[0m ${what}\x1b[2m · press Enter to close\x1b[0m\x1b[?25l\r\n"
+}
+
+/// Index of the focused pane of group `g`.
+priv fn term_ui_group_focus(g: TermUiGroup) -> Option<u64> {
+    if g.panes.len() == 0 { return .None }
+    .Some(if g.focus < g.panes.len() { g.focus } else { 0 })
+}
+
+/// Tab label for group `g`: a run's name, or the shell's name and the basename of the directory
+/// it reports (OSC 7, else where it started), like `zsh — brio`.
+pub fn term_ui_group_title(g: TermUiGroup) -> str {
+    let .Some(fi) = term_ui_group_focus(g) else { return "terminal" }
+    let p = g.panes[fi]
+    if p.run { return p.title.clone() }
+    let raw = term_ui_pane_cwd(p)
+    let dir = if raw.len() > 1 && raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw }
+    let name = if dir == "/" { "/" } else { chrome_base_name(dir) }
+    if name.is_empty() { p.title.clone() } else { "${p.title} — ${name}" }
+}
+
+/// True for the `user@host:dir` title most shells set at the prompt (it repeats the tab title).
+priv fn term_ui_prompt_title(s: str) -> bool {
+    let at = s.find("@") ?? s.len()
+    let colon = s.find(":") ?? s.len()
+    colon < s.len() && colon > at && !(s[0..colon].contains(" "))
+}
+
+/// Secondary tab text for group `g`: the title the focused pane's program set (OSC 0/2, such as
+/// the running command), shortened; empty when unset or when it only repeats the prompt.
+pub fn term_ui_group_detail(g: TermUiGroup) -> str {
+    let .Some(fi) = term_ui_group_focus(g) else { return "" }
+    let p = g.panes[fi]
+    let osc = p.state.published_title().trim()
+    if osc.is_empty() || osc == p.title || term_ui_prompt_title(osc) { return "" }
+    if osc.len() > TERM_UI_DETAIL_MAX { "${osc[0..osc.floor_char_boundary(TERM_UI_DETAIL_MAX - 1)]}…" } else { osc }
+}
+
+/// The status dot of group `g`: running while any pane runs, failed when any pane failed.
+pub fn term_ui_group_status(g: TermUiGroup) -> TermUiStatus {
+    let failed = false
+    for p in g.panes {
+        if p.alive { return .Running }
+        if (p.exit_code ?? 0) != 0 { failed = true }
+    }
+    if failed { .Failed } else { .Done }
+}
+
+/// The focus target id of pane `pid` in group `gid` (mirrors the keys in `view.blood` and
+/// `term_ui_view.blood`).
+pub fn term_ui_pane_key(gid: u64, pid: u64) -> ui.Id {
+    ui.key("root").child("main").child("body").child("work").child("panel").child("term").child("tg${gid}").child("tc${pid}").child("tp${pid}")
+}
+
+// ---- hooks called by the app ----------------------------------------------------------------
+
+/// Takes the queued terminal operations from the app state.
+pub fn term_ui_take_ops(mut app: App) -> Vec<TermOp> { std.mem.take(mut app.term.ops) }
+
+/// True while any terminal session is alive (the window then ticks quickly).
+pub fn term_ui_busy(app: App) -> bool {
+    for g in app.term.groups {
+        for p in g.panes {
+            if p.alive { return true }
+        }
+    }
+    false
+}
+
+pub fn term_ui_on(mut app: App, move m: TermMsg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Input { id, ev } => term_ui_input(mut app, id, move ev, mut cmds)
+        .Output { id, bytes } => {
+            let .Some((gi, pi)) = term_ui_find(app.term, id) else { return }
+            let acts: Vec<ui.terminal.PaneAction> = []
+            app.term.groups[gi].panes[pi].state.feed(bytes.view_of(), app.now_ns, mut acts)
+            term_ui_send_all(mut cmds, term_ui_dispatch(mut app, id, move acts))
+        }
+        .Exited { id, code } => term_ui_exited(mut app, id, code)
+        .SpawnFailed { id, message } => {
+            let .Some((gi, pi)) = term_ui_find(app.term, id) else { return }
+            app.term.groups[gi].panes[pi].alive = false
+            app.term.groups[gi].panes[pi].exit_code = .Some(-1)
+            term_ui_feed_text(mut app.term.groups[gi].panes[pi], "\x1b[31m${message}\x1b[0m\r\n${term_ui_exit_banner(-1)}", app.now_ns)
+        }
+        .SelectGroup(gid) => {
+            term_ui_select_group(mut app, gid)
+            term_ui_focus_active(app, mut cmds)
+        }
+        .CloseGroup(gid) => {
+            let .Some(gi) = term_ui_group_ix(app.term, gid) else { return }
+            let ids: Vec<u64> = []
+            for p in app.term.groups[gi].panes { ids.push(p.id) }
+            if !term_ui_ask_terminate(mut app, ids.view_of(), Msg.Term(TermMsg.TerminateGroup(gid))) {
+                term_ui_on(mut app, TermMsg.TerminateGroup(gid), mut cmds)
+            }
+        }
+        .CloseFocused => {
+            let .Some(id) = term_ui_focused_id(app.term) else { return }
+            let ids: Vec<u64> = [id]
+            if !term_ui_ask_terminate(mut app, ids.view_of(), Msg.Term(TermMsg.TerminatePane(id))) {
+                term_ui_on(mut app, TermMsg.TerminatePane(id), mut cmds)
+            }
+        }
+        .TerminateGroup(gid) => {
+            if term_ui_group_ix(app.term, gid) is .Some(gi) { term_ui_close_group(mut app.term, gi) }
+            term_ui_sync(mut app, app.now_ns)
+            term_ui_focus_active(app, mut cmds)
+        }
+        .TerminatePane(id) => {
+            term_ui_close_pane(mut app.term, id)
+            term_ui_sync(mut app, app.now_ns)
+            term_ui_focus_active(app, mut cmds)
+        }
+        .Menu { gid, x, y } => {
+            term_ui_select_group(mut app, gid)
+            app.menu = .Some(ContextMenu { x, y, items: term_ui_menu_items(app) })
+        }
+        .Pane(a) => {
+            term_ui_pane_action(mut app, a, mut cmds)
+            term_ui_focus_active(app, mut cmds)
+        }
+    }
+}
+
+/// Handles terminal and run `Command`s.
+pub fn term_ui_command(mut app: App, c: Command, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env } {
+    match c {
+        .ToggleTerminal => {
+            if app.term.groups.len() == 0 { term_ui_open_shell(mut app, false) }
+            term_ui_focus_active(app, mut cmds)
+        }
+        .NewTerminal => {
+            term_ui_open_shell(mut app, false)
+            term_ui_focus_active(app, mut cmds)
+        }
+        .SplitTerminal => {
+            term_ui_open_shell(mut app, true)
+            term_ui_focus_active(app, mut cmds)
+        }
+        .ToggleTerminalTheme => {
+            let next: ui.terminal.ThemeKind = if term_ui_theme_kind(app) is .Dark { .Light } else { .Dark }
+            app.term.theme_override = .Some(next)
+            term_ui_sync(mut app, app.now_ns)
+            app.set_status(if next is .Dark { "Terminal: dark theme" } else { "Terminal: light theme" })
+        }
+        .RunFile => term_ui_run_file(mut app)
+        _ => ()
+    }
+}
+
+/// Runs a shell command line in a new terminal tab titled `title`. The project's Python
+/// environment is applied under `env` (so a run behaves like the same command typed in a
+/// terminal tab); a finished run tab with the same title is replaced in place.
+pub fn term_ui_run(mut app: App, title: str, command: str, cwd: str, env: [(str, str)]) needs { std.sys.Env } {
+    let shell = term_ui_shell(app)
+    let full_env = term_ui_env(app.python, env)
+    let env_name = if app.python is .Some(pe) { pe.name.clone() } else { "" }
+    let reuse_at: Option<u64> = .None
+    let gi: u64 = 0
+    while gi < app.term.groups.len() {
+        let finished = term_ui_is_finished_run(app.term.groups[gi], title)
+        if finished {
+            if reuse_at is .None { reuse_at = .Some(gi) }
+            term_ui_close_group(mut app.term, gi)
+        } else {
+            gi += 1
+        }
+    }
+    let dir = if cwd.is_empty() { app.root.clone() } else { cwd.clone() }
+    let args: Vec<str> = ["-c", command.clone()]
+    let id = term_ui_open(mut app, false, title, shell, move args, dir, move full_env, env_name, true)
+    if reuse_at is .Some(at) && at + 1 < app.term.groups.len() {
+        match app.term.groups.try_remove(app.term.groups.len() - 1) {
+            .Some(g) => {
+                app.term.groups.insert(at, move g) ?? ()
+                app.term.active = at
+            }
+            .None => ()
+        }
+    }
+    if term_ui_find(app.term, id) is .Some((gi2, pi)) {
+        term_ui_feed_text(mut app.term.groups[gi2].panes[pi], "\x1b[2m$$ ${command}\x1b[0m\r\n", app.now_ns)
+    }
+}
+
+/// Periodic terminal work in `on` (cursor blink, debounced resizes, deferred snapshots, theme
+/// and font changes).
+pub fn term_ui_tick(mut app: App) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    term_ui_sync(mut app, now)
+    let pending: Vec<(u64, Vec<ui.terminal.PaneAction>)> = []
+    for g in mut app.term.groups {
+        for p in mut g.panes {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            p.state.tick(now, mut acts)
+            if acts.len() > 0 { pending.push((p.id, move acts)) }
+        }
+    }
+    for item in move pending {
+        let (id, acts) = move item
+        let _ = term_ui_dispatch(mut app, id, move acts)
+    }
+}
+
+/// Delivers clipboard text requested by the terminal; returns false when the terminal did not ask.
+pub fn term_ui_paste(mut app: App, text: str) -> bool {
+    let .Some(id) = std.mem.take(mut app.term.paste_target) else { return false }
+    let .Some((gi, pi)) = term_ui_find(app.term, id) else { return false }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    app.term.groups[gi].panes[pi].state.handle_input(.Paste(text.clone()), app.now_ns, mut acts)
+    let _ = term_ui_dispatch(mut app, id, move acts)
+    true
+}
+
+// ---- internals ------------------------------------------------------------------------------
+
+/// The terminal shell: the setting, else `$SHELL`, else `/bin/sh`.
+priv fn term_ui_shell(app: App) -> str needs { std.sys.Env } {
+    let s = app.settings.terminal_shell.trim()
+    if !s.is_empty() { return s }
+    let e = std.sys.Env.var("SHELL") ?? ""
+    if !e.trim().is_empty() { e.trim() } else { "/bin/sh" }
+}
+
+/// Opens an interactive shell in a new tab (or, with `split`, beside the focused pane).
+priv fn term_ui_open_shell(mut app: App, split: bool) needs { std.sys.Env } {
+    let shell = term_ui_shell(app)
+    let no_extra: Vec<(str, str)> = []
+    let env = term_ui_env(app.python, no_extra.view_of())
+    let env_name = if app.python is .Some(pe) { pe.name.clone() } else { "" }
+    let args: Vec<str> = if std.os.target() is .MacOs { ["-l"] } else { [] }
+    let _ = term_ui_open(mut app, split, chrome_base_name(shell), shell, move args, app.root.clone(), move env, env_name, false)
+}
+
+/// Creates a pane and queues its `Spawn`; returns the pane id.
+priv fn term_ui_open(mut app: App, split: bool, title: str, program: str, move args: Vec<str>, cwd: str, move env: Vec<(str, str)>, env_name: str, run: bool) -> u64 {
+    term_ui_sync(mut app, app.now_ns)
+    let id = app.term.next_id
+    app.term.next_id += 1
+    let use_active = split && app.term.active < app.term.groups.len() && app.term.groups[app.term.active].panes.len() < TERM_UI_MAX_SPLITS
+    if !use_active {
+        let gid = app.term.next_id
+        app.term.next_id += 1
+        app.term.groups.push(TermUiGroup { id: gid })
+        app.term.active = app.term.groups.len() - 1
+    }
+    let gi = app.term.active
+    let n = app.term.groups[gi].panes.len() + 1
+    let (w, h) = term_ui_pane_size(app.editor_column_w(), app.panel_h, n)
+    let m = app.term.metrics
+    let size = m.grid_for(w, h)
+    let kind = term_ui_theme_kind(app)
+    let state = ui.terminal.PaneState.new(size.rows, size.cols, kind)
+    // The editor's code faces (`term_ui_sync` measures the cell advance in `FACE_CODE`).
+    // `ui.terminal` has no setter for these yet; the fields are plain `PaneState` data.
+    state.mono_face = FACE_CODE
+    state.bold_face = FACE_CODE_BOLD
+    state.italic_face = FACE_CODE_ITALIC
+    state.bold_italic_face = FACE_CODE_BOLD
+    state.set_metrics(m, app.term.font_pt)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    state.handle_input(.Resize { width_pt: w, height_pt: h }, app.now_ns, mut acts)
+    let at = if use_active { app.term.groups[gi].focus + 1 } else { 0 }
+    let pane = TermUiPane { id, state, title: title.clone(), env_name: env_name.clone(), run, cwd: cwd.clone(), width: w, height: h, layout_w: w, layout_h: h }
+    let k = if at > app.term.groups[gi].panes.len() { app.term.groups[gi].panes.len() } else { at }
+    app.term.groups[gi].panes.insert(k, move pane) ?? ()
+    app.term.groups[gi].focus = k
+    app.term.ops.push(TermOp.Spawn { id, program: program.clone(), args, cwd: cwd.clone(), env, rows: size.rows, cols: size.cols })
+    term_ui_sync(mut app, app.now_ns)
+    id
+}
+
+/// Recomputes `app.term.palette` for terminal kind `kind` when its source changed: the editor
+/// theme when the kinds match (rebuilt every call, which is cheap, so theme edits show up), else
+/// the built-in theme of that kind (built once per switch).
+priv fn term_ui_palette_refresh(mut app: App, kind: ui.terminal.ThemeKind) {
+    let editor_kind: ui.terminal.ThemeKind = if app.theme.dark { .Dark } else { .Light }
+    let ready = app.term.palette_gen > 0
+    if kind == editor_kind {
+        let p = term_ui_palette(app.theme)
+        if ready && app.term.palette_from_editor && p == app.term.palette { return }
+        app.term.palette = p
+        app.term.palette_from_editor = true
+    } else {
+        if ready && !app.term.palette_from_editor && app.term.palette_kind == kind { return }
+        app.term.palette = term_ui_palette(if kind is .Dark { Theme.dark() } else { Theme.light() })
+        app.term.palette_from_editor = false
+    }
+    app.term.palette_kind = kind
+    app.term.palette_gen += 1
+}
+
+/// Applies font metrics, the palette, and layout sizes to every pane. Pane sizes follow the real
+/// panel geometry (`App.editor_column_w`, `App.panel_h`), so dragging the panel splitter, toggling
+/// the sidebar or resizing the window resizes every PTY.
+priv fn term_ui_sync(mut app: App, now: u64) {
+    let fs = app.settings.terminal_font_size
+    let editor_pt = app.font_size()
+    let advance = if editor_pt > 0.0 { app.cell_w * fs / editor_pt } else { 0.0 }
+    let m = term_ui_metrics(fs, advance)
+    let metrics_changed = m != app.term.metrics || fs != app.term.font_pt
+    app.term.metrics = m
+    app.term.font_pt = fs
+    let kind = term_ui_theme_kind(app)
+    term_ui_palette_refresh(mut app, kind)
+    let gen = app.term.palette_gen
+    let pal = term_ui_palette_copy(app.term.palette)
+    let col_w = app.editor_column_w()
+    let panel_h = app.panel_h
+    for g in mut app.term.groups {
+        let (w, h) = term_ui_pane_size(col_w, panel_h, g.panes.len())
+        for p in mut g.panes {
+            if metrics_changed {
+                p.state.set_metrics(m, fs)
+                p.width = 0.0
+            }
+            if p.palette_gen != gen {
+                p.state.set_custom_theme(term_ui_palette_copy(pal), kind)
+                p.palette_gen = gen
+            }
+            let layout_moved = p.layout_w != w || p.layout_h != h
+            if layout_moved || p.width == 0.0 {
+                p.layout_w = w
+                p.layout_h = h
+                term_ui_resize_pane(mut p, w, h, now)
+            }
+        }
+    }
+}
+
+/// Tells pane `p` it is `w` x `h` points (the PTY resize follows after the pane's debounce).
+priv fn term_ui_resize_pane(mut p: TermUiPane, w: f32, h: f32, now: u64) {
+    p.width = w
+    p.height = h
+    let acts: Vec<ui.terminal.PaneAction> = []
+    p.state.handle_input(.Resize { width_pt: w, height_pt: h }, now, mut acts)
+}
+
+/// Feeds locally generated text (banners, the run's command line) into pane `p`.
+priv fn term_ui_feed_text(mut p: TermUiPane, text: str, now: u64) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    p.state.feed(std.bytes.of_str(text).view_of(), now, mut acts)
+}
+
+/// Turns pane actions into queued ops and host requests; returns follow-up messages (link opens).
+priv fn term_ui_dispatch(mut app: App, id: u64, move actions: Vec<ui.terminal.PaneAction>) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    for a in move actions {
+        match move a {
+            .SendBytes(b) => app.term.ops.push(TermOp.Write { id, bytes: b })
+            .ResizePty { size, pixels } => app.term.ops.push(TermOp.Resize { id, rows: size.rows, cols: size.cols, pixels })
+            .CopyText(t) => app.host.clipboard_write = .Some(t)
+            .RequestPaste => {
+                app.host.paste_request = true
+                app.term.paste_target = .Some(id)
+            }
+            .OpenLink(target) => {
+                match move target {
+                    .File { path, line, col } => {
+                        let base = if term_ui_find(app.term, id) is .Some((gi, pi)) { term_ui_pane_cwd(app.term.groups[gi].panes[pi]) } else { app.root.clone() }
+                        let abs = if path.starts_with("/") { path.clone() } else { std.path.join(if base.is_empty() { app.root } else { base }, path) }
+                        let l = line ?? 1
+                        let c = col ?? 1
+                        out.push(Msg.OpenAt { path: abs, line: if l > 0 { l - 1 } else { 0 }, col: if c > 0 { c - 1 } else { 0 } })
+                    }
+                    .Url(u) => app.set_status("Link: ${u}")
+                }
+            }
+            .TitleChanged(_) | .CwdChanged(_) | .Bell | .OscExt(_) | .TmuxControl(_) => ()
+        }
+    }
+    out
+}
+
+/// True when `g` is a single exited run pane titled `title`.
+priv fn term_ui_is_finished_run(g: TermUiGroup, title: str) -> bool {
+    g.panes.len() == 1 && g.panes[0].run && !g.panes[0].alive && g.panes[0].title == title
+}
+
+/// The directory a pane's shell reports (OSC 7, as a `file://host/path` URI or a plain path),
+/// else where it started.
+priv fn term_ui_pane_cwd(p: TermUiPane) -> str {
+    let c = ui.terminal.strip_file_uri_cwd(p.state.published_cwd())
+    if c.is_empty() { p.cwd.clone() } else { c }
+}
+
+/// Index of group `gid`.
+priv fn term_ui_group_ix(t: TermUi, gid: u64) -> Option<u64> {
+    for gi in 0..t.groups.len() {
+        if t.groups[gi].id == gid { return .Some(gi) }
+    }
+    .None
+}
+
+/// Makes group `gid` the visible one (no-op when it is gone).
+priv fn term_ui_select_group(mut app: App, gid: u64) {
+    if term_ui_group_ix(app.term, gid) is .Some(gi) { app.term.active = gi }
+}
+
+/// The id of the visible group's focused pane.
+priv fn term_ui_focused_id(t: TermUi) -> Option<u64> {
+    let .Some(g) = t.groups.get_view(t.active) else { return .None }
+    let .Some(p) = g.panes.get_view(g.focus) else { return .None }
+    .Some(p.id)
+}
+
+/// When a process still runs in one of panes `ids`, opens a dialog whose Terminate button sends
+/// `answer` and returns true; returns false (nothing asked) when every one has ended.
+priv fn term_ui_ask_terminate(mut app: App, ids: [u64], move answer: Msg) -> bool {
+    let live: Vec<str> = []
+    for id in ids {
+        let .Some((gi, pi)) = term_ui_find(app.term, id) else { continue }
+        let p = app.term.groups[gi].panes[pi]
+        if p.alive { live.push(p.title.clone()) }
+    }
+    if live.is_empty() { return false }
+    let title = if live.len() == 1 { "Terminate the running process in ${live[0]}?" } else { "Terminate ${live.len()} running processes?" }
+    app.dialog = .Some(Dialog {
+        title
+        body: "Closing the terminal ends the process and everything it started."
+        buttons: [
+            DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+            DialogButton { label: "Terminate", kind: .Danger, msg: answer },
+        ]
+    })
+    true
+}
+
+/// A terminal menu row.
+priv fn term_ui_menu_item(label: str, ic: Option<Icon>, chord: str, move msg: Msg) -> MenuItem {
+    MenuItem { label: label.clone(), icon: ic, chord: chord.clone(), msg: .Some(msg) }
+}
+
+/// The rows of the terminal menu (the strip's More button and a right click on a group tab):
+/// pane actions, run configurations, and Kill Terminal.
+pub fn term_ui_menu_items(app: App) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    if term_ui_focused_id(app.term) is .Some(_) {
+        let g = app.term.groups[app.term.active]
+        let has_sel = g.panes[g.focus].state.selection.is_some()
+        if has_sel { out.push(term_ui_menu_item("Copy", .Some(.Copy), chrome_chord(true, true, false, "C"), Msg.Term(TermMsg.Pane(.Copy)))) }
+        out.push(term_ui_menu_item("Paste", .None, chrome_chord(true, true, false, "V"), Msg.Term(TermMsg.Pane(.Paste))))
+        out.push(term_ui_menu_item("Find", .Some(.Search), chrome_chord(true, true, false, "F"), Msg.Term(TermMsg.Pane(.Find))))
+        out.push(term_ui_menu_item("Clear", .None, "", Msg.Term(TermMsg.Pane(.Clear))))
+        out.push(MenuItem {})
+    }
+    out.push(term_ui_menu_item("Run Current File", .Some(.Play), Command.RunFile.chord(), Msg.Run(.RunFile)))
+    out.push(term_ui_menu_item("Run Configuration...", .None, Command.RunConfig.chord(), Msg.Run(.RunConfig)))
+    out.push(term_ui_menu_item("Edit run.json", .Some(.Edit), "", Msg.Run(.EditRunConfigs)))
+    if term_ui_focused_id(app.term) is .Some(_) {
+        out.push(MenuItem {})
+        out.push(MenuItem { label: "Kill Terminal", icon: .Some(.Trash), msg: .Some(Msg.Term(TermMsg.CloseFocused)), danger: true })
+    }
+    out
+}
+
+/// Runs menu action `a` on the visible group's focused pane.
+priv fn term_ui_pane_action(mut app: App, a: TermUiAction, mut cmds: ui.Cmds<Msg>) {
+    let .Some(id) = term_ui_focused_id(app.term) else { return }
+    let .Some((gi, pi)) = term_ui_find(app.term, id) else { return }
+    let now = app.now_ns
+    let acts: Vec<ui.terminal.PaneAction> = []
+    match a {
+        .Copy => app.term.groups[gi].panes[pi].state.handle_input(.Copy, now, mut acts)
+        .Find => app.term.groups[gi].panes[pi].state.handle_input(.OpenFind, now, mut acts)
+        .Paste => {
+            app.host.paste_request = true
+            app.term.paste_target = .Some(id)
+        }
+        .Clear => {
+            app.term.groups[gi].panes[pi].state.clear_scrollback()
+            if app.term.groups[gi].panes[pi].alive {
+                // Ctrl+L: the shell clears the screen and redraws its prompt at the top.
+                app.term.ops.push(TermOp.Write { id, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("\x0c")) })
+            } else {
+                term_ui_feed_text(mut app.term.groups[gi].panes[pi], "\x1b[H\x1b[2J", now)
+            }
+        }
+    }
+    term_ui_send_all(mut cmds, term_ui_dispatch(mut app, id, move acts))
+}
+
+priv fn term_ui_send_all(mut cmds: ui.Cmds<Msg>, move msgs: Vec<Msg>) {
+    for m in move msgs { cmds.send(move m) }
+}
+
+/// Moves keyboard focus to the visible group's focused pane.
+priv fn term_ui_focus_active(app: App, mut cmds: ui.Cmds<Msg>) {
+    let ai = app.term.active
+    if ai >= app.term.groups.len() { return }
+    let g = app.term.groups[ai]
+    if g.focus < g.panes.len() { cmds.focus(term_ui_pane_key(g.id, g.panes[g.focus].id)) }
+}
+
+/// Removes pane `id` (killing its session if it still runs) and empty groups.
+priv fn term_ui_close_pane(mut t: TermUi, id: u64) {
+    let .Some((gi, pi)) = term_ui_find(t, id) else { return }
+    if t.groups[gi].panes[pi].alive { t.ops.push(TermOp.Kill { id }) }
+    if t.paste_target == .Some(id) { t.paste_target = .None }
+    let _ = t.groups[gi].panes.try_remove(pi)
+    if t.groups[gi].panes.len() == 0 {
+        let _ = t.groups.try_remove(gi)
+        if t.active >= t.groups.len() && t.active > 0 { t.active = t.groups.len() - 1 } else if t.active > gi { t.active -= 1 }
+        return
+    }
+    let f = t.groups[gi].focus
+    if f > pi || f >= t.groups[gi].panes.len() { t.groups[gi].focus = if f > 0 { f - 1 } else { 0 } }
+}
+
+/// Removes group `gi`, killing its live sessions.
+priv fn term_ui_close_group(mut t: TermUi, gi: u64) {
+    if gi >= t.groups.len() { return }
+    let ids: Vec<u64> = []
+    for p in t.groups[gi].panes { ids.push(p.id) }
+    for id in ids { term_ui_close_pane(mut t, id) }
+}
+
+priv fn term_ui_exited(mut app: App, id: u64, code: i64) {
+    let .Some((gi, pi)) = term_ui_find(app.term, id) else { return }
+    app.term.groups[gi].panes[pi].alive = false
+    app.term.groups[gi].panes[pi].exit_code = .Some(code)
+    app.term.groups[gi].panes[pi].pressed = false
+    if code == 0 && !app.term.groups[gi].panes[pi].run {
+        term_ui_close_pane(mut app.term, id)
+        term_ui_sync(mut app, app.now_ns)
+        return
+    }
+    term_ui_feed_text(mut app.term.groups[gi].panes[pi], term_ui_exit_banner(code), app.now_ns)
+}
+
+/// `Command.RunFile`: runs the active buffer's file with its language's interpreter.
+priv fn term_ui_run_file(mut app: App) needs { std.sys.Env } {
+    let .Some(bi) = app.active_buf() else {
+        app.set_status("Run: open a file first")
+        return
+    }
+    let path = app.bufs[bi].path.clone()
+    if path.is_empty() {
+        app.set_status("Run: save the file first")
+        return
+    }
+    let lang = app.langs.spec(app.bufs[bi].lang).id.clone()
+    let .Some(cfg) = run_config_for_file(path, lang, app.python) else {
+        app.set_status("Run: no way to run ${app.bufs[bi].name} (add one to .brio/run.json)")
+        return
+    }
+    term_ui_run(mut app, cfg.name, cfg.command, cfg.cwd, cfg.env.view_of())
+}

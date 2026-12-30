@@ -1,0 +1,481 @@
+namespace brio
+
+// Pure LSP protocol pieces: positions and encodings, URIs, Content-Length framing, and outgoing
+// JSON. No I/O here; `lsp.blood` owns the server process.
+
+/// A position. Positions handed to and returned by `LspClient` are (0-based line, UTF-8 byte
+/// column); the client converts to the server's negotiated encoding internally.
+@derive(Copy, Eq, Show)
+pub struct LspPos {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// A half-open range of positions.
+@derive(Copy, Eq, Show)
+pub struct LspRange {
+    pub start: LspPos,
+    pub end: LspPos,
+}
+
+/// The column unit the server counts in (`general.positionEncodings` negotiation).
+@derive(Copy, Eq, Show)
+pub enum LspEncoding {
+    Utf8,
+    Utf16,
+}
+
+/// UTF-16 code units in `line_text[0..byte_col]` (clamped to the line; a column inside a
+/// multi-byte character counts from that character's start). `line_text` excludes the line
+/// terminator.
+pub fn lsp_byte_to_utf16(line_text: str, byte_col: u64) -> u64 {
+    let end: u64 = line_text.floor_char_boundary(std.num.min(byte_col, line_text.len()))
+    let units: u64 = 0
+    for i in 0..end {
+        units += lsp_utf16_units_at(line_text.byte(i))
+    }
+    units
+}
+
+/// The byte column of UTF-16 column `col16` in `line_text`, clamped to the line end. A column
+/// inside a surrogate pair maps to the start of that character.
+pub fn lsp_utf16_to_byte(line_text: str, col16: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..line_text.len() {
+        let w: u64 = lsp_utf16_units_at(line_text.byte(i))
+        if w > 0 && units + w > col16 { return i }
+        units += w
+    }
+    line_text.len()
+}
+
+/// UTF-16 units contributed by one UTF-8 byte: a lead byte of a 4-byte scalar counts two (a
+/// surrogate pair), other lead bytes one, continuation bytes zero.
+priv fn lsp_utf16_units_at(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xC0 { 0 } else if b < 0xF0 { 1 } else { 2 }
+}
+
+/// A document's text indexed by line, for column conversion.
+pub struct LspDocText {
+    pub text: str,
+    /// Byte offset where each line starts.
+    pub starts: Vec<u64>,
+}
+
+pub fn LspDocText.from_text(move text: str) -> LspDocText {
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    LspDocText { text, starts }
+}
+
+/// Byte bounds of line `line` without its `\n` / `\r\n`, or `.None` past the end.
+pub fn LspDocText.line_bounds(d: LspDocText, line: u64) -> Option<(u64, u64)> {
+    if line >= d.starts.len() { return .None }
+    let from: u64 = d.starts[line]
+    let to: u64 = if line + 1 < d.starts.len() { d.starts[line + 1] - 1 } else { d.text.len() }
+    if to > from && d.text.byte(to - 1) == '\r' { return .Some((from, to - 1)) }
+    .Some((from, to))
+}
+
+/// Converts a column in `enc` units on `line` to a byte column (unchanged for UTF-8 or past EOF).
+pub fn LspDocText.col_to_byte(d: LspDocText, line: u64, col: u64, enc: LspEncoding) -> u64 {
+    if enc == LspEncoding.Utf8 { return col }
+    let .Some((from, to)) = d.line_bounds(line) else { return col }
+    lsp_utf16_to_byte(d.text[from..to], col)
+}
+
+/// Converts a byte column on `line` to `enc` units (unchanged for UTF-8 or past EOF).
+pub fn LspDocText.byte_to_col(d: LspDocText, line: u64, byte_col: u64, enc: LspEncoding) -> u64 {
+    if enc == LspEncoding.Utf8 { return byte_col }
+    let .Some((from, to)) = d.line_bounds(line) else { return byte_col }
+    lsp_byte_to_utf16(d.text[from..to], byte_col)
+}
+
+// ---- URIs ----
+
+/// A `file://` URI for absolute `path`, percent-encoding every byte outside RFC 3986 unreserved
+/// characters and `/`. Windows paths (`C:\x`) become `file:///C:/x`.
+pub fn lsp_path_to_uri(path: str) -> str {
+    let out: str = "file://"
+    let p: str = path.replace("\\", "/")
+    if !p.starts_with("/") { out.push("/") }
+    let drive_colon: u64 = if p.len() >= 2 && p.byte(1) == ':' && std.text.is_ascii_alpha(p.byte(0)) { 1 } else { std.u64.MAX }
+    let hex: str = "0123456789ABCDEF"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..p.len() {
+        let c: u8 = p.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || i == drive_colon {
+            b.push_byte(c)
+        } else {
+            b.push_byte('%')
+            b.push_byte(hex.byte((c >> 4).to_u64()))
+            b.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.push(b.into_str_lossy())
+    out
+}
+
+/// The filesystem path of a `file://` URI (percent-decoded; `localhost` host accepted), or
+/// `.None` for other schemes and for paths holding a NUL byte.
+pub fn lsp_uri_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest: str = uri[7..].clone()
+    if rest.starts_with("localhost/") { rest = rest[9..].clone() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < rest.len() {
+        let c: u8 = rest.byte(i)
+        if c == '%' && i + 2 < rest.len() && lsp_hex_val(rest.byte(i + 1)) is .Some(hi) && lsp_hex_val(rest.byte(i + 2)) is .Some(lo) {
+            b.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    if std.bytes.find_byte_opt(b.view_of(), 0) is .Some(_) { return .None }
+    let path: str = b.into_str_lossy()
+    // `/C:/x` -> `C:/x` for Windows drive paths.
+    if path.len() >= 3 && path.byte(0) == '/' && path.byte(2) == ':' && std.text.is_ascii_alpha(path.byte(1)) {
+        return .Some(path[1..].clone())
+    }
+    .Some(path)
+}
+
+/// Whether absolute `path` lies inside project folder `root` (both compared after folding `.`
+/// and `..`), and outside any `.git` folder. Lexical only: callers that can touch the disk
+/// resolve symlinks first. An empty or relative `root` contains nothing.
+pub fn lsp_path_in_project(root: str, path: str) -> bool {
+    if root.is_empty() || path.is_empty() || !std.path.is_abs(root) || !std.path.is_abs(path) { return false }
+    let r: str = lsp_trim_slash(std.path.normalize(root))
+    let p: str = lsp_trim_slash(std.path.normalize(path))
+    let rest: str = if p == r {
+        ""
+    } else if r == "/" {
+        p[1..].clone()
+    } else if p.starts_with(r) && p.len() > r.len() && p.byte(r.len()) == '/' {
+        p[r.len() + 1..].clone()
+    } else {
+        return false
+    }
+    for part in rest.split("/") {
+        if part == ".git" || part == ".." { return false }
+    }
+    true
+}
+
+priv fn lsp_trim_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") { p[..p.len() - 1].clone() } else { p.clone() }
+}
+
+priv fn lsp_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+// ---- Framing ----
+
+/// Largest message body the framer keeps; bigger bodies are discarded as they stream in.
+pub const LSP_MAX_MESSAGE: u64 = 67_108_864
+
+/// Bytes of header text searched for the blank line before the framer treats them as garbage.
+priv const LSP_MAX_HEADER: u64 = 8192
+
+/// Bytes kept from a discarded garbage run, enough for a `Content-Length` line split across it.
+priv const LSP_RESYNC_KEEP: u64 = 64
+
+/// Splits a byte stream into `Content-Length`-framed message bodies. Bytes may arrive in any
+/// chunking; headers are matched case-insensitively and other headers are ignored. Memory stays
+/// bounded: bodies over `LSP_MAX_MESSAGE` and header runs over `LSP_MAX_HEADER` bytes without a
+/// blank line are dropped (counted by `dropped`), and the stream resynchronizes on the next
+/// `Content-Length` header.
+pub struct LspFramer {
+    priv buf: std.bytes.Bytes,
+    priv at: u64,
+    /// Where the next search for `\r\n\r\n` resumes (absolute index into `buf`, >= `at`).
+    priv scan: u64,
+    /// Bytes of an oversized body still to discard from incoming data.
+    priv skip: u64,
+    priv dropped: u64,
+}
+
+pub fn LspFramer.new() -> LspFramer {
+    LspFramer { buf: std.bytes.Bytes.new(), at: 0, scan: 0, skip: 0, dropped: 0 }
+}
+
+/// Appends raw bytes read from the server.
+pub fn LspFramer.push(mut f: LspFramer, bytes: [u8]) {
+    if f.skip >= bytes.len() {
+        f.skip -= bytes.len()
+        return
+    }
+    let from: u64 = f.skip
+    f.skip = 0
+    f.buf.push_bytes(bytes[from..])
+}
+
+/// Messages dropped so far (oversized bodies and garbage runs).
+pub fn LspFramer.dropped(f: LspFramer) -> u64 {
+    f.dropped
+}
+
+/// Bytes currently buffered (unconsumed).
+pub fn LspFramer.buffered(f: LspFramer) -> u64 {
+    f.buf.len() - f.at
+}
+
+/// The next complete message body, or `.None` until more bytes arrive. A header block without a
+/// usable `Content-Length` is skipped.
+pub fn LspFramer.next(mut f: LspFramer) -> Option<str> {
+    loop {
+        let n: u64 = f.buf.len()
+        let from: u64 = std.num.max(f.at, f.scan)
+        let .Some(hdr_end) = lsp_find_header_end(f.buf.view_of(), from) else {
+            // Resume after what was searched (minus a possibly split terminator).
+            f.scan = std.num.max(f.at, if n >= 3 { n - 3 } else { 0 })
+            if n - f.at > LSP_MAX_HEADER {
+                f.at = n - LSP_RESYNC_KEEP
+                f.scan = f.at
+                f.dropped += 1
+                f.compact()
+            }
+            return .None
+        }
+        let len: Option<u64> = lsp_content_length(f.buf.view_range(f.at, hdr_end))
+        let body_at: u64 = hdr_end + 4
+        let .Some(body_len) = len else {
+            f.at = body_at
+            f.compact()
+            continue
+        }
+        if body_len > LSP_MAX_MESSAGE {
+            let avail: u64 = n - body_at
+            if avail >= body_len {
+                f.at = body_at + body_len
+            } else {
+                f.skip = body_len - avail
+                f.at = n
+            }
+            f.scan = f.at
+            f.dropped += 1
+            f.compact()
+            continue
+        }
+        if n - body_at < body_len {
+            // The header is complete: find it again at once when the body has arrived.
+            f.scan = hdr_end
+            return .None
+        }
+        let body: str = std.text.from_utf8_lossy(f.buf.view_range(body_at, body_at + body_len))
+        f.at = body_at + body_len
+        f.scan = f.at
+        f.compact()
+        return .Some(body)
+    }
+}
+
+priv fn LspFramer.compact(mut f: LspFramer) {
+    if f.at == f.buf.len() {
+        f.buf.clear()
+        f.at = 0
+        f.scan = 0
+    } else if f.at >= 65536 && f.at * 2 >= f.buf.len() {
+        f.buf.consume(f.at)
+        f.scan -= f.at
+        f.at = 0
+    }
+}
+
+/// Offset of the `\r\n\r\n` ending the header block that starts at `from`.
+priv fn lsp_find_header_end(b: [u8], from: u64) -> Option<u64> {
+    if b.len() < 4 { return .None }
+    let i: u64 = from
+    while i + 4 <= b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The `Content-Length` value in a header block, if present and numeric. The last occurrence
+/// wins, so garbage before a real header (for example a server's stray stdout print) does not
+/// hide it.
+priv fn lsp_content_length(header: [u8]) -> Option<u64> {
+    let key: str = "content-length"
+    let n: u64 = header.len()
+    if n < key.len() { return .None }
+    let i: u64 = n - key.len() + 1
+    while i > 0 {
+        i -= 1
+        let hit: bool = for k in 0..key.len() {
+            if std.text.ascii_lower(header[i + k]) != key.byte(k) { break false }
+        } else {
+            true
+        }
+        if !hit { continue }
+        let j: u64 = i + key.len()
+        while j < n && (header[j] == ' ' || header[j] == '\t') { j += 1 }
+        if j >= n || header[j] != ':' { continue }
+        j += 1
+        while j < n && (header[j] == ' ' || header[j] == '\t') { j += 1 }
+        let start: u64 = j
+        while j < n && header[j] >= '0' && header[j] <= '9' { j += 1 }
+        if j == start { return .None }
+        while j < n && (header[j] == ' ' || header[j] == '\t') { j += 1 }
+        if j < n && header[j] != '\r' { return .None }
+        return (try std.num.parse_u64(std.text.from_utf8_lossy(header[start..j]).trim())).ok()
+    }
+    .None
+}
+
+/// `body` with its `Content-Length` header, ready to write.
+priv fn lsp_frame(body: str) -> str {
+    "Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+// ---- Outgoing JSON ----
+
+/// A request; `params` is raw JSON, or empty to omit it (`shutdown`).
+priv fn lsp_request_json(id: u64, method: str, params: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(id)
+    b.push_str(",\"method\":")
+    std.json.push_str(mut b, method)
+    lsp_push_params(mut b, params)
+    b.into_str_lossy()
+}
+
+/// A notification; `params` is raw JSON, or empty to omit it (`exit`).
+priv fn lsp_notification_json(method: str, params: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut b, method)
+    lsp_push_params(mut b, params)
+    b.into_str_lossy()
+}
+
+priv fn lsp_push_params(mut b: std.bytes.Bytes, params: str) {
+    if !params.is_empty() {
+        b.push_str(",\"params\":")
+        b.push_str(params)
+    }
+    b.push_str("}")
+}
+
+/// A response to a server request; `id_raw` is the request's id as raw JSON (number or string).
+priv fn lsp_response_json(id_raw: str, result_raw: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_raw}"
+}
+
+priv fn lsp_error_response_json(id_raw: str, code: i64, message: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_str(",\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str("}}")
+    b.into_str_lossy()
+}
+
+/// `s` as a quoted, escaped JSON string.
+priv fn lsp_json_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.into_str_lossy()
+}
+
+priv fn lsp_pos_json(p: LspPos) -> str {
+    "{\"line\":${p.line},\"character\":${p.col}}"
+}
+
+priv fn lsp_range_json(r: LspRange) -> str {
+    "{\"start\":${lsp_pos_json(r.start)},\"end\":${lsp_pos_json(r.end)}}"
+}
+
+priv fn lsp_text_doc_json(uri: str) -> str {
+    "{\"uri\":${lsp_json_str(uri)}}"
+}
+
+/// Client capabilities sent with `initialize`, in pieces (concatenated in order).
+priv const LSP_CLIENT_CAPS: [str; 21] = [
+    r#"{"general":{"positionEncodings":["utf-8","utf-16"]},"#,
+    r#""workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":true,"#,
+    r#""workspaceEdit":{"documentChanges":true},"executeCommand":{"dynamicRegistration":false}},"#,
+    r#""window":{"workDoneProgress":true,"showMessage":{}},"#,
+    r#""textDocument":{"#,
+    r#""synchronization":{"dynamicRegistration":false,"didSave":true,"willSave":false},"#,
+    r#""completion":{"contextSupport":true,"completionItem":{"snippetSupport":false,"#,
+    r#""insertReplaceSupport":false,"labelDetailsSupport":true,"#,
+    r#""documentationFormat":["markdown","plaintext"]},"#,
+    r#""completionItemKind":{"valueSet":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]}},"#,
+    r#""hover":{"contentFormat":["markdown","plaintext"]},"#,
+    r#""publishDiagnostics":{"relatedInformation":false,"versionSupport":true},"#,
+    r#""inlayHint":{"dynamicRegistration":false},"#,
+    r#""definition":{"linkSupport":true},"#,
+    r#""references":{},"#,
+    r#""rename":{"prepareSupport":false},"#,
+    r#""codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":"#,
+    r#"["","quickfix","refactor","refactor.extract","refactor.inline","refactor.rewrite","#,
+    r#""source","source.organizeImports","source.fixAll"]}}},"#,
+    r#""formatting":{"dynamicRegistration":false}"#,
+    r#"}}"#,
+]
+
+/// `initialize` params for workspace `root_path`.
+priv fn lsp_initialize_params(root_path: str) -> str {
+    let uri: str = lsp_json_str(lsp_path_to_uri(root_path))
+    let name: str = lsp_json_str(std.path.file_name(root_path) ?? root_path.clone())
+    let caps: str = ""
+    for piece in LSP_CLIENT_CAPS {
+        caps.push(piece)
+    }
+    "{\"processId\":null,\"clientInfo\":{\"name\":\"brio\",\"version\":\"0.1.0\"},\"rootUri\":$uri,\"rootPath\":${lsp_json_str(root_path)},\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":$caps}"
+}
+
+priv fn lsp_did_open_params(uri: str, language_id: str, version: i64, text: str) -> str {
+    "{\"textDocument\":{\"uri\":${lsp_json_str(uri)},\"languageId\":${lsp_json_str(language_id)},\"version\":$version,\"text\":${lsp_json_str(text)}}}"
+}
+
+priv fn lsp_did_change_params(uri: str, version: i64, text: str) -> str {
+    "{\"textDocument\":{\"uri\":${lsp_json_str(uri)},\"version\":$version},\"contentChanges\":[{\"text\":${lsp_json_str(text)}}]}"
+}
+
+priv fn lsp_text_doc_params(uri: str) -> str {
+    "{\"textDocument\":${lsp_text_doc_json(uri)}}"
+}
+
+/// `TextDocumentPositionParams` (in server units) plus `extra` members (raw JSON starting with a
+/// comma, or empty).
+priv fn lsp_position_params(uri: str, pos: LspPos, extra: str) -> str {
+    "{\"textDocument\":${lsp_text_doc_json(uri)},\"position\":${lsp_pos_json(pos)}$extra}"
+}
+
+/// `CodeActionParams` for `range` (server units) echoing raw diagnostic JSON objects.
+priv fn lsp_code_action_params(uri: str, range: LspRange, diagnostics_raw: Vec<str>) -> str {
+    let diags: str = std.text.join(diagnostics_raw, ",")
+    "{\"textDocument\":${lsp_text_doc_json(uri)},\"range\":${lsp_range_json(range)},\"context\":{\"diagnostics\":[$diags],\"triggerKind\":1}}"
+}
+
+/// `InlayHintParams` covering whole lines `start_line..=end_line`.
+priv fn lsp_inlay_hint_params(uri: str, start_line: u64, end_line: u64) -> str {
+    let r: LspRange = LspRange { start: LspPos { line: start_line, col: 0 }, end: LspPos { line: end_line + 1, col: 0 } }
+    "{\"textDocument\":${lsp_text_doc_json(uri)},\"range\":${lsp_range_json(r)}}"
+}
+
+priv fn lsp_formatting_params(uri: str, tab_size: u64, insert_spaces: bool) -> str {
+    "{\"textDocument\":${lsp_text_doc_json(uri)},\"options\":{\"tabSize\":$tab_size,\"insertSpaces\":$insert_spaces,\"trimTrailingWhitespace\":true,\"insertFinalNewline\":true}}"
+}
+
+/// `ExecuteCommandParams`; `arguments_raw` is a raw JSON array (empty means none).
+priv fn lsp_execute_command_params(command: str, arguments_raw: str) -> str {
+    let args: str = if arguments_raw.trim().is_empty() { "[]" } else { arguments_raw.clone() }
+    "{\"command\":${lsp_json_str(command)},\"arguments\":$args}"
+}

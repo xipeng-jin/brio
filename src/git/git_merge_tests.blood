@@ -1,0 +1,121 @@
+namespace brio
+
+test "standard 2-way conflict parses lines, labels and bodies" {
+    let src = "before\n<<<<<<< HEAD\nlet x = 1\nlet y = 2\n=======\nlet x = 9\n>>>>>>> feature/x\nafter\n"
+    assert merge_has_conflicts(src)
+    let cs = merge_parse_conflicts(src)
+    assert cs.len() == 1
+    let c = cs[0]
+    assert c.start_line == 1
+    assert c.base_line == .None
+    assert c.sep_line == 4
+    assert c.end_line == 6
+    assert c.ours_label == "HEAD"
+    assert c.theirs_label == "feature/x"
+    assert c.ours == "let x = 1\nlet y = 2"
+    assert c.base == ""
+    assert c.theirs == "let x = 9"
+}
+
+test "standard 2-way conflict resolves current, incoming and both" {
+    let src = "top\n<<<<<<< HEAD\nours_1\nours_2\n=======\ntheirs_1\n>>>>>>> main\nbottom\n"
+    assert merge_resolve_one(src, 0, .Current) == "top\nours_1\nours_2\nbottom\n"
+    assert merge_resolve_one(src, 0, .Incoming) == "top\ntheirs_1\nbottom\n"
+    assert merge_resolve_one(src, 0, .Both) == "top\nours_1\nours_2\ntheirs_1\nbottom\n"
+    assert merge_resolve_one(src, 1, .Current) == src
+    assert !merge_has_conflicts(merge_resolve_one(src, 0, .Current))
+}
+
+test "diff3 3-way conflict parses base section and resolves cleanly" {
+    let src = "header\n<<<<<<< HEAD\nnew ours\n||||||| base-abc\norig base\nline 2\n=======\nnew theirs\n>>>>>>> topic\nfooter\n"
+    let cs = merge_parse_conflicts(src)
+    assert cs.len() == 1
+    let c = cs[0]
+    assert c.start_line == 1
+    assert c.base_line == .Some(3)
+    assert c.sep_line == 6
+    assert c.end_line == 8
+    assert c.ours_label == "HEAD"
+    assert c.theirs_label == "topic"
+    assert c.ours == "new ours"
+    assert c.base == "orig base\nline 2"
+    assert c.theirs == "new theirs"
+    assert merge_resolve_one(src, 0, .Current) == "header\nnew ours\nfooter\n"
+    assert merge_resolve_one(src, 0, .Incoming) == "header\nnew theirs\nfooter\n"
+    assert merge_resolve_one(src, 0, .Both) == "header\nnew ours\nnew theirs\nfooter\n"
+}
+
+test "multiple conflicts resolve one at a time or all at once" {
+    let src = "a\n<<<<<<< HEAD\n1\n=======\n2\n>>>>>>> b1\nmid\n<<<<<<< HEAD\n3\n||||||| base\n0\n=======\n4\n>>>>>>> b2\nz\n"
+    let cs = merge_parse_conflicts(src)
+    assert cs.len() == 2
+    assert cs[0].start_line == 1 && cs[0].end_line == 5 && cs[0].base_line == .None
+    assert cs[1].start_line == 7 && cs[1].base_line == .Some(9) && cs[1].end_line == 13
+
+    let step1 = merge_resolve_one(src, 1, .Incoming)
+    assert merge_has_conflicts(step1)
+    assert merge_parse_conflicts(step1).len() == 1
+    let step2 = merge_resolve_one(step1, 0, .Current)
+    assert !merge_has_conflicts(step2)
+    assert step2 == "a\n1\nmid\n4\nz\n"
+
+    assert merge_resolve_all(src, .Current) == "a\n1\nmid\n3\nz\n"
+    assert merge_resolve_all(src, .Incoming) == "a\n2\nmid\n4\nz\n"
+    assert merge_resolve_all(src, .Both) == "a\n1\n2\nmid\n3\n4\nz\n"
+}
+
+test "empty sides resolve without leaving stray blank lines" {
+    let empty_ours = "before\n<<<<<<< HEAD\n=======\nadded\n>>>>>>> branch\nafter\n"
+    let cs1 = merge_parse_conflicts(empty_ours)
+    assert cs1.len() == 1 && cs1[0].ours == "" && cs1[0].theirs == "added"
+    assert merge_resolve_all(empty_ours, .Current) == "before\nafter\n"
+    assert merge_resolve_all(empty_ours, .Incoming) == "before\nadded\nafter\n"
+    assert merge_resolve_all(empty_ours, .Both) == "before\nadded\nafter\n"
+
+    let empty_theirs = "before\n<<<<<<< HEAD\nkept\n=======\n>>>>>>> branch\nafter\n"
+    let cs2 = merge_parse_conflicts(empty_theirs)
+    assert cs2.len() == 1 && cs2[0].ours == "kept" && cs2[0].theirs == ""
+    assert merge_resolve_all(empty_theirs, .Current) == "before\nkept\nafter\n"
+    assert merge_resolve_all(empty_theirs, .Incoming) == "before\nafter\n"
+    assert merge_resolve_all(empty_theirs, .Both) == "before\nkept\nafter\n"
+
+    let both_empty = "before\n<<<<<<<\n=======\n>>>>>>>\nafter\n"
+    let cs3 = merge_parse_conflicts(both_empty)
+    assert cs3.len() == 1 && cs3[0].ours_label == "" && cs3[0].theirs_label == ""
+    assert merge_resolve_all(both_empty, .Both) == "before\nafter\n"
+}
+
+test "resolving preserves CRLF line endings and missing trailing newline at EOF" {
+    let crlf = "top\r\n<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> other\r\nend\r\n"
+    assert merge_resolve_all(crlf, .Current) == "top\r\na\r\nend\r\n"
+    assert merge_resolve_all(crlf, .Incoming) == "top\r\nb\r\nend\r\n"
+    assert merge_resolve_all(crlf, .Both) == "top\r\na\r\nb\r\nend\r\n"
+
+    let no_eof = "top\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other"
+    assert merge_resolve_all(no_eof, .Current) == "top\na"
+    assert merge_resolve_all(no_eof, .Incoming) == "top\nb"
+    assert merge_resolve_all(no_eof, .Both) == "top\na\nb"
+
+    let crlf_no_eof = "top\r\n<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> other"
+    assert merge_resolve_all(crlf_no_eof, .Current) == "top\r\na"
+    assert merge_resolve_all(crlf_no_eof, .Both) == "top\r\na\r\nb"
+}
+
+test "clean text and incomplete conflict markers report no conflicts" {
+    assert !merge_has_conflicts("")
+    assert !merge_has_conflicts("normal text\nwithout markers\n")
+    assert merge_resolve_all("plain\n", .Current) == "plain\n"
+
+    let unclosed = "<<<<<<< HEAD\nonly ours\n=======\nmissing end\n"
+    assert !merge_has_conflicts(unclosed)
+    assert merge_parse_conflicts(unclosed).is_empty()
+    assert merge_resolve_all(unclosed, .Current) == unclosed
+
+    let recovered = "<<<<<<< unclosed\nfoo\n<<<<<<< HEAD\nreal ours\n=======\nreal theirs\n>>>>>>> fix\n"
+    let cs = merge_parse_conflicts(recovered)
+    assert cs.len() == 1
+    assert cs[0].start_line == 2
+    assert cs[0].ours == "real ours"
+    assert cs[0].theirs == "real theirs"
+    assert merge_resolve_all(recovered, .Incoming) == "<<<<<<< unclosed\nfoo\nreal theirs\n"
+}

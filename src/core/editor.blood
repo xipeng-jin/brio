@@ -1,0 +1,1983 @@
+/// Editing model over a `Doc`: multi-caret selections, caret movement by character, word, line
+/// and page, typing with auto-indent and bracket pairing, line operations, comment toggling, and
+/// clipboard text. Everything here is pure; the app calls it from `on` and the view reads it.
+/// Bulk operations walk lines with `Doc.next_line_start` and search with `Doc.find_all`, so they
+/// stay linear in the touched bytes and never copy the whole document.
+namespace brio
+
+/// Most bytes of one line examined for display-column math and rendering.
+pub const EDITOR_LINE_SCAN_MAX: u64 = 16_384
+/// Most selections "select all occurrences" creates.
+pub const EDITOR_OCCURRENCES_MAX: u64 = 100_000
+/// Most bytes one word or whitespace run is scanned for (word movement, word bounds).
+priv const EDITOR_WORD_SCAN_MAX: u64 = 65_536
+/// Maximum entries kept in cursor undo/redo history.
+priv const EDITOR_CURSOR_UNDO_MAX: u64 = 100
+/// Maximum lines scanned when auto-detecting indentation.
+priv const EDITOR_INDENT_DETECT_LINES: u64 = 500
+
+@derive(Copy, Eq)
+pub enum EditorMove {
+    Left
+    Right
+    Up
+    Down
+    WordLeft
+    WordRight
+    LineStart
+    LineEnd
+    DocStart
+    DocEnd
+    PageUp
+    PageDown
+}
+
+/// Per-language editing knobs resolved by the app from settings and the language table.
+pub struct EditorConfig {
+    pub tab_size: u64 = 4
+    pub insert_spaces: bool = true
+    pub line_comment: str = ""
+    pub block_open: str = ""
+    pub block_close: str = ""
+    pub auto_close: bool = true
+}
+
+/// One editor tab's caret and scroll state over a shared buffer.
+pub struct EditorView {
+    /// Stable id (`App.views` lookup key).
+    pub id: u64 = 0
+    /// Buffer this view edits (`App.bufs` id).
+    pub buf: u64
+    /// Non-empty; the last entry is the primary caret.
+    pub sels: Vec<DocSel> = [DocSel.caret(0)]
+    /// Display column of the primary caret kept while moving vertically.
+    pub goal_col: Option<u64> = .None
+    /// Per-caret display columns kept while moving vertically, parallel to `sels` while
+    /// `goal_col` is set (otherwise ignored).
+    pub goals: Vec<u64> = []
+    /// First fully visible line (scroll target).
+    pub top_line: u64 = 0
+    /// Horizontal scroll in points.
+    pub scroll_x: f32 = 0.0
+    /// Visible text rows (updated from the view's rect on input).
+    pub rows: u64 = 40
+    /// Visible text columns.
+    pub cols: u64 = 120
+    /// Line the smooth-scroll spring is anchored to.
+    pub anchor_line: u64 = 0
+    /// Changes when a jump is too far to animate, so the spring restarts.
+    pub scroll_gen: u64 = 0
+    /// IME composition shown at the primary caret.
+    pub preedit: str = ""
+    /// Pointer drag in progress (extending the primary selection).
+    pub dragging: bool = false
+    /// The code area's rectangle in window points at the last input (anchors popups at the caret).
+    pub code_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// Fraction of a line of touchpad scrolling not applied yet.
+    pub scroll_frac: f32 = 0.0
+    /// Selection history for cursor undo (bounded to `EDITOR_CURSOR_UNDO_MAX`).
+    pub cursor_undo: Vec<Vec<DocSel>> = []
+    /// Selection history for cursor redo.
+    pub cursor_redo: Vec<Vec<DocSel>> = []
+    /// Previous selections pushed by `editor_expand_selection` for `editor_shrink_selection`.
+    pub sel_stack: Vec<Vec<DocSel>> = []
+}
+
+pub fn EditorView.new(buf: u64) -> EditorView { EditorView { buf } }
+
+pub fn EditorView.primary(e: EditorView) -> DocSel {
+    if e.sels.len() == 0 { DocSel.caret(0) } else { e.sels[e.sels.len() - 1] }
+}
+
+pub fn EditorView.caret(e: EditorView) -> u64 { e.primary().head }
+
+/// Collapses to one caret at `at`.
+pub fn EditorView.set_caret(mut e: EditorView, at: u64) {
+    e.sels.clear()
+    e.sels.push(DocSel.caret(at))
+    e.goal_col = .None
+    e.goals.clear()
+}
+
+/// Replaces all selections with one.
+pub fn EditorView.set_sel(mut e: EditorView, s: DocSel) {
+    e.sels.clear()
+    e.sels.push(s)
+    e.goal_col = .None
+    e.goals.clear()
+}
+
+/// Sorts selections by start and merges overlapping ones (and carets touching a selection or
+/// each other), keeping the primary last. Two selections that only touch stay separate, so
+/// adjacent occurrences (`aa|aa`) remain two edits. Per-caret goal columns follow their carets.
+pub fn EditorView.normalize(mut e: EditorView) {
+    let n = e.sels.len()
+    if n == 0 {
+        e.sels.push(DocSel.caret(0))
+        e.goals.clear()
+        return
+    }
+    let has_goals = e.goals.len() == n
+    if n == 1 { return }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b => editor_sel_order(e.sels[a], e.sels[b], a, b) }
+    let out: Vec<DocSel> = Vec.with_capacity(n)
+    let src: Vec<u64> = Vec.with_capacity(n)
+    let prim: u64 = 0
+    for oi in order {
+        let s = e.sels[oi]
+        let k = out.len()
+        if k > 0 {
+            let last = out[k - 1]
+            let overlap = s.from() < last.to() || (s.from() == last.to() && (s.is_empty() || last.is_empty()))
+            if overlap {
+                let from = if last.from() < s.from() { last.from() } else { s.from() }
+                let to = if last.to() > s.to() { last.to() } else { s.to() }
+                let keep = if oi == n - 1 { s } else { last }
+                out[k - 1] = if keep.head < keep.anchor { DocSel { anchor: to, head: from } } else { DocSel { anchor: from, head: to } }
+                if oi == n - 1 {
+                    src[k - 1] = oi
+                    prim = k - 1
+                }
+                continue
+            }
+        }
+        if oi == n - 1 { prim = k }
+        out.push(s)
+        src.push(oi)
+    }
+    let p = out[prim]
+    let ps = src[prim]
+    let _ = out.try_remove(prim)
+    let _ = src.try_remove(prim)
+    out.push(p)
+    src.push(ps)
+    if has_goals {
+        let g: Vec<u64> = Vec.with_capacity(src.len())
+        for k in src { g.push(e.goals[k]) }
+        e.goals = g
+    } else {
+        e.goals.clear()
+    }
+    e.sels = out
+}
+
+priv fn editor_sel_order(a: DocSel, b: DocSel, ia: u64, ib: u64) -> Ordering {
+    let c = a.from().cmp(b.from())
+    if c != Ordering.Equal { return c }
+    let d = a.to().cmp(b.to())
+    if d != Ordering.Equal { return d }
+    ia.cmp(ib)
+}
+
+/// Clamps every selection into `[0, len]`.
+pub fn EditorView.clamp(mut e: EditorView, len: u64) {
+    for s in mut e.sels {
+        if s.anchor > len { s.anchor = len }
+        if s.head > len { s.head = len }
+    }
+    if e.sels.len() == 0 { e.sels.push(DocSel.caret(0)) }
+}
+
+/// Shifts selections after an external edit at `at` that removed `removed` and inserted
+/// `inserted` bytes (used for other views of the same buffer).
+pub fn EditorView.shift_for_edit(mut e: EditorView, at: u64, removed: u64, inserted: u64) {
+    for s in mut e.sels {
+        s.anchor = editor_shift_offset(s.anchor, at, removed, inserted)
+        s.head = editor_shift_offset(s.head, at, removed, inserted)
+    }
+}
+
+priv fn editor_shift_offset(off: u64, at: u64, removed: u64, inserted: u64) -> u64 {
+    if off <= at { return off }
+    if off < at + removed { return at + inserted }
+    off - removed + inserted
+}
+
+// ---- character classes and columns -------------------------------------------------------
+
+priv fn editor_is_cont(b: u8) -> bool { b >= 0x80 && b < 0xC0 }
+
+/// Word characters: ASCII alphanumerics, `_`, and every non-ASCII byte.
+pub fn editor_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
+priv fn editor_is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// The scalar encoded at `line[i..]`: `(code point, byte length)`, or `(0xFFFD, 1)` for a byte
+/// that does not start a valid, complete UTF-8 sequence.
+priv fn editor_decode_bytes(line: [u8], i: u64) -> (u32, u64) {
+    let b = line[i]
+    if b < 0x80 { return (b.to_u32(), 1) }
+    let len: u64 = if b >= 0xC2 && b < 0xE0 { 2 } else if b >= 0xE0 && b < 0xF0 { 3 } else if b >= 0xF0 && b < 0xF5 { 4 } else { 0 }
+    if len == 0 || i + len > line.len() { return (0xFFFD, 1) }
+    let cp: u32 = if len == 2 { (b & 0x1F).to_u32() } else if len == 3 { (b & 0x0F).to_u32() } else { (b & 0x07).to_u32() }
+    for k in 1..len {
+        let c = line[i + k]
+        if !editor_is_cont(c) { return (0xFFFD, 1) }
+        cp = (cp << 6) | (c & 0x3F).to_u32()
+    }
+    if !editor_scalar_ok(cp, len) { return (0xFFFD, 1) }
+    (cp, len)
+}
+
+/// Rejects surrogates, out-of-range values and overlong encodings.
+priv fn editor_scalar_ok(cp: u32, len: u64) -> bool {
+    if cp >= 0xD800 && cp <= 0xDFFF { return false }
+    if cp > 0x10FFFF { return false }
+    !((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000))
+}
+
+/// Display width of the scalar starting at `i` in `line` (tabs handled by the caller).
+priv fn editor_char_width(line: [u8], i: u64) -> (u64, u64) {
+    let (cp, len) = editor_decode_bytes(line, i)
+    if cp < 0x80 { return (1, 1) }
+    if len == 1 { return (1, 1) }
+    let w = ui.tokens.scalar_width(cp)
+    (len, if w == 0 && cp >= 0x1100 { 1 } else { w })
+}
+
+/// Display column of byte `byte_col` in `line` (tabs expand to `tab` stops).
+pub fn editor_display_col(line: [u8], byte_col: u64, tab: u64) -> u64 {
+    let lim = if byte_col > line.len() { line.len() } else { byte_col }
+    let col: u64 = 0
+    let i: u64 = 0
+    let t = if tab == 0 { 4 } else { tab }
+    while i < lim {
+        if line[i] == '\t' {
+            col = (col / t + 1) * t
+            i += 1
+        } else {
+            let (len, w) = editor_char_width(line, i)
+            col += w
+            i += len
+        }
+    }
+    col
+}
+
+/// Byte offset in `line` whose display column is nearest to (not past) `col`; always a scalar
+/// boundary.
+pub fn editor_byte_col(line: [u8], col: u64, tab: u64) -> u64 {
+    let c: u64 = 0
+    let i: u64 = 0
+    let t = if tab == 0 { 4 } else { tab }
+    let n = line.len()
+    while i < n {
+        let (len, w) = if line[i] == '\t' { (1u64, (c / t + 1) * t - c) } else { editor_char_width(line, i) }
+        if c + w > col {
+            // Snap to the nearer edge of a wide character.
+            return if col - c > w / 2 && w > 1 { i + len } else { i }
+        }
+        c += w
+        i += len
+    }
+    n
+}
+
+/// The text of `line` limited to `EDITOR_LINE_SCAN_MAX` bytes.
+pub fn editor_line_bytes(d: Doc, line: u64) -> std.bytes.Bytes {
+    let s = d.line_start(line)
+    let e = d.line_end(line)
+    let lim = if e - s > EDITOR_LINE_SCAN_MAX { s + EDITOR_LINE_SCAN_MAX } else { e }
+    let b = std.bytes.Bytes.new()
+    d.read_into(s, lim, mut b)
+    b
+}
+
+/// Display column of document offset `off`.
+pub fn editor_col_of(d: Doc, off: u64, tab: u64) -> u64 {
+    let line = d.line_of(off)
+    let start = d.line_start(line)
+    let b = editor_line_bytes(d, line)
+    editor_display_col(b.view_of(), off - start, tab)
+}
+
+/// Document offset at display column `col` of `line`.
+pub fn editor_offset_at(d: Doc, line: u64, col: u64, tab: u64) -> u64 {
+    let l = if line >= d.line_count() { d.line_count() - 1 } else { line }
+    let start = d.line_start(l)
+    let b = editor_line_bytes(d, l)
+    start + editor_byte_col(b.view_of(), col, tab)
+}
+
+// ---- movement ------------------------------------------------------------------------------
+
+priv fn editor_prev_char(d: Doc, off: u64) -> u64 {
+    if off == 0 { return 0 }
+    let p = editor_char_start(d, off)
+    // A CRLF pair moves as one character.
+    if p > 0 && d.byte_at(p) == '\n' && d.byte_at(p - 1) == '\r' { p - 1 } else { p }
+}
+
+priv fn editor_next_char(d: Doc, off: u64) -> u64 {
+    let n = d.len()
+    if off >= n { return n }
+    if d.byte_at(off) == '\r' && off + 1 < n && d.byte_at(off + 1) == '\n' { return off + 2 }
+    let (_, len) = editor_decode_doc(d, off)
+    off + len
+}
+
+/// The scalar at document offset `off` (see `editor_decode_bytes`).
+priv fn editor_decode_doc(d: Doc, off: u64) -> (u32, u64) {
+    let b = std.bytes.Bytes.with_capacity(4)
+    d.read_into(off, off + 4, mut b)
+    if b.len() == 0 { return (0, 1) }
+    editor_decode_bytes(b.view_of(), 0)
+}
+
+/// Start of the scalar ending at `off` (`off > 0`); a stray byte stands alone.
+priv fn editor_char_start(d: Doc, off: u64) -> u64 {
+    let p = off - 1
+    let steps: u64 = 0
+    while p > 0 && steps < 3 && editor_is_cont(d.byte_at(p)) {
+        p -= 1
+        steps += 1
+    }
+    let (_, len) = editor_decode_doc(d, p)
+    if p + len == off { p } else { off - 1 }
+}
+
+@derive(Copy, Eq)
+priv enum EditorClass { Word, Space, Punct, Newline }
+
+priv fn editor_class(b: u8) -> EditorClass {
+    if b == '\n' || b == '\r' { .Newline } else if editor_is_space(b) { .Space } else if editor_is_word_byte(b) { .Word } else { .Punct }
+}
+
+/// Class of a non-ASCII scalar: Unicode spaces and common Unicode/CJK punctuation separate
+/// words; letters, digits, marks, emoji and undecodable bytes are word characters.
+priv fn editor_cp_class(cp: u32) -> EditorClass {
+    if cp < 0x80 { return editor_class(cp.to_u8()) }
+    if cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0x2028 || cp == 0x2029 { return .Space }
+    let punct = (cp >= 0xA1 && cp <= 0xBF && cp != 0xAA && cp != 0xB5 && cp != 0xBA && cp != 0xB2 && cp != 0xB3 && cp != 0xB9 && cp != 0xBC && cp != 0xBD && cp != 0xBE)
+        || cp == 0xD7 || cp == 0xF7
+        || (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x2030 && cp <= 0x205E)
+        || (cp >= 0x2190 && cp <= 0x21FF) || (cp >= 0x3001 && cp <= 0x3003) || (cp >= 0x3008 && cp <= 0x3011)
+        || (cp >= 0x3014 && cp <= 0x301F) || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
+    if punct { .Punct } else { .Word }
+}
+
+/// Class of the scalar at `off` and where it ends.
+priv fn editor_class_at(d: Doc, off: u64) -> (EditorClass, u64) {
+    let b = d.byte_at(off)
+    if b < 0x80 { return (editor_class(b), off + 1) }
+    let (cp, len) = editor_decode_doc(d, off)
+    if len == 1 { return (.Word, off + 1) }
+    (editor_cp_class(cp), off + len)
+}
+
+/// Class of the scalar ending at `off` (`off > 0`) and where it starts.
+priv fn editor_class_before(d: Doc, off: u64) -> (EditorClass, u64) {
+    let b = d.byte_at(off - 1)
+    if b < 0x80 { return (editor_class(b), off - 1) }
+    let st = editor_char_start(d, off)
+    let (cls, _) = editor_class_at(d, st)
+    (cls, st)
+}
+
+priv fn editor_word_left(d: Doc, off: u64) -> u64 {
+    let p = off
+    let budget = EDITOR_WORD_SCAN_MAX
+    while p > 0 && budget > 0 {
+        let (c, st) = editor_class_before(d, p)
+        if c != EditorClass.Space { break }
+        p = st
+        budget -= 1
+    }
+    if p == 0 { return 0 }
+    let (cls, first) = editor_class_before(d, p)
+    if cls == EditorClass.Newline { return editor_prev_char(d, p) }
+    p = first
+    while p > 0 && budget > 0 {
+        let (c, st) = editor_class_before(d, p)
+        if c != cls { break }
+        p = st
+        budget -= 1
+    }
+    p
+}
+
+priv fn editor_word_right(d: Doc, off: u64) -> u64 {
+    let n = d.len()
+    let p = off
+    let budget = EDITOR_WORD_SCAN_MAX
+    while p < n && budget > 0 {
+        let (c, en) = editor_class_at(d, p)
+        if c != EditorClass.Space { break }
+        p = en
+        budget -= 1
+    }
+    if p >= n { return n }
+    let (cls, first) = editor_class_at(d, p)
+    if cls == EditorClass.Newline { return editor_next_char(d, p) }
+    p = first
+    while p < n && budget > 0 {
+        let (c, en) = editor_class_at(d, p)
+        if c != cls { break }
+        p = en
+        budget -= 1
+    }
+    p
+}
+
+/// First non-blank offset of `line`.
+pub fn editor_line_indent_end(d: Doc, line: u64) -> u64 {
+    editor_indent_end_in(d, d.line_start(line), d.line_end(line))
+}
+
+/// First offset in `[ls, le)` that is not a space or tab (`le` when none).
+priv fn editor_indent_end_in(d: Doc, ls: u64, le: u64) -> u64 {
+    let p = ls
+    while p < le && editor_is_space(d.byte_at(p)) { p += 1 }
+    p
+}
+
+/// End of the line starting at `ls` whose successor starts at `nls` (before `\r\n` or `\n`).
+priv fn editor_line_end_at(d: Doc, ls: u64, nls: u64) -> u64 {
+    if nls <= ls || d.byte_at(nls - 1) != '\n' { return nls }
+    let e = nls - 1
+    if e > ls && d.byte_at(e - 1) == '\r' { e - 1 } else { e }
+}
+
+priv fn editor_move_one(d: Doc, s: DocSel, how: EditorMove, extend: bool, rows: u64, tab: u64, goal: Option<u64>) -> (DocSel, Option<u64>) {
+    let head = s.head
+    // Collapsing a selection with Left/Right lands on its edge.
+    if !extend && !s.is_empty() {
+        if how == EditorMove.Left { return (DocSel.caret(s.from()), .None) }
+        if how == EditorMove.Right { return (DocSel.caret(s.to()), .None) }
+    }
+    let line = d.line_of(head)
+    let (to, keep_goal): (u64, Option<u64>) = match how {
+        .Left => (editor_prev_char(d, head), .None)
+        .Right => (editor_next_char(d, head), .None)
+        .WordLeft => (editor_word_left(d, head), .None)
+        .WordRight => (editor_word_right(d, head), .None)
+        .LineStart => {
+            let ie = editor_line_indent_end(d, line)
+            (if head == ie { d.line_start(line) } else { ie }, .None)
+        }
+        .LineEnd => (d.line_end(line), .None)
+        .DocStart => (0u64, .None)
+        .DocEnd => (d.len(), .None)
+        .Up | .Down | .PageUp | .PageDown => {
+            let col = goal ?? editor_col_of(d, head, tab)
+            let step = if how == EditorMove.Up || how == EditorMove.Down { 1u64 } else { if rows > 2 { rows - 2 } else { 1u64 } }
+            let up = how == EditorMove.Up || how == EditorMove.PageUp
+            let last = d.line_count() - 1
+            if up && line == 0 {
+                (0u64, .Some(col))
+            } else if !up && line == last {
+                (d.len(), .Some(col))
+            } else {
+                let target = if up { if line > step { line - step } else { 0u64 } } else { if line + step > last { last } else { line + step } }
+                (editor_offset_at(d, target, col, tab), .Some(col))
+            }
+        }
+    }
+    let ns = if extend { DocSel { anchor: s.anchor, head: to } } else { DocSel.caret(to) }
+    (ns, keep_goal)
+}
+
+/// Moves every caret (extending selections with `extend`). Vertical moves keep each caret's own
+/// display column across short lines.
+pub fn editor_move(d: Doc, mut e: EditorView, how: EditorMove, extend: bool, tab: u64) {
+    let vertical = how is .Up | .Down | .PageUp | .PageDown
+    let n = e.sels.len()
+    let have_goals = vertical && e.goal_col is .Some(_) && e.goals.len() == n
+    let primary_goal: Option<u64> = if vertical { e.goal_col } else { .None }
+    let rows = e.rows
+    let goals: Vec<u64> = []
+    for i in 0..n {
+        let g: Option<u64> = if have_goals { e.goals.get_cloned(i) } else if i + 1 == n { primary_goal } else { .None }
+        let (ns, col) = editor_move_one(d, e.sels[i], how, extend, rows, tab, g)
+        e.sels[i] = ns
+        if col is .Some(c) { goals.push(c) }
+    }
+    if vertical && n > 0 && goals.len() == n {
+        e.goal_col = goals.get_cloned(n - 1)
+        e.goals = goals
+    } else {
+        e.goal_col = .None
+        e.goals.clear()
+    }
+    e.normalize()
+}
+
+/// Adds a caret on the line above or below the primary caret (column-wise).
+pub fn editor_add_caret_vertical(d: Doc, mut e: EditorView, down: bool, tab: u64) {
+    let p = e.primary()
+    let line = d.line_of(p.head)
+    if (!down && line == 0) || (down && line + 1 >= d.line_count()) { return }
+    let col = e.goal_col ?? editor_col_of(d, p.head, tab)
+    let n = e.sels.len()
+    if !(e.goal_col is .Some(_) && e.goals.len() == n) {
+        let g: Vec<u64> = Vec.with_capacity(n + 1)
+        for i in 0..n { g.push(if i + 1 == n { col } else { editor_col_of(d, e.sels[i].head, tab) }) }
+        e.goals = g
+    }
+    let target = if down { line + 1 } else { line - 1 }
+    e.sels.push(DocSel.caret(editor_offset_at(d, target, col, tab)))
+    e.goals.push(col)
+    e.goal_col = .Some(col)
+    e.normalize()
+}
+
+// ---- editing ---------------------------------------------------------------------------------
+
+/// Where a selection lands inside its replacement text (byte offsets into that text).
+@derive(Copy)
+priv struct EditorPlace {
+    priv anchor: u64
+    priv head: u64
+}
+
+/// Selection indices in document order.
+priv fn editor_doc_order(sels: [DocSel]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(sels.len())
+    for i in 0..sels.len() { order.push(i) }
+    order.sort_by { a, b => editor_sel_order(sels[a], sels[b], a, b) }
+    order
+}
+
+/// Replaces every (already normalized) selection `i` with `texts[i]` (or the single entry of a
+/// one-element `texts`), placing it at `places[i]` inside its text (default: a caret after it).
+priv fn editor_replace_core(mut d: Doc, mut e: EditorView, texts: [Vec<u8>], places: [EditorPlace], kind: DocEditKind, now: u64) {
+    if d.read_only { return }
+    let n = e.sels.len()
+    let before = e.sels.clone()
+    let order = editor_doc_order(e.sels.view_of())
+    let changes: Vec<DocChange> = Vec.with_capacity(n)
+    let after: Vec<DocSel> = Vec.filled(n, DocSel.caret(0))
+    let delta: i64 = 0
+    for oi in order {
+        let s = e.sels[oi]
+        let ti = if texts.len() == 1 { 0 } else { oi }
+        let bytes: Vec<u8> = if ti < texts.len() { texts[ti].clone() } else { [] }
+        let len = bytes.len()
+        let at = (s.from().to_i64() + delta).to_u64()
+        let place = if oi < places.len() { places[oi] } else { EditorPlace { anchor: len, head: len } }
+        let pa = if place.anchor > len { len } else { place.anchor }
+        let ph = if place.head > len { len } else { place.head }
+        after[oi] = DocSel { anchor: at + pa, head: at + ph }
+        delta += len.to_i64() - (s.to() - s.from()).to_i64()
+        changes.push(DocChange { from: s.from(), to: s.to(), text: bytes })
+    }
+    d.edit(changes.view_of(), before.view_of(), after.view_of(), kind, now)
+    e.sels = after
+    e.goal_col = .None
+    e.goals.clear()
+    e.normalize()
+}
+
+priv fn editor_str_bytes(s: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Replaces every selection with the per-selection text from `texts` (one entry per selection in
+/// selection order, or a single entry reused for all), leaving carets after the inserted text.
+pub fn editor_replace_selections(mut d: Doc, mut e: EditorView, texts: [str], kind: DocEditKind, now: u64) {
+    e.normalize()
+    let bytes: Vec<Vec<u8>> = Vec.with_capacity(texts.len())
+    for t in texts { bytes.push(editor_str_bytes(t)) }
+    let none: Vec<EditorPlace> = []
+    editor_replace_core(mut d, mut e, bytes.view_of(), none.view_of(), kind, now)
+}
+
+/// Applies raw changes (ascending, non-overlapping) and remaps carets through them.
+pub fn editor_apply_changes(mut d: Doc, mut e: EditorView, move changes: Vec<DocChange>, move after: Vec<DocSel>, kind: DocEditKind, now: u64) {
+    if d.read_only { return }
+    let before = e.sels.clone()
+    d.edit(changes.view_of(), before.view_of(), after.view_of(), kind, now)
+    e.sels = after
+    if e.sels.len() == 0 { e.sels.push(DocSel.caret(0)) }
+    e.clamp(d.len())
+    e.goal_col = .None
+    e.goals.clear()
+    e.normalize()
+}
+
+/// Indentation width in columns (`tab_size`, never zero).
+priv fn editor_tab_size(cfg: EditorConfig) -> u64 { if cfg.tab_size == 0 { 4 } else { cfg.tab_size } }
+
+/// One indentation unit.
+pub fn editor_indent_unit(cfg: EditorConfig) -> str {
+    if cfg.insert_spaces { std.text.repeat(" ", editor_tab_size(cfg)) } else { "\t" }
+}
+
+priv fn editor_pair_close(b: u8) -> u8 {
+    if b == '(' { ')' } else if b == '[' { ']' } else if b == '{' { '}' } else if b == '"' { '"' } else if b == '\'' { '\'' } else if b == '`' { '`' } else { 0 }
+}
+
+priv fn editor_is_closer(b: u8) -> bool { b == ')' || b == ']' || b == '}' || b == '"' || b == '\'' || b == '`' }
+
+priv fn editor_is_quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+
+/// Whether typing closer `ch` at caret `at` should step over the `ch` already there. A quote is
+/// stepped over only when it closes a string (not right after a space or an opener).
+priv fn editor_types_over(d: Doc, at: u64, ch: u8) -> bool {
+    if d.byte_at(at) != ch || at >= d.len() { return false }
+    if !editor_is_quote(ch) { return true }
+    if at == 0 { return false }
+    let prev = d.byte_at(at - 1)
+    !(editor_is_space(prev) || prev == '\n' || prev == '(' || prev == '[' || prev == '{' || prev == ',' || prev == '=')
+}
+
+/// Whether typing opener `ch` at caret `at` should insert its closing pair too.
+priv fn editor_auto_pairs(d: Doc, at: u64, ch: u8) -> bool {
+    let next = d.byte_at(at)
+    // VS Code's `autoCloseBefore`: pair only before blanks, closers and separators.
+    let next_ok = at >= d.len() || editor_is_space(next) || next == '\n' || next == '\r' || next == ')' || next == ']' || next == '}'
+        || next == '>' || next == ',' || next == ';' || next == ':' || next == '.' || next == '='
+    if !next_ok { return false }
+    if !editor_is_quote(ch) { return true }
+    if at == 0 { return true }
+    let prev = d.byte_at(at - 1)
+    // `don't`, `x"`, and Rust lifetimes (`&'a`, `<'a>`) are not string openers.
+    !(editor_is_word_byte(prev) || prev == ch || (ch == '\'' && (prev == '&' || prev == '<')))
+}
+
+/// Types `text` at every caret: auto-closes brackets/quotes per caret, types over a matching
+/// closer, and wraps non-empty selections in a pair (keeping the wrapped text selected).
+pub fn editor_type(mut d: Doc, mut e: EditorView, text: str, cfg: EditorConfig, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    if text.len() == 1 && cfg.auto_close {
+        let ch = text.byte(0)
+        if editor_is_closer(ch) && (e.sels.all { s => s.is_empty() && editor_types_over(d, s.head, ch) }) {
+            for s in mut e.sels {
+                s.head += 1
+                s.anchor = s.head
+            }
+            e.goal_col = .None
+            e.goals.clear()
+            e.normalize()
+            return
+        }
+        let close = editor_pair_close(ch)
+        if close != 0 {
+            let n = e.sels.len()
+            let texts: Vec<Vec<u8>> = Vec.with_capacity(n)
+            let places: Vec<EditorPlace> = Vec.with_capacity(n)
+            for s in e.sels {
+                let t: Vec<u8> = []
+                t.push_byte(ch)
+                if !s.is_empty() {
+                    let inner = d.bytes_range(s.from(), s.to())
+                    t.push_bytes(inner.view_of())
+                    t.push_byte(close)
+                    let end = 1 + inner.len()
+                    places.push(if s.head < s.anchor { EditorPlace { anchor: end, head: 1 } } else { EditorPlace { anchor: 1, head: end } })
+                } else if editor_auto_pairs(d, s.head, ch) {
+                    t.push_byte(close)
+                    places.push(EditorPlace { anchor: 1, head: 1 })
+                } else {
+                    places.push(EditorPlace { anchor: 1, head: 1 })
+                }
+                texts.push(t)
+            }
+            let all_carets = e.sels.all { s => s.is_empty() }
+            editor_replace_core(mut d, mut e, texts.view_of(), places.view_of(), if all_carets { .Typing } else { .Other }, now)
+            return
+        }
+    }
+    let one: Vec<str> = [text.clone()]
+    editor_replace_selections(mut d, mut e, one.view_of(), .Typing, now)
+}
+
+/// Inserts a line break at every caret as one undo step, keeping indentation (never more than
+/// the caret's own column) and indenting after an opener; between a pair it opens a middle line.
+pub fn editor_newline(mut d: Doc, mut e: EditorView, cfg: EditorConfig, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let n = e.sels.len()
+    let texts: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let places: Vec<EditorPlace> = Vec.with_capacity(n)
+    let nl = d.newline()
+    let unit = editor_indent_unit(cfg)
+    for s in e.sels {
+        let line = d.line_of(s.from())
+        let ls = d.line_start(line)
+        let ie = editor_line_indent_end(d, line)
+        let indent = d.bytes_range(ls, if ie < s.from() { ie } else { s.from() })
+        let prev = if s.from() > ls { d.byte_at(s.from() - 1) } else { 0u8 }
+        let next = d.byte_at(s.to())
+        let opener = prev == '{' || prev == '(' || prev == '[' || prev == ':'
+        let t: Vec<u8> = []
+        t.push_str(nl)
+        t.push_bytes(indent.view_of())
+        if opener { t.push_str(unit) }
+        let caret = t.len()
+        if opener && prev != ':' && next != 0 && editor_pair_close(prev) == next {
+            t.push_str(nl)
+            t.push_bytes(indent.view_of())
+        }
+        places.push(EditorPlace { anchor: caret, head: caret })
+        texts.push(t)
+    }
+    editor_replace_core(mut d, mut e, texts.view_of(), places.view_of(), .Other, now)
+}
+
+/// Deletes the selection, or the character (or word with `word`) before each caret.
+pub fn editor_backspace(mut d: Doc, mut e: EditorView, word: bool, cfg: EditorConfig, now: u64) {
+    if d.read_only { return }
+    let tab = editor_tab_size(cfg)
+    for s in mut e.sels {
+        if s.is_empty() {
+            let h = s.head
+            let line = d.line_of(h)
+            let ls = d.line_start(line)
+            let from = if word {
+                editor_word_left(d, h)
+            } else if h > ls && cfg.insert_spaces && (h - ls) % tab == 0 && h - ls >= tab && editor_line_indent_end(d, line) >= h {
+                // Delete one indentation unit inside leading spaces.
+                h - tab
+            } else {
+                editor_prev_char(d, h)
+            }
+            // Remove an empty auto-closed pair together.
+            let to = if !word && from + 1 == h && h < d.len() && editor_pair_close(d.byte_at(from)) == d.byte_at(h) && d.byte_at(h) != 0 { h + 1 } else { h }
+            s = DocSel { anchor: to, head: from }
+        }
+    }
+    let empty: Vec<str> = [""]
+    editor_replace_selections(mut d, mut e, empty.view_of(), .Deleting, now)
+}
+
+/// Deletes the selection, or the character (or word) after each caret.
+pub fn editor_delete_forward(mut d: Doc, mut e: EditorView, word: bool, now: u64) {
+    if d.read_only { return }
+    for s in mut e.sels {
+        if s.is_empty() {
+            let to = if word { editor_word_right(d, s.head) } else { editor_next_char(d, s.head) }
+            s = DocSel { anchor: s.head, head: to }
+        }
+    }
+    let empty: Vec<str> = [""]
+    editor_replace_selections(mut d, mut e, empty.view_of(), .Deleting, now)
+}
+
+/// Line range `[first, last]` touched by selection `s`.
+priv fn editor_sel_lines(d: Doc, s: DocSel) -> (u64, u64) {
+    let a = d.line_of(s.from())
+    let b0 = d.line_of(s.to())
+    let b = if b0 > a && s.to() == d.line_start(b0) { b0 - 1 } else { b0 }
+    (a, b)
+}
+
+/// A run of whole lines `[first, last]`.
+@derive(Copy)
+priv struct EditorBlock {
+    priv first: u64
+    priv last: u64
+}
+
+/// The lines touched by `sels` as sorted, disjoint blocks (adjacent blocks join with
+/// `join_adjacent`).
+priv fn editor_line_blocks(d: Doc, sels: [DocSel], join_adjacent: bool) -> Vec<EditorBlock> {
+    let raw: Vec<EditorBlock> = Vec.with_capacity(sels.len())
+    for s in sels {
+        let (a, b) = editor_sel_lines(d, s)
+        raw.push(EditorBlock { first: a, last: b })
+    }
+    raw.sort_by { x, y => x.first.cmp(y.first) }
+    let out: Vec<EditorBlock> = []
+    for b in raw {
+        let n = out.len()
+        if n > 0 && (b.first <= out[n - 1].last || (join_adjacent && b.first == out[n - 1].last + 1)) {
+            if b.last > out[n - 1].last { out[n - 1].last = b.last }
+            continue
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Index of the block holding `line` (blocks sorted and disjoint).
+priv fn editor_block_of(blocks: [EditorBlock], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = blocks.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if blocks[mid].first <= line { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Indents (or outdents to the previous tab stop) every line touched by the selections.
+pub fn editor_indent_lines(mut d: Doc, mut e: EditorView, outdent: bool, cfg: EditorConfig, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let blocks = editor_line_blocks(d, e.sels.view_of(), false)
+    let tab = editor_tab_size(cfg)
+    let unit = editor_str_bytes(editor_indent_unit(cfg))
+    let single = blocks.len() == 1 && blocks[0].first == blocks[0].last
+    let changes: Vec<DocChange> = []
+    for blk in blocks {
+        let ls = d.line_start(blk.first)
+        for _ in blk.first..=blk.last {
+            let nls = d.next_line_start(ls)
+            let le = editor_line_end_at(d, ls, nls)
+            if outdent {
+                let ie = editor_indent_end_in(d, ls, le)
+                let take: u64 = if ie > ls && d.byte_at(ls) == '\t' {
+                    1
+                } else {
+                    let spaces = d.find_byte(ls, ie, '\t') - ls
+                    if spaces == 0 { 0 } else { (spaces - 1) % tab + 1 }
+                }
+                if take > 0 { changes.push(DocChange { from: ls, to: ls + take, text: [] }) }
+            } else if le > ls || single {
+                changes.push(DocChange { from: ls, to: ls, text: unit.clone() })
+            }
+            if nls >= d.len() && nls == ls { break }
+            ls = nls
+        }
+    }
+    if changes.len() == 0 { return }
+    let after = editor_map_sels(e.sels.view_of(), changes.view_of())
+    editor_apply_changes(mut d, mut e, move changes, move after, .Other, now)
+}
+
+/// Maps selections through ascending `changes` (inserts at a caret push it right).
+pub fn editor_map_sels(sels: [DocSel], changes: [DocChange]) -> Vec<DocSel> {
+    let prefix = editor_change_prefix(changes)
+    let out: Vec<DocSel> = Vec.with_capacity(sels.len())
+    for s in sels {
+        out.push(DocSel { anchor: editor_map_offset(s.anchor, changes, prefix.view_of(), false), head: editor_map_offset(s.head, changes, prefix.view_of(), false) })
+    }
+    out
+}
+
+/// `prefix[k]` is the total length change of `changes[0..k]`.
+priv fn editor_change_prefix(changes: [DocChange]) -> Vec<i64> {
+    let p: Vec<i64> = Vec.with_capacity(changes.len() + 1)
+    let acc: i64 = 0
+    p.push(0)
+    for c in changes {
+        acc += c.text.len().to_i64() - (c.to - c.from).to_i64()
+        p.push(acc)
+    }
+    p
+}
+
+/// Maps `off` through ascending `changes` by binary search. An offset strictly inside a replaced
+/// range lands at the end of its replacement; one at a change's start moves past it unless
+/// `stick_left` keeps it before.
+priv fn editor_map_offset(off: u64, changes: [DocChange], prefix: [i64], stick_left: bool) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = changes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let before = if stick_left { changes[mid].from < off } else { changes[mid].from <= off }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 {
+        let k = lo - 1
+        if changes[k].to > off && changes[k].from != changes[k].to {
+            return (changes[k].from.to_i64() + prefix[k] + changes[k].text.len().to_i64()).to_u64()
+        }
+    }
+    (off.to_i64() + prefix[lo]).to_u64()
+}
+
+/// Whether the document holds `tok` at `[at, lim)`.
+priv fn editor_has_at(d: Doc, at: u64, lim: u64, tok: str) -> bool {
+    if tok.is_empty() || at + tok.len() > lim { return false }
+    for i in 0..tok.len() {
+        if d.byte_at(at + i) != tok.byte(i) { return false }
+    }
+    true
+}
+
+/// Toggles line comments (or a block comment when the language has none) on touched lines.
+pub fn editor_toggle_comment(mut d: Doc, mut e: EditorView, cfg: EditorConfig, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    if cfg.line_comment.is_empty() {
+        if cfg.block_open.is_empty() || cfg.block_close.is_empty() { return }
+        editor_toggle_block_comment(mut d, mut e, cfg, now)
+        return
+    }
+    let blocks = editor_line_blocks(d, e.sels.view_of(), false)
+    let tok = cfg.line_comment.clone()
+    // Comment when any non-blank line lacks the token; insert at the smallest indent.
+    let all_commented = true
+    let min_indent: u64 = std.u64.MAX
+    for blk in blocks {
+        let ls = d.line_start(blk.first)
+        for _ in blk.first..=blk.last {
+            let nls = d.next_line_start(ls)
+            let le = editor_line_end_at(d, ls, nls)
+            let ie = editor_indent_end_in(d, ls, le)
+            if ie < le {
+                if !editor_has_at(d, ie, le, tok) { all_commented = false }
+                if ie - ls < min_indent { min_indent = ie - ls }
+            }
+            if nls == ls { break }
+            ls = nls
+        }
+    }
+    if min_indent == std.u64.MAX { return }
+    let ins = editor_str_bytes(tok)
+    ins.push_byte(' ')
+    let changes: Vec<DocChange> = []
+    for blk in blocks {
+        let ls = d.line_start(blk.first)
+        for _ in blk.first..=blk.last {
+            let nls = d.next_line_start(ls)
+            let le = editor_line_end_at(d, ls, nls)
+            let ie = editor_indent_end_in(d, ls, le)
+            if ie < le {
+                if all_commented {
+                    let n = tok.len()
+                    let extra: u64 = if ie + n < le && d.byte_at(ie + n) == ' ' { 1 } else { 0 }
+                    changes.push(DocChange { from: ie, to: ie + n + extra, text: [] })
+                } else {
+                    changes.push(DocChange { from: ls + min_indent, to: ls + min_indent, text: ins.clone() })
+                }
+            }
+            if nls == ls { break }
+            ls = nls
+        }
+    }
+    if changes.len() == 0 { return }
+    let after = editor_map_sels(e.sels.view_of(), changes.view_of())
+    editor_apply_changes(mut d, mut e, move changes, move after, .Other, now)
+}
+
+/// Wraps each selection (or, for a caret, its line's text) in `block_open `/` block_close`, or
+/// unwraps it when it already is wrapped. Blank lines are left alone.
+priv fn editor_toggle_block_comment(mut d: Doc, mut e: EditorView, cfg: EditorConfig, now: u64) {
+    let open = cfg.block_open.clone()
+    let close = cfg.block_close.clone()
+    let n = e.sels.len()
+    let order = editor_doc_order(e.sels.view_of())
+    let changes: Vec<DocChange> = []
+    let wraps: Vec<bool> = Vec.filled(n, false)
+    let prev_end: u64 = 0
+    let any_range = false
+    for oi in order {
+        let s = e.sels[oi]
+        let (a, b) = if s.is_empty() {
+            let line = d.line_of(s.head)
+            let le = d.line_end(line)
+            let ie = editor_line_indent_end(d, line)
+            // Trailing blanks stay outside the comment.
+            let z = le
+            while z > ie && editor_is_space(d.byte_at(z - 1)) { z -= 1 }
+            (ie, z)
+        } else {
+            (s.from(), s.to())
+        }
+        if a >= b || (any_range && a < prev_end) { continue }
+        let ol = open.len()
+        let cl = close.len()
+        if b - a >= ol + cl && editor_has_at(d, a, b, open) && editor_has_at(d, b - cl, b, close) {
+            let sp_open: u64 = if a + ol < b - cl && d.byte_at(a + ol) == ' ' { 1 } else { 0 }
+            let sp_close: u64 = if b - cl > a + ol + sp_open && d.byte_at(b - cl - 1) == ' ' { 1 } else { 0 }
+            changes.push(DocChange { from: a, to: a + ol + sp_open, text: [] })
+            changes.push(DocChange { from: b - cl - sp_close, to: b, text: [] })
+        } else {
+            let head = editor_str_bytes(open)
+            head.push_byte(' ')
+            let tail: Vec<u8> = [' ']
+            tail.push_str(close)
+            changes.push(DocChange { from: a, to: a, text: head })
+            changes.push(DocChange { from: b, to: b, text: tail })
+            wraps[oi] = true
+        }
+        prev_end = b
+        any_range = true
+    }
+    if changes.len() == 0 { return }
+    let prefix = editor_change_prefix(changes.view_of())
+    let after: Vec<DocSel> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = e.sels[i]
+        // A wrapped selection grows to cover its markers.
+        let left_a = wraps[i] && !s.is_empty() && s.anchor == s.from()
+        let left_h = wraps[i] && !s.is_empty() && s.head == s.from()
+        after.push(DocSel {
+            anchor: editor_map_offset(s.anchor, changes.view_of(), prefix.view_of(), left_a),
+            head: editor_map_offset(s.head, changes.view_of(), prefix.view_of(), left_h),
+        })
+    }
+    editor_apply_changes(mut d, mut e, move changes, move after, .Other, now)
+}
+
+/// Duplicates the lines touched by each selection below themselves; selections move onto the copy.
+pub fn editor_duplicate_lines(mut d: Doc, mut e: EditorView, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let blocks = editor_line_blocks(d, e.sels.view_of(), false)
+    let nl = d.newline()
+    let changes: Vec<DocChange> = Vec.with_capacity(blocks.len())
+    // `shift[k]`: how far selections in block `k` move (earlier copies plus their own).
+    let shift: Vec<u64> = Vec.with_capacity(blocks.len())
+    let total: u64 = 0
+    for blk in blocks {
+        let start = d.line_start(blk.first)
+        let end = d.line_end(blk.last)
+        let t = editor_str_bytes(nl)
+        let block = d.bytes_range(start, end)
+        t.push_bytes(block.view_of())
+        total += t.len()
+        shift.push(total)
+        changes.push(DocChange { from: end, to: end, text: t })
+    }
+    let after: Vec<DocSel> = Vec.with_capacity(e.sels.len())
+    for s in e.sels {
+        let k = editor_block_of(blocks.view_of(), d.line_of(s.from()))
+        let by = shift[k]
+        after.push(DocSel { anchor: s.anchor + by, head: s.head + by })
+    }
+    editor_apply_changes(mut d, mut e, move changes, move after, .Other, now)
+}
+
+/// Deletes the lines touched by every selection.
+pub fn editor_delete_lines(mut d: Doc, mut e: EditorView, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let blocks = editor_line_blocks(d, e.sels.view_of(), true)
+    let count = d.line_count()
+    let changes: Vec<DocChange> = Vec.with_capacity(blocks.len())
+    for blk in blocks {
+        // The last line takes the line break before it, so no empty line is left behind.
+        let (from, to) = if blk.last + 1 >= count && blk.first > 0 {
+            (d.line_end(blk.first - 1), d.len())
+        } else {
+            (d.line_start(blk.first), d.line_start(blk.last + 1))
+        }
+        let n = changes.len()
+        let lo = if n > 0 && from < changes[n - 1].to { changes[n - 1].to } else { from }
+        if lo < to { changes.push(DocChange { from: lo, to, text: [] }) }
+    }
+    if changes.len() == 0 { return }
+    let prefix = editor_change_prefix(changes.view_of())
+    let after: Vec<DocSel> = Vec.with_capacity(e.sels.len())
+    for s in e.sels {
+        let at = editor_map_offset(d.line_start(d.line_of(s.from())), changes.view_of(), prefix.view_of(), true)
+        after.push(DocSel.caret(at))
+    }
+    editor_apply_changes(mut d, mut e, move changes, move after, .Deleting, now)
+}
+
+/// Moves the lines touched by every selection up or down by one, keeping the original line
+/// breaks byte for byte. Nothing moves when any block is already at the document's edge.
+pub fn editor_move_lines(mut d: Doc, mut e: EditorView, down: bool, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let blocks = editor_line_blocks(d, e.sels.view_of(), true)
+    let nb = blocks.len()
+    if nb == 0 { return }
+    let last = d.line_count() - 1
+    if (!down && blocks[0].first == 0) || (down && blocks[nb - 1].last >= last) { return }
+    let changes: Vec<DocChange> = Vec.with_capacity(nb)
+    let shift: Vec<i64> = Vec.with_capacity(nb)
+    for blk in blocks {
+        let blk_s = d.line_start(blk.first)
+        let blk_e = d.line_end(blk.last)
+        if down {
+            let nxt_s = d.line_start(blk.last + 1)
+            let nxt_e = d.line_end(blk.last + 1)
+            let t = d.bytes_range(nxt_s, nxt_e)
+            let brk = d.bytes_range(blk_e, nxt_s)
+            let body = d.bytes_range(blk_s, blk_e)
+            t.push_bytes(brk.view_of())
+            t.push_bytes(body.view_of())
+            shift.push((nxt_e - blk_e).to_i64())
+            changes.push(DocChange { from: blk_s, to: nxt_e, text: t })
+        } else {
+            let prev_s = d.line_start(blk.first - 1)
+            let prev_e = d.line_end(blk.first - 1)
+            let t = d.bytes_range(blk_s, blk_e)
+            let brk = d.bytes_range(prev_e, blk_s)
+            let body = d.bytes_range(prev_s, prev_e)
+            t.push_bytes(brk.view_of())
+            t.push_bytes(body.view_of())
+            shift.push(0 - (blk_s - prev_s).to_i64())
+            changes.push(DocChange { from: prev_s, to: blk_e, text: t })
+        }
+    }
+    let after: Vec<DocSel> = Vec.with_capacity(e.sels.len())
+    for s in e.sels {
+        let by = shift[editor_block_of(blocks.view_of(), d.line_of(s.from()))]
+        after.push(DocSel { anchor: (s.anchor.to_i64() + by).to_u64(), head: (s.head.to_i64() + by).to_u64() })
+    }
+    editor_apply_changes(mut d, mut e, move changes, move after, .Other, now)
+}
+
+/// Selects the whole document.
+pub fn editor_select_all(d: Doc, mut e: EditorView) {
+    e.set_sel(DocSel { anchor: 0, head: d.len() })
+}
+
+/// Selects the touched lines (extending by one line per call).
+pub fn editor_select_line(d: Doc, mut e: EditorView) {
+    let p = e.primary()
+    let (a, b) = editor_sel_lines(d, p)
+    let end = if p.is_empty() || p.to() != d.line_start(b + 1) { d.line_start(b + 1) } else { d.line_start(b + 2) }
+    e.set_sel(DocSel { anchor: d.line_start(a), head: end })
+}
+
+/// Bounds of the word around `off` (Unicode letters, digits and marks; see `editor_cp_class`).
+pub fn editor_word_bounds(d: Doc, off: u64) -> (u64, u64) {
+    let a = off
+    let budget = EDITOR_WORD_SCAN_MAX
+    while a > 0 && budget > 0 {
+        let (c, st) = editor_class_before(d, a)
+        if c != EditorClass.Word { break }
+        a = st
+        budget -= 1
+    }
+    let b = off
+    let n = d.len()
+    while b < n && budget > 0 {
+        let (c, en) = editor_class_at(d, b)
+        if c != EditorClass.Word { break }
+        b = en
+        budget -= 1
+    }
+    (a, b)
+}
+
+/// Whether `[a, b)` is exactly one whole word (word characters, non-word neighbours).
+priv fn editor_is_whole_word(d: Doc, a: u64, b: u64) -> bool {
+    if a >= b { return false }
+    let (first, _) = editor_class_at(d, a)
+    let (last, _) = editor_class_before(d, b)
+    if first != EditorClass.Word || last != EditorClass.Word { return false }
+    if a > 0 {
+        let (left, _) = editor_class_before(d, a)
+        if left == EditorClass.Word { return false }
+    }
+    if b < d.len() {
+        let (right, _) = editor_class_at(d, b)
+        if right == EditorClass.Word { return false }
+    }
+    true
+}
+
+/// The first match of `needle` starting in `[from, to)` that is not already a selection (and is
+/// a whole word when `whole`).
+priv fn editor_next_match(d: Doc, needle: [u8], whole: bool, from: u64, to: u64, sels: [DocSel]) -> Option<u64> {
+    let at = from
+    let batch: u64 = 64
+    loop {
+        let hits = d.find_all(needle, at, to, batch)
+        for h in hits {
+            let taken = for s in sels {
+                if s.from() == h && s.to() == h + needle.len() { break true }
+            } else {
+                false
+            }
+            if !taken && (!whole || editor_is_whole_word(d, h, h + needle.len())) { return .Some(h) }
+        }
+        if hits.len() < batch { return .None }
+        at = hits[hits.len() - 1] + 1
+    }
+}
+
+/// Ctrl+D: selects the word at the caret, then adds the next occurrence of the selection
+/// (wrapping to the top). A selection that is a whole word only matches whole words.
+pub fn editor_add_next_occurrence(d: Doc, mut e: EditorView) {
+    let p = e.primary()
+    if p.is_empty() {
+        let (a, b) = editor_word_bounds(d, p.head)
+        if a < b {
+            e.sels.truncate(e.sels.len() - 1)
+            e.sels.push(DocSel { anchor: a, head: b })
+            e.goal_col = .None
+            e.goals.clear()
+            e.normalize()
+        }
+        return
+    }
+    let needle = d.bytes_range(p.from(), p.to())
+    if needle.len() == 0 { return }
+    let whole = editor_is_whole_word(d, p.from(), p.to())
+    let m = needle.len()
+    let found = editor_next_match(d, needle.view_of(), whole, p.to(), d.len(), e.sels.view_of())
+        ?? (editor_next_match(d, needle.view_of(), whole, 0, p.to() + m - 1, e.sels.view_of()) ?? std.u64.MAX)
+    if found == std.u64.MAX { return }
+    e.sels.push(DocSel { anchor: found, head: found + m })
+    e.goal_col = .None
+    e.goals.clear()
+    e.normalize()
+}
+
+/// Selects every occurrence (at most `EDITOR_OCCURRENCES_MAX`) of the primary selection, or of
+/// the word at the caret; whole-word selections match whole words only. The primary stays put.
+pub fn editor_select_all_occurrences(d: Doc, mut e: EditorView) {
+    let p = e.primary()
+    let (a, b) = if p.is_empty() { editor_word_bounds(d, p.head) } else { (p.from(), p.to()) }
+    if a >= b { return }
+    let needle = d.bytes_range(a, b)
+    let whole = editor_is_whole_word(d, a, b)
+    let m = needle.len()
+    let hits = d.find_all(needle.view_of(), 0, d.len(), if whole { EDITOR_OCCURRENCES_MAX * 4 } else { EDITOR_OCCURRENCES_MAX })
+    let sels: Vec<DocSel> = []
+    let mine: Option<DocSel> = .None
+    for h in hits {
+        if whole && !editor_is_whole_word(d, h, h + m) { continue }
+        if h == a {
+            mine = .Some(DocSel { anchor: h, head: h + m })
+        } else if sels.len() + 1 < EDITOR_OCCURRENCES_MAX {
+            sels.push(DocSel { anchor: h, head: h + m })
+        }
+    }
+    sels.push(mine ?? DocSel { anchor: a, head: b })
+    e.sels = sels
+    e.goal_col = .None
+    e.goals.clear()
+    e.normalize()
+}
+
+/// Text to copy: the selections in document order joined by newlines, or (with no selection)
+/// every caret's whole line, each ending in a newline.
+pub fn editor_copy_text(d: Doc, e: EditorView) -> str {
+    let order = editor_doc_order(e.sels.view_of())
+    let out = ""
+    let any = false
+    for i in order {
+        let s = e.sels[i]
+        if !s.is_empty() {
+            if any { out.push("\n") }
+            out.push(d.text_range(s.from(), s.to()))
+            any = true
+        }
+    }
+    if any { return out }
+    let last_line: u64 = std.u64.MAX
+    for i in order {
+        let line = d.line_of(e.sels[i].head)
+        if line == last_line { continue }
+        out.push(d.line_text(line))
+        out.push("\n")
+        last_line = line
+    }
+    out
+}
+
+/// Cuts selections (or the caret lines) and returns the copied text.
+pub fn editor_cut(mut d: Doc, mut e: EditorView, now: u64) -> str {
+    let t = editor_copy_text(d, e)
+    if d.read_only { return t }
+    let any = e.sels.any { s => !s.is_empty() }
+    if any {
+        let empty: Vec<str> = [""]
+        editor_replace_selections(mut d, mut e, empty.view_of(), .Deleting, now)
+    } else {
+        editor_delete_lines(mut d, mut e, now)
+    }
+    t
+}
+
+/// Pastes `text` with the document's line endings; with one line per caret (a trailing line
+/// break allowed), each caret gets its own line in document order.
+pub fn editor_paste(mut d: Doc, mut e: EditorView, text: str, now: u64) {
+    if d.read_only { return }
+    e.normalize()
+    let lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    let normalized = match d.eol {
+        .Lf => lf
+        .CrLf => lf.replace("\n", "\r\n")
+        .Cr => lf.replace("\n", "\r")
+    }
+    let nl = d.newline()
+    let n = e.sels.len()
+    let parts = normalized.split(nl)
+    if n > 1 && parts.len() == n + 1 && normalized.ends_with(nl) { parts.truncate(n) }
+    if n > 1 && parts.len() == n {
+        let order = editor_doc_order(e.sels.view_of())
+        let texts: Vec<str> = Vec.filled(n, "")
+        for k in 0..n { texts[order[k]] = parts[k].clone() }
+        editor_replace_selections(mut d, mut e, texts.view_of(), .Other, now)
+    } else {
+        let one: Vec<str> = [normalized]
+        editor_replace_selections(mut d, mut e, one.view_of(), .Other, now)
+    }
+}
+
+/// Undo with caret restoration.
+pub fn editor_undo(mut d: Doc, mut e: EditorView) {
+    if d.read_only { return }
+    if d.undo() is .Some(sels) {
+        e.sels = sels
+        e.clamp(d.len())
+        e.goal_col = .None
+        e.goals.clear()
+    }
+}
+
+/// Redo with caret restoration.
+pub fn editor_redo(mut d: Doc, mut e: EditorView) {
+    if d.read_only { return }
+    if d.redo() is .Some(sels) {
+        e.sels = sels
+        e.clamp(d.len())
+        e.goal_col = .None
+        e.goals.clear()
+    }
+}
+
+/// Matching bracket of the bracket at or just before `off`.
+pub fn editor_match_bracket(d: Doc, off: u64) -> Option<(u64, u64)> {
+    let n = d.len()
+    let try_at = if off < n && editor_bracket_dir(d.byte_at(off)) != 0 { off } else if off > 0 && editor_bracket_dir(d.byte_at(off - 1)) != 0 { off - 1 } else { return .None }
+    let b = d.byte_at(try_at)
+    let dir = editor_bracket_dir(b)
+    let partner = editor_bracket_partner(b)
+    let depth: i64 = 0
+    let budget: u64 = 200_000
+    if dir > 0 {
+        let p = try_at
+        while p < n && budget > 0 {
+            let c = d.byte_at(p)
+            if c == b { depth += 1 } else if c == partner { depth -= 1; if depth == 0 { return .Some((try_at, p)) } }
+            p += 1
+            budget -= 1
+        }
+    } else {
+        let p = try_at + 1
+        while p > 0 && budget > 0 {
+            p -= 1
+            let c = d.byte_at(p)
+            if c == b { depth += 1 } else if c == partner { depth -= 1; if depth == 0 { return .Some((try_at, p)) } }
+            budget -= 1
+        }
+    }
+    .None
+}
+
+priv fn editor_bracket_dir(b: u8) -> i64 {
+    if b == '(' || b == '[' || b == '{' { 1 } else if b == ')' || b == ']' || b == '}' { -1 } else { 0 }
+}
+
+priv fn editor_bracket_partner(b: u8) -> u8 {
+    if b == '(' { ')' } else if b == ')' { '(' } else if b == '[' { ']' } else if b == ']' { '[' } else if b == '{' { '}' } else if b == '}' { '{' } else { 0 }
+}
+
+/// Scrolls so the primary caret is visible (keeping a 2-line margin).
+pub fn editor_reveal(d: Doc, mut e: EditorView) {
+    let line = d.line_of(e.caret())
+    let rows = if e.rows < 4 { 4u64 } else { e.rows }
+    let margin: u64 = if rows > 8 { 2 } else { 0 }
+    if line < e.top_line + margin {
+        e.top_line = if line > margin { line - margin } else { 0 }
+    } else if line + margin + 1 > e.top_line + rows {
+        e.top_line = line + margin + 1 - rows
+    }
+    editor_settle_anchor(mut e)
+}
+
+/// Centers `line` vertically.
+pub fn editor_center_line(mut e: EditorView, line: u64) {
+    let half = e.rows / 2
+    e.top_line = if line > half { line - half } else { 0 }
+    editor_settle_anchor(mut e)
+}
+
+/// Re-anchors the smooth scroll spring when the target moved too far to animate.
+pub fn editor_settle_anchor(mut e: EditorView) {
+    let far: u64 = 400
+    let dist = if e.top_line > e.anchor_line { e.top_line - e.anchor_line } else { e.anchor_line - e.top_line }
+    if dist > far {
+        e.anchor_line = e.top_line
+        e.scroll_gen += 1
+    }
+}
+
+/// Scrolls by `lines` (negative up), clamped to the document.
+pub fn editor_scroll_by(d: Doc, mut e: EditorView, lines: i64) {
+    let max_top = d.line_count() - 1
+    let t = e.top_line.to_i64() + lines
+    e.top_line = if t < 0 { 0 } else if t.to_u64() > max_top { max_top } else { t.to_u64() }
+    editor_settle_anchor(mut e)
+}
+
+// ---- cursor undo / redo ----------------------------------------------------------------------
+
+priv fn editor_sels_eq(a: [DocSel], b: [DocSel]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Records the current selections onto `view.cursor_undo` (bounded to 100 entries, skipping a
+/// duplicate top) and clears `view.cursor_redo`.
+pub fn editor_push_cursor_undo(mut view: EditorView) {
+    let snap: Vec<DocSel> = if view.sels.len() == 0 { [DocSel.caret(0)] } else { view.sels.clone() }
+    let n = view.cursor_undo.len()
+    if n > 0 && editor_sels_eq(view.cursor_undo[n - 1].view_of(), snap.view_of()) { return }
+    view.cursor_undo.push(snap)
+    if view.cursor_undo.len() > EDITOR_CURSOR_UNDO_MAX {
+        view.cursor_undo.drop_front(view.cursor_undo.len() - EDITOR_CURSOR_UNDO_MAX)
+    }
+    view.cursor_redo.clear()
+}
+
+/// Restores the previous selection snapshot from `view.cursor_undo`, clamping to `doc.len()`.
+pub fn editor_cursor_undo(mut view: EditorView, doc: Doc) -> bool {
+    while view.cursor_undo.try_pop() is .Some(prev) {
+        let clamped = prev.clone()
+        for s in mut clamped {
+            if s.anchor > doc.len() { s.anchor = doc.len() }
+            if s.head > doc.len() { s.head = doc.len() }
+        }
+        if clamped.len() == 0 { clamped.push(DocSel.caret(0)) }
+        if editor_sels_eq(clamped.view_of(), view.sels.view_of()) { continue }
+        let cur = view.sels.clone()
+        view.cursor_redo.push(cur)
+        if view.cursor_redo.len() > EDITOR_CURSOR_UNDO_MAX {
+            view.cursor_redo.drop_front(view.cursor_redo.len() - EDITOR_CURSOR_UNDO_MAX)
+        }
+        view.sels = clamped
+        view.goal_col = .None
+        view.goals.clear()
+        view.normalize()
+        return true
+    }
+    false
+}
+
+/// Re-applies the last undone selection snapshot from `view.cursor_redo`, clamping to `doc.len()`.
+pub fn editor_cursor_redo(mut view: EditorView, doc: Doc) -> bool {
+    while view.cursor_redo.try_pop() is .Some(next) {
+        let clamped = next.clone()
+        for s in mut clamped {
+            if s.anchor > doc.len() { s.anchor = doc.len() }
+            if s.head > doc.len() { s.head = doc.len() }
+        }
+        if clamped.len() == 0 { clamped.push(DocSel.caret(0)) }
+        if editor_sels_eq(clamped.view_of(), view.sels.view_of()) { continue }
+        let cur = view.sels.clone()
+        view.cursor_undo.push(cur)
+        if view.cursor_undo.len() > EDITOR_CURSOR_UNDO_MAX {
+            view.cursor_undo.drop_front(view.cursor_undo.len() - EDITOR_CURSOR_UNDO_MAX)
+        }
+        view.sels = clamped
+        view.goal_col = .None
+        view.goals.clear()
+        view.normalize()
+        return true
+    }
+    false
+}
+
+// ---- column / box selection ------------------------------------------------------------------
+
+/// Creates one `DocSel` per line from `min(anchor_line, head_line)` to `max(anchor_line, head_line)`,
+/// clamping byte columns `anchor_col`/`head_col` to each line's byte length and keeping `head_line`
+/// as the primary selection.
+pub fn editor_column_select(doc: Doc, mut view: EditorView, anchor_line: u64, anchor_col: u64, head_line: u64, head_col: u64) {
+    let max_line = doc.line_count() - 1
+    let al = if anchor_line > max_line { max_line } else { anchor_line }
+    let hl = if head_line > max_line { max_line } else { head_line }
+    let lo = if al < hl { al } else { hl }
+    let hi = if al > hl { al } else { hl }
+    let sels: Vec<DocSel> = Vec.with_capacity(hi - lo + 1)
+    let primary_sel = DocSel.caret(0)
+    let have_primary = false
+    for l in lo..=hi {
+        let ls = doc.line_start(l)
+        let le = doc.line_end(l)
+        let line_len = le - ls
+        let ac = if anchor_col > line_len { line_len } else { anchor_col }
+        let hc = if head_col > line_len { line_len } else { head_col }
+        let s = DocSel { anchor: ls + ac, head: ls + hc }
+        if l == hl {
+            primary_sel = s
+            have_primary = true
+        } else {
+            sels.push(s)
+        }
+    }
+    if have_primary { sels.push(primary_sel) }
+    view.sels = sels
+    view.goal_col = .None
+    view.goals.clear()
+    view.normalize()
+}
+
+// ---- expand / shrink selection ---------------------------------------------------------------
+
+/// Picks the smaller strictly-enclosing candidate `(ca, cb)` over `best`.
+priv fn editor_pick_tighter(best: Option<(u64, u64)>, a: u64, b: u64, ca: u64, cb: u64) -> Option<(u64, u64)> {
+    if ca > a || cb < b || (ca == a && cb == b) { return best }
+    if best is .Some((ba, bb)) {
+        if cb - ca < bb - ba { .Some((ca, cb)) } else { best }
+    } else {
+        .Some((ca, cb))
+    }
+}
+
+/// Innermost quoted string on the same line containing `[a, b)`, returning interior first then inclusive.
+priv fn editor_enclosing_string(d: Doc, a: u64, b: u64) -> Option<(u64, u64)> {
+    let la = d.line_of(a)
+    let lb = d.line_of(if b > a { b - 1 } else { b })
+    if la != lb { return .None }
+    let ls = d.line_start(la)
+    let le = d.line_end(la)
+    let quote: u8 = 0
+    let q_start: u64 = 0
+    let i = ls
+    while i < le {
+        let ch = d.byte_at(i)
+        if quote != 0 {
+            if ch == '\\' && i + 1 < le {
+                i += 2
+                continue
+            }
+            if ch == quote {
+                if q_start <= a && b <= i + 1 {
+                    if q_start + 1 <= a && b <= i && (q_start + 1 < a || b < i) {
+                        return .Some((q_start + 1, i))
+                    }
+                    if q_start < a || b < i + 1 {
+                        return .Some((q_start, i + 1))
+                    }
+                }
+                quote = 0
+            }
+        } else if editor_is_quote(ch) {
+            let is_apostrophe = ch == '\'' && i > ls && editor_is_word_byte(d.byte_at(i - 1))
+            if !is_apostrophe {
+                quote = ch
+                q_start = i
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Innermost matching bracket pair `()`, `[]`, `{}` strictly enclosing `[a, b)`, returning interior
+/// first then inclusive.
+priv fn editor_enclosing_bracket(d: Doc, a: u64, b: u64) -> Option<(u64, u64)> {
+    let closers: Vec<u8> = []
+    let p = a
+    let budget: u64 = 200_000
+    while p > 0 && budget > 0 {
+        p -= 1
+        budget -= 1
+        let c = d.byte_at(p)
+        let dir = editor_bracket_dir(c)
+        if dir < 0 {
+            closers.push(c)
+        } else if dir > 0 {
+            let partner = editor_bracket_partner(c)
+            let cn = closers.len()
+            if cn > 0 && closers[cn - 1] == partner {
+                let _ = closers.try_pop()
+            } else if cn == 0 {
+                if editor_match_bracket(d, p) is .Some((_, close_pos)) && close_pos >= b {
+                    if p + 1 <= a && b <= close_pos && (p + 1 < a || b < close_pos) {
+                        return .Some((p + 1, close_pos))
+                    }
+                    if p < a || b < close_pos + 1 {
+                        return .Some((p, close_pos + 1))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Leading whitespace display width of `line` (returns `.None` for blank lines).
+priv fn editor_line_indent_width(d: Doc, line: u64) -> Option<u64> {
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    let ie = editor_indent_end_in(d, ls, le)
+    if ie >= le { return .None }
+    let w: u64 = 0
+    for p in ls..ie {
+        if d.byte_at(p) == '\t' { w = (w / 4 + 1) * 4 } else { w += 1 }
+    }
+    .Some(w)
+}
+
+/// Enclosing indented block around lines `[la, lb]` (stepping up to a parent header line when the
+/// current indented body is already selected).
+priv fn editor_enclosing_indent_block(d: Doc, a: u64, b: u64, la: u64, lb: u64) -> Option<(u64, u64)> {
+    let count = d.line_count()
+    let base: u64 = std.u64.MAX
+    for l in la..=lb {
+        if editor_line_indent_width(d, l) is .Some(w) && w < base { base = w }
+    }
+    if base == std.u64.MAX || base == 0 { return .None }
+    let top = la
+    while top > 0 {
+        if editor_line_indent_width(d, top - 1) is .Some(w) && w < base { break }
+        top -= 1
+    }
+    let bot = lb
+    while bot + 1 < count {
+        if editor_line_indent_width(d, bot + 1) is .Some(w) && w < base { break }
+        bot += 1
+    }
+    while top < la && editor_line_indent_width(d, top).is_none() { top += 1 }
+    while bot > lb && editor_line_indent_width(d, bot).is_none() { bot -= 1 }
+    let ba = d.line_start(top)
+    let bb = d.line_end(bot)
+    if ba <= a && bb >= b && (ba < a || bb > b) { return .Some((ba, bb)) }
+    // Already covering this indented body: include its header line just above when present.
+    if top > 0 {
+        let h = top - 1
+        while h > 0 && editor_line_indent_width(d, h).is_none() { h -= 1 }
+        if editor_line_indent_width(d, h) is .Some(hw) && hw < base {
+            let ha = d.line_start(h)
+            if ha < a || bb > b { return .Some((ha, bb)) }
+        }
+    }
+    .None
+}
+
+/// Computes the next strictly larger semantic selection for `s`:
+/// word -> string/bracket interior -> string/bracket inclusive -> full line -> indented block -> whole doc.
+priv fn editor_expand_one(d: Doc, s: DocSel) -> Option<DocSel> {
+    let a = s.from()
+    let b = s.to()
+    let n = d.len()
+    if a == 0 && b == n { return .None }
+    // 1. Word around caret or partial word selection.
+    let (wa, wb) = editor_word_bounds(d, a)
+    if wa < wb && wa <= a && wb >= b && (wa < a || wb > b) {
+        return .Some(DocSel { anchor: wa, head: wb })
+    }
+    let best: Option<(u64, u64)> = .None
+    // 2-3. Enclosing string and bracket pairs (interior -> inclusive).
+    if editor_enclosing_string(d, a, b) is .Some((sa, sb)) {
+        best = editor_pick_tighter(best, a, b, sa, sb)
+    }
+    if editor_enclosing_bracket(d, a, b) is .Some((ba, bb)) {
+        best = editor_pick_tighter(best, a, b, ba, bb)
+    }
+    // 4. Full line (content first, then with trailing newline if still needed).
+    let (la, lb) = editor_sel_lines(d, s)
+    let ls = d.line_start(la)
+    let le = d.line_end(lb)
+    if ls <= a && le >= b && (ls < a || le > b) {
+        best = editor_pick_tighter(best, a, b, ls, le)
+    }
+    // 5. Indented block.
+    if editor_enclosing_indent_block(d, a, b, la, lb) is .Some((ia, ib)) {
+        best = editor_pick_tighter(best, a, b, ia, ib)
+    }
+    // 6. Whole document.
+    best = editor_pick_tighter(best, a, b, 0, n)
+    if best is .Some((na, nb)) { .Some(DocSel { anchor: na, head: nb }) } else { .None }
+}
+
+/// Expands every selection to the next semantic scope, pushing the previous selections onto
+/// `view.sel_stack`. Returns `true` when at least one selection expanded.
+pub fn editor_expand_selection(doc: Doc, mut view: EditorView) -> bool {
+    let prev = view.sels.clone()
+    let changed = false
+    for i in 0..view.sels.len() {
+        if editor_expand_one(doc, view.sels[i]) is .Some(ns) {
+            view.sels[i] = ns
+            changed = true
+        }
+    }
+    if !changed { return false }
+    view.sel_stack.push(prev)
+    if view.sel_stack.len() > EDITOR_CURSOR_UNDO_MAX {
+        view.sel_stack.drop_front(view.sel_stack.len() - EDITOR_CURSOR_UNDO_MAX)
+    }
+    view.goal_col = .None
+    view.goals.clear()
+    view.normalize()
+    true
+}
+
+/// Restores the previous selection from `view.sel_stack`. Returns `false` when the stack is empty.
+pub fn editor_shrink_selection(mut view: EditorView) -> bool {
+    let .Some(prev) = view.sel_stack.try_pop() else { return false }
+    view.sels = prev
+    view.goal_col = .None
+    view.goals.clear()
+    true
+}
+
+// ---- line & indentation commands -------------------------------------------------------------
+
+/// Inserts a new indented line below each touched line block and moves carets onto it.
+pub fn editor_insert_line_below(mut doc: Doc, mut view: EditorView, cfg: EditorConfig) {
+    if doc.read_only { return }
+    view.normalize()
+    let blocks = editor_line_blocks(doc, view.sels.view_of(), false)
+    let nl = doc.newline()
+    let unit = editor_indent_unit(cfg)
+    let changes: Vec<DocChange> = Vec.with_capacity(blocks.len())
+    let after: Vec<DocSel> = Vec.with_capacity(blocks.len())
+    let delta: u64 = 0
+    for blk in blocks {
+        let ls = doc.line_start(blk.last)
+        let le = doc.line_end(blk.last)
+        let ie = editor_indent_end_in(doc, ls, le)
+        let indent = doc.bytes_range(ls, ie)
+        let z = le
+        while z > ie && editor_is_space(doc.byte_at(z - 1)) { z -= 1 }
+        let last_b: u8 = if z > ie { doc.byte_at(z - 1) } else { 0 }
+        let opener = last_b == '{' || last_b == '(' || last_b == '[' || last_b == ':'
+        let t = editor_str_bytes(nl)
+        t.push_bytes(indent.view_of())
+        if opener { t.push_str(unit) }
+        let caret = le + delta + t.len()
+        delta += t.len()
+        changes.push(DocChange { from: le, to: le, text: t })
+        after.push(DocSel.caret(caret))
+    }
+    editor_apply_changes(mut doc, mut view, move changes, move after, .Other, 0)
+}
+
+/// Inserts a new indented line above each touched line block and moves carets onto it.
+pub fn editor_insert_line_above(mut doc: Doc, mut view: EditorView, cfg: EditorConfig) {
+    if doc.read_only { return }
+    let _ = cfg.tab_size
+    view.normalize()
+    let blocks = editor_line_blocks(doc, view.sels.view_of(), false)
+    let nl = doc.newline()
+    let changes: Vec<DocChange> = Vec.with_capacity(blocks.len())
+    let after: Vec<DocSel> = Vec.with_capacity(blocks.len())
+    let delta: u64 = 0
+    for blk in blocks {
+        let ls = doc.line_start(blk.first)
+        let le = doc.line_end(blk.first)
+        let ie = editor_indent_end_in(doc, ls, le)
+        let indent = doc.bytes_range(ls, ie)
+        let caret = ls + delta + indent.len()
+        let t = indent
+        t.push_str(nl)
+        delta += t.len()
+        changes.push(DocChange { from: ls, to: ls, text: t })
+        after.push(DocSel.caret(caret))
+    }
+    editor_apply_changes(mut doc, mut view, move changes, move after, .Other, 0)
+}
+
+/// Copies the lines touched by each selection above (`up == true`, selections stay on upper copy)
+/// or below (`up == false`, selections move onto lower copy).
+pub fn editor_copy_lines(mut doc: Doc, mut view: EditorView, up: bool) {
+    if doc.read_only { return }
+    view.normalize()
+    let blocks = editor_line_blocks(doc, view.sels.view_of(), false)
+    let nl = doc.newline()
+    let changes: Vec<DocChange> = Vec.with_capacity(blocks.len())
+    let shift: Vec<u64> = Vec.with_capacity(blocks.len())
+    let total: u64 = 0
+    for blk in blocks {
+        let start = doc.line_start(blk.first)
+        let end = doc.line_end(blk.last)
+        let t = editor_str_bytes(nl)
+        let body = doc.bytes_range(start, end)
+        t.push_bytes(body.view_of())
+        if up {
+            shift.push(total)
+            total += t.len()
+        } else {
+            total += t.len()
+            shift.push(total)
+        }
+        changes.push(DocChange { from: end, to: end, text: t })
+    }
+    let after: Vec<DocSel> = Vec.with_capacity(view.sels.len())
+    for s in view.sels {
+        let k = editor_block_of(blocks.view_of(), doc.line_of(s.from()))
+        let by = shift[k]
+        after.push(DocSel { anchor: s.anchor + by, head: s.head + by })
+    }
+    editor_apply_changes(mut doc, mut view, move changes, move after, .Other, 0)
+}
+
+/// Trailing-space-trimmed end offset of `line`.
+priv fn editor_line_trim_end(d: Doc, line: u64) -> u64 {
+    let ls = d.line_start(line)
+    let z = d.line_end(line)
+    while z > ls && editor_is_space(d.byte_at(z - 1)) { z -= 1 }
+    z
+}
+
+/// Joins each touched multi-line selection (or each single-line selection with the line below it)
+/// into one line, collapsing the break and surrounding indentation into a single space.
+pub fn editor_join_lines(mut doc: Doc, mut view: EditorView) {
+    if doc.read_only { return }
+    view.normalize()
+    let count = doc.line_count()
+    let blocks = editor_line_blocks(doc, view.sels.view_of(), false)
+    // Expand single-line blocks to include the following line, then merge overlapping/adjacent runs.
+    let runs: Vec<EditorBlock> = []
+    for blk in blocks {
+        let last = if blk.first == blk.last {
+            if blk.last + 1 < count { blk.last + 1 } else { blk.last }
+        } else {
+            blk.last
+        }
+        if last <= blk.first { continue }
+        let rn = runs.len()
+        if rn > 0 && blk.first <= runs[rn - 1].last {
+            if last > runs[rn - 1].last { runs[rn - 1].last = last }
+        } else {
+            runs.push(EditorBlock { first: blk.first, last })
+        }
+    }
+    if runs.len() == 0 { return }
+    let space: Vec<u8> = [' ']
+    let changes: Vec<DocChange> = []
+    for run in runs {
+        let from = editor_line_trim_end(doc, run.first)
+        let prev_has_text = from > doc.line_start(run.first)
+        for l in run.first + 1..=run.last {
+            let ls = doc.line_start(l)
+            let le = doc.line_end(l)
+            let ie = editor_indent_end_in(doc, ls, le)
+            if ie == le { continue }
+            let sep: Vec<u8> = if prev_has_text { space.clone() } else { [] }
+            changes.push(DocChange { from, to: ie, text: sep })
+            prev_has_text = true
+            from = editor_line_trim_end(doc, l)
+        }
+        let end_last = doc.line_end(run.last)
+        if from < end_last {
+            changes.push(DocChange { from, to: end_last, text: [] })
+        }
+    }
+    if changes.len() == 0 { return }
+    let after = editor_map_sels(view.sels.view_of(), changes.view_of())
+    editor_apply_changes(mut doc, mut view, move changes, move after, .Other, 0)
+}
+
+/// Scans up to 500 lines of `doc` and returns `(insert_spaces, tab_size)`.
+pub fn editor_detect_indentation(doc: Doc) -> (bool, u64) {
+    let tab_lines: u64 = 0
+    let space_lines: u64 = 0
+    let diff_votes: Vec<u64> = Vec.filled(9, 0)
+    let mod2_only: u64 = 0
+    let prev_spaces: u64 = 0
+    let ls: u64 = 0
+    let total = doc.len()
+    let scanned: u64 = 0
+    while scanned < EDITOR_INDENT_DETECT_LINES {
+        let nls = doc.next_line_start(ls)
+        let le = editor_line_end_at(doc, ls, nls)
+        let ie = editor_indent_end_in(doc, ls, le)
+        if ie < le {
+            let first_b = doc.byte_at(ls)
+            if first_b == '\t' {
+                tab_lines += 1
+                prev_spaces = 0
+            } else if first_b == ' ' {
+                let sp: u64 = 0
+                while ls + sp < ie && doc.byte_at(ls + sp) == ' ' { sp += 1 }
+                // Skip 1-space doc-comment alignment (` * ...`).
+                let is_doc_star = sp == 1 && ie < le && doc.byte_at(ie) == '*'
+                if !is_doc_star {
+                    if sp >= 2 {
+                        space_lines += 1
+                        if sp % 4 == 2 { mod2_only += 1 }
+                    }
+                    let diff = if sp > prev_spaces { sp - prev_spaces } else { prev_spaces - sp }
+                    if diff >= 2 && diff <= 8 {
+                        diff_votes[diff] += 1
+                    }
+                    prev_spaces = sp
+                }
+            } else {
+                prev_spaces = 0
+            }
+        }
+        scanned += 1
+        if nls >= total || nls == ls { break }
+        ls = nls
+    }
+    if tab_lines == 0 && space_lines == 0 { return (true, 4) }
+    if tab_lines > space_lines { return (false, 4) }
+    let best_w: u64 = 4
+    let best_v: u64 = diff_votes[4]
+    let candidates: Vec<u64> = [2, 8, 3, 6, 5, 7]
+    for w in candidates {
+        let v = diff_votes[w]
+        if v > best_v || (v == best_v && v > 0 && w == 2 && best_w == 4 && mod2_only > 0) {
+            best_w = w
+            best_v = v
+        }
+    }
+    if best_v == 0 && mod2_only > 0 { best_w = 2 }
+    (true, best_w)
+}
+
+/// Converts leading indentation of every line in `doc` to spaces (`to_spaces == true`) or tabs
+/// (`to_spaces == false`) at `tab_size` columns in one undoable edit. Returns `true` if changed.
+pub fn editor_convert_indentation(mut doc: Doc, to_spaces: bool, tab_size: u64) -> bool {
+    if doc.read_only { return false }
+    let tab = if tab_size == 0 { 4 } else { tab_size }
+    let changes: Vec<DocChange> = []
+    let ls: u64 = 0
+    let total = doc.len()
+    loop {
+        let nls = doc.next_line_start(ls)
+        let le = editor_line_end_at(doc, ls, nls)
+        let ie = editor_indent_end_in(doc, ls, le)
+        if ie > ls {
+            let cols: u64 = 0
+            for p in ls..ie {
+                if doc.byte_at(p) == '\t' { cols = (cols / tab + 1) * tab } else { cols += 1 }
+            }
+            let new_ws: Vec<u8> = []
+            if to_spaces {
+                for _ in 0..cols { new_ws.push_byte(' ') }
+            } else {
+                let tabs = cols / tab
+                let rem = cols % tab
+                for _ in 0..tabs { new_ws.push_byte('\t') }
+                for _ in 0..rem { new_ws.push_byte(' ') }
+            }
+            let same = new_ws.len() == ie - ls
+            if same {
+                for k in 0..new_ws.len() {
+                    if doc.byte_at(ls + k) != new_ws[k] {
+                        same = false
+                        break
+                    }
+                }
+            }
+            if !same {
+                changes.push(DocChange { from: ls, to: ie, text: new_ws })
+            }
+        }
+        if nls >= total || nls == ls { break }
+        ls = nls
+    }
+    if changes.len() == 0 { return false }
+    let sels: Vec<DocSel> = [DocSel.caret(0)]
+    doc.edit(changes.view_of(), sels.view_of(), sels.view_of(), .Other, 0)
+    true
+}
+
+/// Jumps each caret at or immediately after a bracket to its matching partner.
+/// Returns `true` if at least one caret moved.
+pub fn editor_jump_matching_bracket(doc: Doc, mut view: EditorView) -> bool {
+    let moved = false
+    for i in 0..view.sels.len() {
+        let h = view.sels[i].head
+        if editor_match_bracket(doc, h) is .Some((_, partner)) {
+            view.sels[i] = DocSel.caret(partner)
+            moved = true
+        }
+    }
+    if !moved { return false }
+    view.goal_col = .None
+    view.goals.clear()
+    view.normalize()
+    true
+}

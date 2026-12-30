@@ -1,0 +1,432 @@
+/// Shared chrome: the face slots and sizes every view uses, and the small themed controls built on
+/// `Theme` (buttons, icon buttons, inputs, checkboxes, switches, keycaps, list rows, cards and
+/// floating popups). Hierarchy comes from color and size (13 pt text, 12 pt captions), not weight;
+/// controls are borderless fills with `hover` tints, and only primary actions are solid accent.
+namespace brio
+
+/// UI text (registered in `main`; an unregistered slot draws as the system sans).
+pub const FACE_UI: u8 = 16
+pub const FACE_UI_MEDIUM: u8 = 17
+pub const FACE_UI_SEMIBOLD: u8 = 18
+pub const FACE_UI_BOLD: u8 = 19
+/// Code text: always registered (the last candidate is fontconfig's `monospace`).
+pub const FACE_CODE: u8 = 20
+pub const FACE_CODE_BOLD: u8 = 21
+pub const FACE_CODE_ITALIC: u8 = 22
+pub const FACE_UI_ITALIC: u8 = 23
+
+/// Body text in chrome (tree, tabs, menus, palette rows).
+pub const UI_PT: f32 = 13.0
+/// Captions: status bar, paths, shortcuts, section titles.
+pub const UI_SMALL_PT: f32 = 12.0
+
+/// Window margin around the cards and the gap between them (also the splitter hit area).
+pub const CHROME_GAP: f32 = 6.0
+/// Card corner radius.
+pub const CHROME_CARD_R: f32 = 10.0
+/// The editor card's top bar (tabs) and the sidebar's first row.
+pub const CHROME_TOP_H: f32 = 40.0
+/// Pill tab height.
+pub const CHROME_TAB_H: f32 = 26.0
+/// Status bar height (on the frame, below the cards).
+pub const CHROME_STATUS_H: f32 = 26.0
+/// List row height.
+pub const CHROME_ROW_H: f32 = 24.0
+/// Sidebar width bounds.
+pub const CHROME_SIDE_MIN: f32 = 170.0
+pub const CHROME_SIDE_DEFAULT: f32 = 300.0
+/// Panel height bounds.
+pub const CHROME_PANEL_MIN: f32 = 120.0
+pub const CHROME_PANEL_DEFAULT: f32 = 260.0
+
+@derive(Copy, Eq)
+pub enum ButtonKind {
+    /// Solid accent fill with white text: the one main action of a surface.
+    Primary
+    /// Neutral fill.
+    Normal
+    /// Neutral fill with error-colored text (destructive actions).
+    Danger
+    /// No fill until hovered.
+    Ghost
+}
+
+/// The UI font at `size` in `face`.
+pub fn chrome_font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+/// A text style with `color` at `size` points in `face`.
+pub fn chrome_text_style(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+/// A one-line label.
+pub fn chrome_label(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    let st = chrome_text_style(mut v, color, size, face)
+    v.text(key, text, st)
+}
+
+/// A 13 pt label in the UI face.
+pub fn chrome_text(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    chrome_label(mut v, key, text, color, UI_PT, FACE_UI)
+}
+
+/// A 12 pt caption in the UI face.
+pub fn chrome_caption(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    chrome_label(mut v, key, text, color, UI_SMALL_PT, FACE_UI)
+}
+
+/// Basename of a path.
+pub fn chrome_base_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+/// A section title inside a sidebar or panel: 12 pt, dim, sentence case.
+pub fn chrome_section(mut v: ui.View<Msg>, key: str, title: str, t: Theme) {
+    chrome_label(mut v, key, title, t.text_dim, UI_SMALL_PT, FACE_UI_MEDIUM)
+}
+
+// ---- rows ---------------------------------------------------------------------------------------
+
+/// Inset rounded list row: `active` rows use the focused selection tint, others only tint on
+/// hover. Rows are 6 pt radius pills; lists add their own side inset.
+pub fn chrome_row_style(mut v: ui.View<Msg>, t: Theme, active: bool, pad_x: f32, pad_y: f32) -> ui.StyleId {
+    v.style(chrome_row(t, if active { t.selected } else { ui.Color.clear() }, pad_x, pad_y))
+}
+
+/// The row style value behind `chrome_row_style`, for hoisting out of loops.
+pub fn chrome_row(t: Theme, bg: ui.Color, pad_x: f32, pad_y: f32) -> ui.Style {
+    let rest = bg.a > 0.0
+    ui.Style {
+        pad: ui.Insets.xy(pad_x, pad_y)
+        bg: .Some(bg)
+        hover_bg: .Some(if rest { bg } else { t.hover })
+        pressed_bg: .Some(if rest { bg } else { t.selected_inactive })
+        radius: 6.0
+    }
+}
+
+/// Row styles a list uses, interned once per frame.
+@derive(Copy)
+pub struct ChromeRows {
+    /// Resting row (hover tint only).
+    pub plain: ui.StyleId
+    /// Focused selection.
+    pub selected: ui.StyleId
+    /// Neutral selection (palette rows, the file shown in the editor).
+    pub current: ui.StyleId
+}
+
+/// Interns `ChromeRows` with `pad_x` side padding.
+pub fn chrome_rows(mut v: ui.View<Msg>, t: Theme, pad_x: f32) -> ChromeRows {
+    ChromeRows {
+        plain: v.style(chrome_row(t, ui.Color.clear(), pad_x, 0.0))
+        selected: v.style(chrome_row(t, t.selected, pad_x, 0.0))
+        current: v.style(chrome_row(t, t.current_file, pad_x, 0.0))
+    }
+}
+
+// ---- buttons ------------------------------------------------------------------------------------
+
+/// The style of a `kind` button.
+pub fn chrome_button_style(t: Theme, kind: ButtonKind) -> ui.Style {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let (bg, hover, pressed, fg): (ui.Color, ui.Color, ui.Color, ui.Color) = match kind {
+        .Primary => (t.accent_fill, ui.Color.over_srgb(t.accent_fill, white, 0.12), ui.Color.over_srgb(t.accent_fill, ui.Color.srgb(0, 0, 0, 1.0), 0.12), white)
+        .Normal => (t.hover, t.selected_inactive, t.selected_inactive, t.editor_foreground)
+        .Danger => (t.hover, t.selected_inactive, t.selected_inactive, t.error)
+        .Ghost => (ui.Color.clear(), t.hover, t.selected_inactive, t.editor_foreground)
+    }
+    ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0)
+        radius: 6.0
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        color: .Some(fg)
+        font: ui.Font.sized(UI_PT, FACE_UI)
+    }
+}
+
+/// A 26 pt text button of `kind`.
+pub fn chrome_button_kind(mut v: ui.View<Msg>, key: str, label: str, t: Theme, kind: ButtonKind, move msg: Msg) {
+    let st = v.style(chrome_button_style(t, kind))
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+/// A text button: `primary` is the solid accent action, otherwise a neutral fill.
+pub fn chrome_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, primary: bool, move msg: Msg) {
+    chrome_button_kind(mut v, key, label, t, if primary { .Primary } else { .Normal }, move msg)
+}
+
+/// A borderless text button that only tints on hover (short labels in toolbars).
+pub fn chrome_ghost_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0)
+        radius: 6.0
+        bg: .Some(if active { t.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if active { t.selected } else { t.hover })
+        pressed_bg: .Some(t.selected_inactive)
+        color: .Some(if active { t.editor_foreground } else { t.text_muted })
+        hover_color: .Some(t.editor_foreground)
+        font: ui.Font.sized(UI_SMALL_PT, FACE_UI)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, move msg)
+}
+
+/// A square icon-only button (`box_pt` wide, icon `box_pt * 0.58`): muted at rest, full text
+/// color on hover; `active` shows the selection tint and an accent glyph.
+pub fn chrome_icon_button_sized(mut v: ui.View<Msg>, key: str, ic: Icon, box_pt: f32, t: Theme, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(if active { t.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if active { t.selected } else { t.hover })
+        pressed_bg: .Some(t.selected_inactive)
+    })
+    let dim = v.style(ui.Style { inherit_hover: true, opacity: if active { 1.0 } else { 0.72 }, hover_opacity: .Some(1.0) })
+    v.row(key, ui.Box { w: .Fixed { pt: box_pt }, h: .Fixed { pt: box_pt }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        let size = (box_pt * 0.58).round()
+        icon_styled(mut v, "i", ic, size, if active { t.accent } else { t.editor_foreground }, dim)
+    }
+}
+
+/// A 24 pt icon-only button.
+pub fn chrome_icon_button(mut v: ui.View<Msg>, key: str, ic: Icon, t: Theme, active: bool, move msg: Msg) {
+    chrome_icon_button_sized(mut v, key, ic, 24.0, t, active, move msg)
+}
+
+/// A 24 pt icon-only button with a tooltip (`tip`, plus the chord of `cmd` when it has one).
+pub fn chrome_tool(app: App, mut v: ui.View<Msg>, key: str, ic: Icon, tip: str, active: bool, move msg: Msg) {
+    chrome_icon_button_sized(mut v, key, ic, 24.0, app.theme, active, move msg)
+    chrome_tip(app, mut v, key, tip)
+}
+
+/// Attaches a tooltip to the node just closed: hovering it for a moment shows `text` below it.
+/// Only entering and leaving send messages (moves inside the node do not redraw).
+pub fn chrome_tip(app: App, mut v: ui.View<Msg>, key: str, text: str) {
+    if text.is_empty() { return }
+    let tip_key = "${key}:${text}"
+    let hovering = app.tip.key == tip_key
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Move => if hovering { .Pass } else { .Send(Msg.Wb(.TipEnter { key: tip_key.clone(), text: text.clone(), x: e.rect.x, y: e.rect.y + e.rect.h + 6.0 })) },
+            .Leave => .Send(Msg.Wb(.TipLeave(tip_key.clone()))),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Draws the tooltip layer (non-blocking, above everything but menus and dialogs).
+pub fn chrome_draw_tip(app: App, mut v: ui.View<Msg>) {
+    if !app.tip.shown || app.tip.text.is_empty() { return }
+    let t = app.theme
+    let vp = v.vp()
+    let w_est = app.tip.text.len().to_f32() * 6.8 + 22.0
+    let x = std.num.max(6.0, std.num.min(app.tip.x - 6.0, vp.w - w_est - 6.0))
+    let y = if app.tip.y + 30.0 > vp.h { app.tip.y - 56.0 } else { app.tip.y }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: layer }) { mut v =>
+        let card = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), ..chrome_popup(t, 6.0) })
+        v.row("tip", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: card }) { mut v =>
+            chrome_label(mut v, "t", app.tip.text, t.editor_foreground, UI_SMALL_PT, FACE_UI)
+        }
+    }
+}
+
+// ---- inputs -------------------------------------------------------------------------------------
+
+/// The resting style of a themed single-line input: a borderless `hover` fill that turns into the
+/// card color with a 1 pt accent ring while focused. The text color stays unset so the placeholder
+/// draws dimmed.
+pub fn chrome_field_style(t: Theme, size: f32) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0)
+        radius: 6.0
+        bg: .Some(t.hover)
+        pressed_bg: .Some(t.editor_background)
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(t.accent)
+        caret_ink: .Some(t.cursor)
+        font: ui.Font.sized(size, FACE_UI)
+    }
+}
+
+/// A themed single-line input, 26 pt high.
+pub fn chrome_field(mut v: ui.View<Msg>, key: str, label: str, value: str, t: Theme, w: ui.Sizing, send: |move str| -> Msg) {
+    let st = v.style(chrome_field_style(t, UI_PT))
+    v.field(key, label, value, ui.FieldSpec { w, h: .Fixed { pt: 26.0 }, style: st }, send)
+}
+
+/// A themed input of height `h` (palette and dialog inputs are taller).
+pub fn chrome_field_sized(mut v: ui.View<Msg>, key: str, label: str, value: str, t: Theme, w: ui.Sizing, h: f32, size: f32, send: |move str| -> Msg) {
+    let st = v.style(chrome_field_style(t, size))
+    v.field(key, label, value, ui.FieldSpec { w, h: .Fixed { pt: h }, style: st }, send)
+}
+
+/// A 14 pt checkbox: accent fill with a white check when on, a dim outline when off.
+pub fn chrome_checkbox(mut v: ui.View<Msg>, key: str, checked: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 4.0
+        bg: .Some(if checked { t.accent_fill } else { ui.Color.clear() })
+        hover_bg: .Some(if checked { t.accent_fill } else { t.hover })
+        border_w: if checked { 0.0 } else { 1.0 }
+        border: .Some(t.text_dim)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        if checked { icon(mut v, "ck", Icon.Check, 11.0, ui.Color.srgb(255, 255, 255, 1.0)) }
+    }
+}
+
+/// A 32 by 18 switch: accent track when on, with a white knob.
+pub fn chrome_switch(mut v: ui.View<Msg>, key: str, on: bool, t: Theme, move msg: Msg) {
+    let track = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(if on { t.accent_fill } else { t.switch_off })
+        pad: ui.Insets { left: if on { 16.0 } else { 2.0 }, top: 2.0, right: 0.0, bottom: 0.0 }
+        transition: .Curve(motion.SNAP.enter)
+    })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), transition: .Curve(motion.SNAP.enter), animate: true })
+    v.stack(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, style: track }) { mut v =>
+        v.on_click(move msg)
+        v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob })
+    }
+}
+
+/// A keycap chip (`Ctrl+P`): 20 pt high, neutral fill, muted 12 pt text.
+pub fn chrome_keycap(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    if text.is_empty() { return }
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(t.selected_inactive), pad: ui.Insets.xy(6.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
+        chrome_label(mut v, "k", text, t.text_muted, 11.5, FACE_UI)
+    }
+}
+
+/// A small rounded count chip (`12`).
+pub fn chrome_count(mut v: ui.View<Msg>, key: str, n: u64, t: Theme) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(t.selected_inactive), pad: ui.Insets.xy(6.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: st }) { mut v =>
+        chrome_label(mut v, "n", "${n}", t.text_muted, 11.0, FACE_UI)
+    }
+}
+
+/// A pill badge with `text` in `fg` over `bg`.
+pub fn chrome_pill(mut v: ui.View<Msg>, key: str, text: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(bg), pad: ui.Insets.xy(7.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: st }) { mut v =>
+        chrome_label(mut v, "t", text, fg, 11.0, FACE_UI_MEDIUM)
+    }
+}
+
+/// A rounded square project badge with initials.
+pub fn chrome_badge(mut v: ui.View<Msg>, key: str, name: str, size: f32, t: Theme) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(t.badge(chrome_hash(name))) })
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        chrome_label(mut v, "t", chrome_initials(name), t.badge_ink, (size * 0.5).round(), FACE_UI_SEMIBOLD)
+    }
+}
+
+/// Up to two initials of `name` (`my-app` -> `MA`, `brio` -> `BR`).
+pub fn chrome_initials(name: str) -> str {
+    let out = ""
+    let b: [u8] = name
+    let start = true
+    for i in 0..b.len() {
+        let c = b[i]
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum {
+            start = true
+            continue
+        }
+        if start && out.len() < 2 { std.text.push_byte(mut out, std.text.ascii_upper(c) & 127) }
+        start = false
+    }
+    if out.len() == 1 && b.len() > 1 {
+        for i in 1..b.len() {
+            let c = b[i]
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                std.text.push_byte(mut out, std.text.ascii_upper(c) & 127)
+                break
+            }
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+/// A small stable hash of `s` (badge colors).
+@overflow(wrap) pub fn chrome_hash(s: str) -> u64 {
+    let h: u64 = 1469598103934665603
+    let b: [u8] = s
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    h
+}
+
+// ---- surfaces -----------------------------------------------------------------------------------
+
+/// A card on the frame: rounded, clipped, card-colored.
+pub fn chrome_card(t: Theme) -> ui.Style {
+    ui.Style { bg: .Some(t.editor_background), radius: CHROME_CARD_R, clip_children: true }
+}
+
+/// A floating card in the overlay layer (palette, menus, completion): popup color, 1 pt popup
+/// border, soft shadow, fading in while sliding 4 pt from its anchor.
+pub fn chrome_popup(t: Theme, radius: f32) -> ui.Style {
+    ui.Style {
+        overlay: true
+        bg: .Some(t.popup)
+        radius
+        border_w: 1.0
+        border: .Some(t.popup_border)
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: t.shadow_alpha
+        clip_children: true
+        fade_enter: true
+        enter_dy: -4.0
+    }
+}
+
+/// The brio mark at `size` points: a white drop on a rounded red square.
+pub fn chrome_logo(mut v: ui.View<Msg>, key: str, size: f32) {
+    let st = v.style(ui.Style { radius: (size * 0.26).round(), gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0xE5484D, 1.0), to: ui.Color.from_rgb(0x9B1C31, 1.0), vertical: true }) })
+    let drop = (size * 0.6).round()
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.canvas_static("drop", ui.Size { w: drop, h: drop }) { mut c => FileKind.Blood.paint(mut c, 0.0, 0.0, drop, ui.Color.srgb(255, 255, 255, 1.0)) }
+    }
+}
+
+/// A 1 pt horizontal divider.
+pub fn chrome_divider(mut v: ui.View<Msg>, key: str, t: Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.border) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// A 1 pt vertical divider `h` points tall.
+pub fn chrome_vdivider(mut v: ui.View<Msg>, key: str, h: f32, t: Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.border) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h }, style: st })
+}
+
+/// A centered empty state: an icon, a title and a dim hint.
+pub fn chrome_empty(mut v: ui.View<Msg>, key: str, ic: Icon, title: str, hint: str, t: Theme) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 28.0) })
+    v.col(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, style: st }) { mut v =>
+        icon(mut v, "ic", ic, 28.0, t.text_dim)
+        chrome_label(mut v, "t", title, t.text_muted, UI_PT, FACE_UI)
+        if !hint.is_empty() { chrome_label(mut v, "h", hint, t.text_dim, UI_SMALL_PT, FACE_UI) }
+    }
+}
+
+/// Short display text for a key chord: `Ctrl+Shift+P`.
+priv fn chrome_chord(ctrl: bool, shift: bool, alt: bool, key: str) -> str {
+    let out = ""
+    let mac = std.os.target() is .MacOs
+    if ctrl { out.push(if mac { "⌘" } else { "Ctrl+" }) }
+    if alt { out.push(if mac { "⌥" } else { "Alt+" }) }
+    if shift { out.push(if mac { "⇧" } else { "Shift+" }) }
+    out.push(key)
+    out
+}

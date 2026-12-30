@@ -1,0 +1,96 @@
+namespace brio
+
+test "hex_is_binary sniffs NUL bytes within first 8192 bytes" {
+    let empty: Vec<u8> = []
+    assert !hex_is_binary(empty.view_of())
+    let text = std.bytes.of_str("hello world\n\tUTF-8 café")
+    assert !hex_is_binary(text.view_of())
+    let nul_mid: Vec<u8> = ['a', 'b', 0u8, 'c']
+    assert hex_is_binary(nul_mid.view_of())
+    // NUL right at byte 8191 is detected.
+    let at_edge: Vec<u8> = Vec.filled(8192, 'x')
+    at_edge[8191] = 0u8
+    assert hex_is_binary(at_edge.view_of())
+    // NUL past the 8192-byte sniff window is not considered binary.
+    let past_edge: Vec<u8> = Vec.filled(8200, 'x')
+    past_edge[8192] = 0u8
+    assert !hex_is_binary(past_edge.view_of())
+}
+
+test "hex_row_count rounds up by 16 bytes" {
+    assert hex_row_count(0) == 0
+    assert hex_row_count(1) == 1
+    assert hex_row_count(15) == 1
+    assert hex_row_count(16) == 1
+    assert hex_row_count(17) == 2
+    assert hex_row_count(32) == 2
+    assert hex_row_count(33) == 3
+}
+
+test "hex_format_row formats full partial and non-printable rows" {
+    let data: Vec<u8> = [
+        0x00u8, 0x1Fu8, 0x20u8, 0x41u8, 0x42u8, 0x7Eu8, 0x7Fu8, 0xFFu8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x21u8, 0x0Au8, 0x0Du8,
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+    ]
+    let r0 = hex_format_row(data.view_of(), 0)
+    assert r0.offset == 0
+    assert r0.offset_hex == "00000000"
+    assert r0.hex_left == "00 1F 20 41 42 7E 7F FF"
+    assert r0.hex_right == "48 65 6C 6C 6F 21 0A 0D"
+    assert r0.ascii == ".. AB~..Hello!.."
+    assert r0.byte_len == 16
+
+    let r1 = hex_format_row(data.view_of(), 1)
+    assert r1.offset == 16
+    assert r1.offset_hex == "00000010"
+    assert r1.hex_left == "DE AD BE EF"
+    assert r1.hex_right == ""
+    assert r1.ascii == "...."
+    assert r1.byte_len == 4
+
+    // Out-of-bounds row returns empty row with computed offset.
+    let r2 = hex_format_row(data.view_of(), 2)
+    assert r2.offset == 32
+    assert r2.offset_hex == "00000020"
+    assert r2.byte_len == 0
+    assert r2.hex_left == ""
+    assert r2.ascii == ""
+}
+
+test "hex_format_row handles 9-to-15 byte partial right group" {
+    let data: Vec<u8> = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A']
+    let r0 = hex_format_row(data.view_of(), 0)
+    assert r0.hex_left == "30 31 32 33 34 35 36 37"
+    assert r0.hex_right == "38 39 41"
+    assert r0.ascii == "0123456789A"
+    assert r0.byte_len == 11
+}
+
+test "hex_format_slice offsets display addresses from base_offset" {
+    let win: Vec<u8> = [
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+        'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+        0x00u8, 0x7Eu8, 0xFFu8,
+    ]
+    let r0 = hex_format_slice(win.view_of(), 0x1000, 0)
+    assert r0.offset == 0x1000
+    assert r0.offset_hex == "00001000"
+    assert r0.hex_left == "41 42 43 44 45 46 47 48"
+    assert r0.hex_right == "49 4A 4B 4C 4D 4E 4F 50"
+    assert r0.ascii == "ABCDEFGHIJKLMNOP"
+    assert r0.byte_len == 16
+
+    let r1 = hex_format_slice(win.view_of(), 0x1000, 1)
+    assert r1.offset == 0x1010
+    assert r1.offset_hex == "00001010"
+    assert r1.hex_left == "00 7E FF"
+    assert r1.hex_right == ""
+    assert r1.ascii == ".~."
+    assert r1.byte_len == 3
+
+    let oob = hex_format_slice(win.view_of(), 0x1000, 2)
+    assert oob.offset == 0x1020
+    assert oob.offset_hex == "00001020"
+    assert oob.byte_len == 0
+}

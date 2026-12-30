@@ -1,0 +1,999 @@
+namespace brio
+
+/// Group nesting past which LaTeX groups are skipped instead of interpreted.
+priv const PREVIEW_LATEX_MAX_DEPTH: u64 = 48
+
+@derive(Copy, Eq)
+priv enum PreviewLatexListKind {
+    Bullet
+    Numbered
+    Labeled
+}
+
+@derive(Copy)
+priv struct PreviewLatexList {
+    priv kind: PreviewLatexListKind
+    priv count: u64 = 0
+}
+
+/// Builder state while scanning a LaTeX document.
+priv struct PreviewLatex {
+    priv doc: PreviewDoc = PreviewDoc {}
+    priv lines: Vec<u64> = []
+    /// Block receiving inline runs (`Paragraph`, `Item` or `Heading`), if one is open.
+    priv para: Option<u64> = .None
+    /// First run of the open block or table cell.
+    priv from: u64 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv buf_flags: PreviewFlags = PreviewFlags {}
+    priv buf_link: str = ""
+    priv lists: Vec<PreviewLatexList> = []
+    priv quote: u64 = 0
+    priv in_cell: bool = false
+    /// While scanning the preamble only `\title`, `\author` and `\date` are recorded.
+    priv preamble: bool = false
+    priv stop: bool = false
+    priv title: Option<(u64, u64)> = .None
+    priv author: Option<(u64, u64)> = .None
+    priv date: Option<(u64, u64)> = .None
+    priv title_block: Option<u64> = .None
+    /// Source offset of the latest text, for `end_line`.
+    priv last_at: u64 = 0
+}
+
+/// Maps a LaTeX document to the shared block model: sectioning commands become headings (and the
+/// outline), `\maketitle` a title heading plus author/date, blank-line separated text paragraphs
+/// with `\textbf`/`\emph`/`\texttt` styles, `itemize`/`enumerate`/`description` lists,
+/// `equation`/`align`/`\[..\]`/`$$..$$` math blocks, `$..$` math runs, `verbatim`/`lstlisting`/
+/// `minted` code blocks, `tabular` tables and `\includegraphics` images. `\cite`/`\ref` print
+/// as `[key]`; comments and the preamble are skipped. Never fails.
+pub fn preview_latex(text: str) -> PreviewDoc {
+    let p = PreviewLatex { lines: preview_line_starts(text) }
+    let n = text.len()
+    let marker = std.bytes.find(text, 0, n, b"\\begin{document}")
+    let at: u64 = 0
+    if marker < n {
+        p.preamble = true
+        preview_latex_run(mut p, text, mut at, marker, PreviewFlags {}, "", 0, false)
+        p.preamble = false
+        p.stop = false
+        at = marker + 16
+    }
+    preview_latex_run(mut p, text, mut at, n, PreviewFlags {}, "", 0, false)
+    preview_latex_close(mut p, n)
+    preview_latex_levels(mut p)
+    preview_build_outline(mut p.doc)
+    std.mem.replace(mut p.doc, PreviewDoc {})
+}
+
+/// Shifts raw sectioning levels so the shallowest one is 1 (2 under a title).
+priv fn preview_latex_levels(mut p: PreviewLatex) {
+    let min: u64 = 99
+    for i in 0..p.doc.blocks.len() {
+        if p.title_block is .Some(t) && t == i { continue }
+        if p.doc.blocks[i].kind is .Heading { level } && level < min { min = level }
+    }
+    if min == 99 { return }
+    let target: u64 = if p.title_block is .Some(_) { 2 } else { 1 }
+    for i in 0..p.doc.blocks.len() {
+        if p.title_block is .Some(t) && t == i { continue }
+        if p.doc.blocks[i].kind is .Heading { level } {
+            let shifted = level - min + target
+            p.doc.blocks[i].kind = .Heading { level: if shifted > 6 { 6 } else { shifted } }
+        }
+    }
+}
+
+// ----- output -----
+
+priv fn preview_latex_line(p: PreviewLatex, at: u64) -> u64 {
+    preview_line_of(p.lines, at)
+}
+
+priv fn preview_latex_block(mut p: PreviewLatex, move kind: PreviewBlock.Kind, at: u64) -> u64 {
+    let line = preview_latex_line(p, at)
+    let ix = p.doc.blocks.len()
+    p.doc.blocks.push(PreviewBlock {
+        kind,
+        source_line: line,
+        end_line: line,
+        quote_depth: p.quote,
+        list_depth: p.lists.len(),
+    })
+    ix
+}
+
+/// Opens a block that receives the following runs.
+priv fn preview_latex_open(mut p: PreviewLatex, move kind: PreviewBlock.Kind, at: u64) {
+    preview_latex_close(mut p, at)
+    let ix = preview_latex_block(mut p, kind, at)
+    p.para = .Some(ix)
+    p.from = p.doc.inlines.len()
+}
+
+priv fn preview_latex_flush(mut p: PreviewLatex) {
+    if p.buf.is_empty() { return }
+    let text = std.text.from_utf8_lossy(p.buf.view_of())
+    p.buf.clear()
+    let flags = p.buf_flags
+    let link = p.buf_link.clone()
+    preview_push_run(mut p.doc, p.from, text, flags, link)
+}
+
+/// Trims trailing whitespace from the runs since `p.from`.
+priv fn preview_latex_trim_tail(mut p: PreviewLatex) {
+    while p.doc.inlines.len() > p.from {
+        let last = p.doc.inlines.len() - 1
+        let trimmed = p.doc.inlines[last].text.trim_end()
+        if trimmed.is_empty() && p.doc.inlines[last].image.is_empty() {
+            p.doc.inlines.truncate(last)
+            continue
+        }
+        p.doc.inlines[last].text = trimmed
+        return
+    }
+}
+
+/// Closes the open block (if any) at source offset `at`.
+priv fn preview_latex_close(mut p: PreviewLatex, at: u64) {
+    preview_latex_flush(mut p)
+    let .Some(ix) = p.para else { return }
+    p.para = .None
+    preview_latex_trim_tail(mut p)
+    if ix >= p.doc.blocks.len() { return }
+    let end = p.doc.inlines.len()
+    if end == p.from && p.doc.blocks[ix].kind is .Paragraph && ix + 1 == p.doc.blocks.len() {
+        p.doc.blocks.truncate(ix)
+        return
+    }
+    p.doc.blocks[ix].runs = PreviewRange { start: p.from, end }
+    let last = if p.last_at < at { p.last_at } else { at }
+    let line = preview_latex_line(p, last)
+    if line > p.doc.blocks[ix].source_line { p.doc.blocks[ix].end_line = line }
+}
+
+/// Appends text with `flags`, opening a paragraph at `at` when none is open.
+priv fn preview_latex_text(mut p: PreviewLatex, text: [u8], flags: PreviewFlags, link: str, at: u64) {
+    if p.preamble || text.is_empty() { return }
+    if !p.in_cell && p.para is .None {
+        if preview_is_blank(text) { return }
+        preview_latex_open(mut p, .Paragraph, at)
+    }
+    if !preview_is_blank(text) { p.last_at = at }
+    if flags != p.buf_flags || link != p.buf_link {
+        preview_latex_flush(mut p)
+        p.buf_flags = flags
+        p.buf_link = link.clone()
+    }
+    p.buf.push_bytes(text)
+}
+
+/// One collapsible space between words.
+priv fn preview_latex_space(mut p: PreviewLatex, flags: PreviewFlags, link: str, at: u64) {
+    if p.preamble || (!p.in_cell && p.para is .None) { return }
+    let b = p.buf.view_of()
+    if b.len() > 0 {
+        let last = b[b.len() - 1]
+        if last == ' ' || last == '\n' { return }
+    } else {
+        let n = p.doc.inlines.len()
+        if n <= p.from { return }
+        if p.doc.inlines[n - 1].text.ends_with(" ") || p.doc.inlines[n - 1].text.ends_with("\n") { return }
+    }
+    preview_latex_text(mut p, b" ", flags, link, at)
+}
+
+priv fn preview_latex_math_run(mut p: PreviewLatex, tex: [u8], flags: PreviewFlags, link: str, at: u64) {
+    if p.preamble { return }
+    if !p.in_cell && p.para is .None { preview_latex_open(mut p, .Paragraph, at) }
+    preview_latex_flush(mut p)
+    p.last_at = at
+    let rendered = preview_tex_to_text(std.text.from_utf8_lossy(tex))
+    preview_push_run(mut p.doc, p.from, rendered, PreviewFlags { math: true, ..flags }, link)
+}
+
+priv fn preview_latex_math_block(mut p: PreviewLatex, tex: [u8], at: u64) {
+    if p.preamble { return }
+    preview_latex_close(mut p, at)
+    let source = std.text.from_utf8_lossy(tex).trim()
+    if source.is_empty() { return }
+    let rendered = preview_tex_to_text(source)
+    let _ = preview_latex_block(mut p, .Math { tex: source, text: rendered }, at)
+}
+
+// ----- scanning helpers -----
+
+priv fn preview_latex_skip_spaces(s: [u8], mut at: u64, end: u64) {
+    while at < end && (s[at] == ' ' || s[at] == '\t' || s[at] == '\r' || s[at] == '\n') { at += 1 }
+}
+
+/// The content offsets of the `{...}` group at `at` (after spaces), consuming it.
+priv fn preview_latex_group(s: [u8], mut at: u64, end: u64) -> Option<(u64, u64)> {
+    let i = at
+    preview_latex_skip_spaces(s, mut i, end)
+    if i >= end || s[i] != '{' { return .None }
+    let close = preview_tex_group_end(s[0..end], i + 1)
+    at = if close < end { close + 1 } else { end }
+    .Some((i + 1, close))
+}
+
+/// The content offsets of the `[...]` argument at `at` (after spaces), consuming it. The
+/// closing `]` must come within `PREVIEW_TEX_OPTIONAL_MAX` bytes, so a run of unclosed `[`
+/// (`\\[\\[\\[...`) costs linear time instead of one scan to the end per bracket.
+priv fn preview_latex_optional(s: [u8], mut at: u64, end: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < end && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    if i >= end || s[i] != '[' { return .None }
+    let level: u64 = 0
+    let j = i + 1
+    let stop = if end - j > PREVIEW_TEX_OPTIONAL_MAX { j + PREVIEW_TEX_OPTIONAL_MAX } else { end }
+    if std.bytes.find_byte(s, j, stop, ']') >= stop { return .None }
+    while j < stop {
+        let c = s[j]
+        if c == '{' {
+            level += 1
+        } else if c == '}' && level > 0 {
+            level -= 1
+        } else if c == ']' && level == 0 {
+            at = j + 1
+            return .Some((i + 1, j))
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Skips optional arguments and `groups` mandatory arguments (a group or one control word).
+priv fn preview_latex_skip_args(s: [u8], mut at: u64, end: u64, groups: u64) {
+    while preview_latex_optional(s, mut at, end) is .Some(_) {}
+    for _ in 0..groups {
+        if preview_latex_group(s, mut at, end) is .None {
+            preview_latex_skip_spaces(s, mut at, end)
+            if at < end && s[at] == '\\' {
+                at += 1
+                while at < end && preview_is_alpha(s[at]) { at += 1 }
+            }
+        }
+        while preview_latex_optional(s, mut at, end) is .Some(_) {}
+    }
+}
+
+/// Offset of `\end{env}` at or after `at`, or `end`.
+priv fn preview_latex_env_end(s: [u8], at: u64, end: u64, env: [u8]) -> u64 {
+    let needle = std.bytes.Bytes.with_capacity(env.len() + 6)
+    needle.push_str("\\end{")
+    needle.push_bytes(env)
+    needle.push_byte('}')
+    if at >= end { return end }
+    std.bytes.find(s, at, end, needle.view_of())
+}
+
+/// Past `\end{env}` found at `close`.
+priv fn preview_latex_after_env(close: u64, end: u64, env: [u8]) -> u64 {
+    let past = close + env.len() + 6
+    if past < end { past } else { end }
+}
+
+priv fn preview_latex_is_math_env(env: [u8]) -> bool {
+    let e = preview_latex_env_base(env)
+    e.eq(b"equation") || e.eq(b"align") || e.eq(b"gather") || e.eq(b"multline") || e.eq(b"eqnarray")
+        || e.eq(b"displaymath") || e.eq(b"flalign") || e.eq(b"alignat") || e.eq(b"math") || e.eq(b"dmath")
+}
+
+/// `env` without a trailing `*`.
+priv fn preview_latex_env_base(env: [u8]) -> [u8] {
+    if env.len() > 0 && env[env.len() - 1] == '*' { env[0..env.len() - 1] } else { env }
+}
+
+priv fn preview_latex_is_theorem(env: [u8]) -> bool {
+    let e = preview_latex_env_base(env)
+    e.eq(b"theorem") || e.eq(b"lemma") || e.eq(b"proof") || e.eq(b"definition") || e.eq(b"corollary")
+        || e.eq(b"proposition") || e.eq(b"remark") || e.eq(b"example") || e.eq(b"claim") || e.eq(b"conjecture")
+        || e.eq(b"note") || e.eq(b"exercise")
+}
+
+priv fn preview_latex_section_level(name: str) -> u64 {
+    match name {
+        "part" => 1,
+        "chapter" => 2,
+        "section" => 3,
+        "subsection" => 4,
+        "subsubsection" => 5,
+        "paragraph" => 6,
+        "subparagraph" => 7,
+        _ => 0,
+    }
+}
+
+/// Number of mandatory arguments of commands whose arguments are not rendered.
+priv fn preview_latex_skip_count(name: str) -> u64 {
+    match name {
+        "label" | "index" | "vspace" | "hspace" | "bibliographystyle" | "bibliography" | "usepackage"
+            | "RequirePackage" | "documentclass" | "pagestyle" | "thispagestyle" | "input" | "include"
+            | "includeonly" | "hypersetup" | "geometry" | "graphicspath" | "newcounter" | "thanks"
+            | "phantom" | "hphantom" | "vphantom" | "color" | "pagenumbering" | "linespread" | "lstset"
+            | "urlstyle" | "captionsetup" | "setuptoc" | "addbibresource" | "nocite" | "pdfbookmark"
+            | "enlargethispage" | "settowidth" | "titlespacing" | "tikzset" | "pgfplotsset"
+            | "bibitemsep" | "glsaddall" | "makeatletter" | "renewrobustcmd" => 1,
+        "setcounter" | "setlength" | "addtolength" | "newtheorem" | "theoremstyle" | "definecolorset"
+            | "setlist" => 2,
+        "addcontentsline" | "definecolor" | "newenvironment" | "renewenvironment" | "titleformat" => 3,
+        "newcommand" | "renewcommand" | "providecommand" | "DeclareMathOperator" | "def" | "let"
+            | "newif" | "DeclareRobustCommand" => 2,
+        _ => 0,
+    }
+}
+
+// ----- the scanner -----
+
+/// Scans `s[at..end]`, emitting blocks and runs; inside a group it returns after the closing brace.
+/// Past the nesting cap (reachable through groups, item labels, table cells and nested tables)
+/// the content is skipped, so hostile nesting cannot exhaust the stack.
+priv fn preview_latex_run(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, flags: PreviewFlags, link: str, depth: u64, group: bool) {
+    if depth > PREVIEW_LATEX_MAX_DEPTH {
+        if group {
+            let close = preview_tex_group_end(s[0..end], at)
+            at = if close < end { close + 1 } else { end }
+        } else {
+            at = end
+        }
+        return
+    }
+    let f = flags
+    let line_start = !group
+    while at < end && !p.stop {
+        let c = s[at]
+        if c == '}' {
+            at += 1
+            if group { return }
+            continue
+        }
+        if c == '{' {
+            at += 1
+            if depth >= PREVIEW_LATEX_MAX_DEPTH {
+                let close = preview_tex_group_end(s[0..end], at)
+                at = if close < end { close + 1 } else { end }
+            } else {
+                preview_latex_run(mut p, s, mut at, end, f, link, depth + 1, true)
+            }
+            line_start = false
+            continue
+        }
+        if c == '%' {
+            let nl = std.bytes.find_byte(s, at, end, '\n')
+            at = if nl < end { nl + 1 } else { end }
+            line_start = true
+            continue
+        }
+        if c == '\n' {
+            at += 1
+            if line_start {
+                preview_latex_close(mut p, at)
+            } else {
+                preview_latex_space(mut p, f, link, at)
+            }
+            line_start = true
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            at += 1
+            preview_latex_space(mut p, f, link, at)
+            continue
+        }
+        line_start = false
+        if c == '$' {
+            preview_latex_dollar(mut p, s, mut at, end, f, link)
+        } else if c == '\\' {
+            preview_latex_backslash(mut p, s, mut at, end, mut f, link, depth)
+        } else if c == '~' {
+            at += 1
+            preview_latex_text(mut p, b" ", f, link, at)
+        } else if c == '`' {
+            let double = at + 1 < end && s[at + 1] == '`'
+            preview_latex_text(mut p, if double { "“" } else { "‘" }, f, link, at)
+            at += if double { 2 } else { 1 }
+        } else if c == '\'' {
+            let double = at + 1 < end && s[at + 1] == '\''
+            preview_latex_text(mut p, if double { "”" } else { "’" }, f, link, at)
+            at += if double { 2 } else { 1 }
+        } else if c == '-' && !f.code {
+            let k: u64 = 0
+            while at + k < end && s[at + k] == '-' && k < 3 { k += 1 }
+            preview_latex_text(mut p, if k == 3 { "—" } else if k == 2 { "–" } else { "-" }, f, link, at)
+            at += k
+        } else if c == '&' {
+            at += 1
+            preview_latex_text(mut p, b" ", f, link, at)
+        } else {
+            let j = at
+            while j < end && !preview_latex_special(s[j]) { j += 1 }
+            if j == at { j = at + 1 }
+            preview_latex_text(mut p, s[at..j], f, link, at)
+            at = j
+        }
+    }
+}
+
+priv fn preview_latex_special(b: u8) -> bool {
+    b == '\\' || b == '{' || b == '}' || b == '$' || b == '%' || b == '\n' || b == '~' || b == '`'
+        || b == '\'' || b == '-' || b == '&' || b == ' ' || b == '\t' || b == '\r'
+}
+
+/// `$..$` inline math or `$$..$$` display math at `at`.
+priv fn preview_latex_dollar(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, f: PreviewFlags, link: str) {
+    let start = at
+    if at + 1 < end && s[at + 1] == '$' {
+        let close = std.bytes.find(s, at + 2, end, b"$$")
+        if close >= end {
+            at += 2
+            preview_latex_text(mut p, b"$$", f, link, start)
+            return
+        }
+        preview_latex_math_block(mut p, s[at + 2..close], start)
+        at = close + 2
+        return
+    }
+    let j = at + 1
+    while j < end && s[j] != '$' {
+        j += if s[j] == '\\' { 2 } else { 1 }
+    }
+    if j >= end {
+        at += 1
+        preview_latex_text(mut p, b"$", f, link, start)
+        return
+    }
+    preview_latex_math_run(mut p, s[at + 1..j], f, link, start)
+    at = j + 1
+}
+
+/// A control sequence at `at` (`s[at] == '\\'`).
+priv fn preview_latex_backslash(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, mut f: PreviewFlags, link: str, depth: u64) {
+    let start = at
+    if at + 1 >= end {
+        at = end
+        return
+    }
+    let c = s[at + 1]
+    if !preview_is_alpha(c) {
+        at += 2
+        if c == '\\' {
+            let _ = preview_latex_optional(s, mut at, end)
+            preview_latex_text(mut p, b"\n", f, link, start)
+        } else if c == '[' {
+            let close = std.bytes.find(s, at, end, b"\\]")
+            preview_latex_math_block(mut p, s[at..close], start)
+            at = if close < end { close + 2 } else { end }
+        } else if c == '(' {
+            let close = std.bytes.find(s, at, end, b"\\)")
+            preview_latex_math_run(mut p, s[at..close], f, link, start)
+            at = if close < end { close + 2 } else { end }
+        } else if c == '%' || c == '$' || c == '&' || c == '#' || c == '_' || c == '{' || c == '}' {
+            preview_latex_text(mut p, s[at - 1..at], f, link, start)
+        } else if c == ' ' || c == ',' || c == ';' || c == ':' {
+            preview_latex_text(mut p, b" ", f, link, start)
+        } else if preview_tex_accent_symbol(c) is .Some(_) {
+            let arg_end = if at < end && s[at] == '{' {
+                let close = preview_tex_group_end(s[0..end], at + 1)
+                if close < end { close + 1 } else { end }
+            } else if at < end {
+                let len = std.text.scalar_len(s[at])
+                let take = if len == 0 { 1 } else { len }
+                if at + take <= end { at + take } else { end }
+            } else {
+                end
+            }
+            let accented = preview_tex_to_text(std.text.from_utf8_lossy(s[start..arg_end]))
+            preview_latex_text(mut p, accented, f, link, start)
+            at = arg_end
+        }
+        return
+    }
+    at += 1
+    let name_start = at
+    while at < end && preview_is_alpha(s[at]) { at += 1 }
+    let name = std.text.from_utf8_lossy(s[name_start..at])
+    let starred = at < end && s[at] == '*'
+    if starred && name != "verb" { at += 1 }
+    preview_latex_command(mut p, name, s, mut at, end, mut f, link, depth, start)
+}
+
+/// Renders the group at `at` (if present) with `flags` and `link`.
+priv fn preview_latex_arg(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, flags: PreviewFlags, link: str, depth: u64) {
+    let i = at
+    preview_latex_skip_spaces(s, mut i, end)
+    if i >= end || s[i] != '{' { return }
+    at = i + 1
+    if depth >= PREVIEW_LATEX_MAX_DEPTH {
+        let close = preview_tex_group_end(s[0..end], at)
+        at = if close < end { close + 1 } else { end }
+        return
+    }
+    preview_latex_run(mut p, s, mut at, end, flags, link, depth + 1, true)
+}
+
+priv fn preview_latex_command(mut p: PreviewLatex, name: str, s: [u8], mut at: u64, end: u64, mut f: PreviewFlags, link: str, depth: u64, start: u64) {
+    let level = preview_latex_section_level(name)
+    if level > 0 {
+        let _ = preview_latex_optional(s, mut at, end)
+        if p.preamble {
+            let _ = preview_latex_group(s, mut at, end)
+            return
+        }
+        preview_latex_open(mut p, .Heading { level }, start)
+        preview_latex_arg(mut p, s, mut at, end, PreviewFlags {}, "", depth)
+        preview_latex_close(mut p, at)
+        return
+    }
+    let skip = preview_latex_skip_count(name)
+    if skip > 0 {
+        preview_latex_skip_args(s, mut at, end, skip)
+        return
+    }
+    match name {
+        "begin" => preview_latex_begin(mut p, s, mut at, end, mut f, link, depth, start),
+        "end" => preview_latex_end(mut p, s, mut at, end, start),
+        "item" => preview_latex_item(mut p, s, mut at, end, f, link, depth, start),
+        "bibitem" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            let _ = preview_latex_group(s, mut at, end)
+            preview_latex_item(mut p, s, mut at, end, f, link, depth, start)
+        }
+        "title" | "author" | "date" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            let g = preview_latex_group(s, mut at, end)
+            if name == "title" { p.title = g } else if name == "author" { p.author = g } else { p.date = g }
+        }
+        "maketitle" => preview_latex_maketitle(mut p, s, end, depth, start),
+        "textbf" => preview_latex_arg(mut p, s, mut at, end, PreviewFlags { bold: true, ..f }, link, depth),
+        "textit" | "textsl" => preview_latex_arg(mut p, s, mut at, end, PreviewFlags { italic: true, ..f }, link, depth),
+        "emph" => preview_latex_arg(mut p, s, mut at, end, PreviewFlags { italic: !f.italic, ..f }, link, depth),
+        "texttt" | "path" => preview_latex_arg(mut p, s, mut at, end, PreviewFlags { code: true, ..f }, link, depth),
+        "sout" | "st" | "xout" => preview_latex_arg(mut p, s, mut at, end, PreviewFlags { strike: true, ..f }, link, depth),
+        "underline" | "uline" | "textsc" | "textrm" | "textsf" | "textup" | "textnormal" | "textmd" | "mbox"
+            | "text" | "hbox" | "makebox" | "fbox" | "framebox" | "ensuremath" | "centerline" | "MakeUppercase"
+            | "MakeLowercase" | "textsuperscript" | "textsubscript" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            preview_latex_arg(mut p, s, mut at, end, f, link, depth)
+        }
+        "bf" | "bfseries" => f.bold = true,
+        "it" | "itshape" | "sl" | "slshape" => f.italic = true,
+        "em" => f.italic = !f.italic,
+        "tt" | "ttfamily" => f.code = true,
+        "rm" | "rmfamily" | "normalfont" | "upshape" | "mdseries" | "sffamily" | "sf" => f = PreviewFlags {},
+        "verb" => preview_latex_verb(mut p, s, mut at, end, f, link, start),
+        "cite" | "citep" | "citet" | "parencite" | "autocite" | "textcite" | "citeauthor" | "citeyear"
+            | "footcite" | "Cite" | "Citep" | "Citet" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            let _ = preview_latex_optional(s, mut at, end)
+            if preview_latex_group(s, mut at, end) is .Some((a, b)) {
+                let keys = std.text.from_utf8_lossy(s[a..b]).split(",")
+                let shown: str = "["
+                for i in 0..keys.len() {
+                    if i > 0 { shown.push(", ") }
+                    shown.push(keys[i].trim())
+                }
+                shown.push("]")
+                preview_latex_text(mut p, shown, f, link, start)
+            }
+        }
+        "ref" | "autoref" | "cref" | "Cref" | "pageref" | "nameref" | "vref" | "eqref" => {
+            if preview_latex_group(s, mut at, end) is .Some((a, b)) {
+                let key = std.text.from_utf8_lossy(s[a..b]).trim()
+                let shown = if name == "eqref" { "($key)" } else { "[$key]" }
+                preview_latex_text(mut p, shown, f, link, start)
+            }
+        }
+        "footnote" | "footnotetext" | "marginpar" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            preview_latex_text(mut p, b" [", f, link, start)
+            preview_latex_arg(mut p, s, mut at, end, PreviewFlags { italic: true, ..f }, link, depth)
+            preview_latex_text(mut p, b"]", f, link, start)
+        }
+        "url" | "nolinkurl" => {
+            if preview_latex_group(s, mut at, end) is .Some((a, b)) {
+                let url = std.text.from_utf8_lossy(s[a..b]).trim()
+                preview_latex_text(mut p, url, f, url, start)
+            }
+        }
+        "href" => {
+            if preview_latex_group(s, mut at, end) is .Some((a, b)) {
+                let url = std.text.from_utf8_lossy(s[a..b]).trim()
+                preview_latex_arg(mut p, s, mut at, end, f, url, depth)
+            }
+        }
+        "textcolor" | "colorbox" | "foreignlanguage" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            let _ = preview_latex_group(s, mut at, end)
+            preview_latex_arg(mut p, s, mut at, end, f, link, depth)
+        }
+        "multicolumn" | "multirow" => {
+            let _ = preview_latex_group(s, mut at, end)
+            let _ = preview_latex_optional(s, mut at, end)
+            let _ = preview_latex_group(s, mut at, end)
+            preview_latex_arg(mut p, s, mut at, end, f, link, depth)
+        }
+        "includegraphics" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            if preview_latex_group(s, mut at, end) is .Some((a, b)) && !p.preamble {
+                let src = std.text.from_utf8_lossy(s[a..b]).trim()
+                preview_latex_close(mut p, start)
+                preview_note_image(mut p.doc, src)
+                let _ = preview_latex_block(mut p, .Image { src, alt: "" }, start)
+            }
+        }
+        "caption" => {
+            let _ = preview_latex_optional(s, mut at, end)
+            if p.preamble {
+                let _ = preview_latex_group(s, mut at, end)
+                return
+            }
+            preview_latex_open(mut p, .Paragraph, start)
+            preview_latex_arg(mut p, s, mut at, end, PreviewFlags { italic: true }, link, depth)
+            preview_latex_close(mut p, at)
+        }
+        "par" => preview_latex_close(mut p, start),
+        "newline" | "linebreak" | "cr" => preview_latex_text(mut p, b"\n", f, link, start),
+        "and" => {
+            let n = p.buf.len()
+            if n > 0 && p.buf.view_of()[n - 1] == ' ' { p.buf.truncate(n - 1) }
+            preview_latex_text(mut p, b", ", f, link, start)
+        }
+        "hline" | "toprule" | "midrule" | "bottomrule" | "centering" | "noindent" | "indent" | "small"
+            | "large" | "Large" | "LARGE" | "huge" | "Huge" | "normalsize" | "footnotesize" | "scriptsize"
+            | "tiny" | "clearpage" | "newpage" | "cleardoublepage" | "tableofcontents" | "listoffigures"
+            | "listoftables" | "bigskip" | "medskip" | "smallskip" | "hfill" | "vfill" | "protect"
+            | "appendix" | "raggedright" | "raggedleft" | "frontmatter" | "mainmatter" | "backmatter"
+            | "today" | "printbibliography" | "selectfont" | "makeatother" | "relax" | "null" => {}
+        _ => {
+            if preview_tex_symbol(name) is .Some(sym) {
+                preview_latex_text(mut p, sym, f, link, start)
+            }
+        }
+    }
+}
+
+priv fn preview_latex_verb(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, f: PreviewFlags, link: str, start: u64) {
+    if at < end && s[at] == '*' { at += 1 }
+    if at >= end { return }
+    let delim = s[at]
+    let close = std.bytes.find_byte(s, at + 1, end, delim)
+    preview_latex_text(mut p, s[at + 1..close], PreviewFlags { code: true, ..f }, link, start)
+    at = if close < end { close + 1 } else { end }
+}
+
+priv fn preview_latex_item(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, f: PreviewFlags, link: str, depth: u64, start: u64) {
+    if p.preamble { return }
+    let label = preview_latex_optional(s, mut at, end)
+    if p.lists.is_empty() { p.lists.push(PreviewLatexList { kind: .Bullet }) }
+    let top = p.lists.len() - 1
+    p.lists[top].count += 1
+    let marker = match p.lists[top].kind {
+        .Numbered => PreviewMarker.Ordered { number: p.lists[top].count },
+        .Bullet | .Labeled => PreviewMarker.Bullet,
+    }
+    preview_latex_open(mut p, .Item { marker }, start)
+    if label is .Some((a, b)) {
+        let la = a
+        preview_latex_run(mut p, s, mut la, b, PreviewFlags { bold: true, ..f }, link, depth + 1, false)
+        preview_latex_flush(mut p)
+        preview_latex_text(mut p, b" ", f, link, start)
+    }
+}
+
+/// Renders the recorded title, author and date once; they are cleared first so a `\maketitle`
+/// inside the title itself cannot recurse.
+priv fn preview_latex_maketitle(mut p: PreviewLatex, s: [u8], end: u64, depth: u64, start: u64) {
+    if p.preamble { return }
+    let title = std.mem.replace(mut p.title, .None)
+    let author = std.mem.replace(mut p.author, .None)
+    let date = std.mem.replace(mut p.date, .None)
+    if title is .Some((a, b)) {
+        preview_latex_open(mut p, .Heading { level: 1 }, start)
+        p.title_block = p.para
+        let ta = a
+        preview_latex_run(mut p, s, mut ta, b, PreviewFlags {}, "", depth + 1, false)
+        preview_latex_close(mut p, start + 1)
+    }
+    let italic = PreviewFlags { italic: true }
+    if author is .Some((a, b)) {
+        preview_latex_open(mut p, .Paragraph, start)
+        let aa = a
+        preview_latex_run(mut p, s, mut aa, b, italic, "", depth + 1, false)
+        preview_latex_close(mut p, start + 1)
+    }
+    if date is .Some((a, b)) {
+        preview_latex_open(mut p, .Paragraph, start)
+        let da = a
+        preview_latex_run(mut p, s, mut da, b, italic, "", depth + 1, false)
+        preview_latex_close(mut p, start + 1)
+    }
+    let _ = end
+}
+
+priv fn preview_latex_begin(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, mut f: PreviewFlags, link: str, depth: u64, start: u64) {
+    let .Some((ea, eb)) = preview_latex_group(s, mut at, end) else { return }
+    let env = s[ea..eb]
+    if p.preamble || env.eq(b"document") { return }
+    let base = preview_latex_env_base(env)
+    if base.eq(b"itemize") || base.eq(b"enumerate") || base.eq(b"description") || base.eq(b"thebibliography") {
+        preview_latex_close(mut p, start)
+        preview_latex_skip_args(s, mut at, end, if base.eq(b"thebibliography") { 1 } else { 0 })
+        let kind = if base.eq(b"itemize") {
+            PreviewLatexListKind.Bullet
+        } else if base.eq(b"description") {
+            PreviewLatexListKind.Labeled
+        } else {
+            PreviewLatexListKind.Numbered
+        }
+        if base.eq(b"thebibliography") {
+            preview_latex_open(mut p, .Heading { level: 3 }, start)
+            preview_latex_text(mut p, b"References", PreviewFlags {}, "", start)
+            preview_latex_close(mut p, start)
+        }
+        p.lists.push(PreviewLatexList { kind })
+        return
+    }
+    if preview_latex_is_math_env(env) {
+        if base.eq(b"alignat") { let _ = preview_latex_group(s, mut at, end) }
+        let close = preview_latex_env_end(s, at, end, env)
+        preview_latex_math_block(mut p, s[at..close], start)
+        at = preview_latex_after_env(close, end, env)
+        return
+    }
+    if base.eq(b"verbatim") || base.eq(b"Verbatim") || base.eq(b"lstlisting") || base.eq(b"minted") || base.eq(b"comment") {
+        let lang: str = ""
+        if preview_latex_optional(s, mut at, end) is .Some((oa, ob)) {
+            let opts = s[oa..ob]
+            let k = std.bytes.find(opts, 0, opts.len(), b"language=")
+            if k < opts.len() {
+                let stop = std.bytes.find_byte(opts, k + 9, opts.len(), ',')
+                lang = std.text.from_utf8_lossy(opts[k + 9..stop]).trim()
+            }
+        }
+        if base.eq(b"minted") {
+            if preview_latex_group(s, mut at, end) is .Some((la, lb)) { lang = std.text.from_utf8_lossy(s[la..lb]).trim() }
+        }
+        let close = preview_latex_env_end(s, at, end, env)
+        let body_start = if at < close && s[at] == '\n' { at + 1 } else if at + 1 < close && s[at] == '\r' && s[at + 1] == '\n' { at + 2 } else { at }
+        let body_end = close
+        while body_end > body_start && (s[body_end - 1] == ' ' || s[body_end - 1] == '\t') { body_end -= 1 }
+        if body_end > body_start && s[body_end - 1] == '\n' { body_end -= 1 }
+        if body_end > body_start && s[body_end - 1] == '\r' { body_end -= 1 }
+        if !base.eq(b"comment") {
+            preview_latex_close(mut p, start)
+            let text = std.text.from_utf8_lossy(s[body_start..(if body_end > body_start { body_end } else { body_start })])
+            let _ = preview_latex_block(mut p, .Code { lang, text }, start)
+        }
+        at = preview_latex_after_env(close, end, env)
+        return
+    }
+    if base.eq(b"quote") || base.eq(b"quotation") || base.eq(b"verse") {
+        preview_latex_close(mut p, start)
+        p.quote += 1
+        return
+    }
+    if base.eq(b"abstract") {
+        preview_latex_close(mut p, start)
+        p.quote += 1
+        preview_latex_open(mut p, .Paragraph, start)
+        preview_latex_text(mut p, b"Abstract", PreviewFlags { bold: true }, "", start)
+        preview_latex_close(mut p, start)
+        return
+    }
+    if base.eq(b"tabular") || base.eq(b"tabularx") || base.eq(b"longtable") || base.eq(b"array") || base.eq(b"tabulary") {
+        preview_latex_close(mut p, start)
+        if !base.eq(b"tabular") || env.len() != base.len() { let _ = preview_latex_group(s, mut at, end) }
+        let _ = preview_latex_optional(s, mut at, end)
+        let spec = preview_latex_group(s, mut at, end)
+        let close = preview_latex_env_end(s, at, end, env)
+        preview_latex_table(mut p, s, spec, at, close, depth, start)
+        at = preview_latex_after_env(close, end, env)
+        return
+    }
+    if preview_latex_is_theorem(env) {
+        preview_latex_close(mut p, start)
+        let title = std.bytes.Bytes.with_capacity(base.len())
+        for i in 0..base.len() {
+            let b = base[i]
+            title.push_byte(if i == 0 && b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        let shown = std.bytes.Bytes.into_str_lossy(move title)
+        preview_latex_open(mut p, .Paragraph, start)
+        let style = if base.eq(b"proof") { PreviewFlags { italic: true } } else { PreviewFlags { bold: true } }
+        preview_latex_text(mut p, shown, style, "", start)
+        if preview_latex_optional(s, mut at, end) is .Some((oa, ob)) {
+            preview_latex_text(mut p, b" (", style, "", start)
+            let oa2 = oa
+            preview_latex_run(mut p, s, mut oa2, ob, style, "", depth + 1, false)
+            preview_latex_text(mut p, b")", style, "", start)
+        }
+        preview_latex_text(mut p, b". ", style, "", start)
+        return
+    }
+    if base.eq(b"minipage") || base.eq(b"wrapfigure") || base.eq(b"subfigure") {
+        preview_latex_close(mut p, start)
+        preview_latex_skip_args(s, mut at, end, if base.eq(b"wrapfigure") { 2 } else { 1 })
+        return
+    }
+    if base.eq(b"figure") || base.eq(b"table") || base.eq(b"center") || base.eq(b"flushleft") || base.eq(b"flushright") {
+        preview_latex_close(mut p, start)
+        let _ = preview_latex_optional(s, mut at, end)
+        return
+    }
+    let _ = f
+    let _ = link
+}
+
+priv fn preview_latex_end(mut p: PreviewLatex, s: [u8], mut at: u64, end: u64, start: u64) {
+    let .Some((ea, eb)) = preview_latex_group(s, mut at, end) else { return }
+    if p.preamble { return }
+    let env = s[ea..eb]
+    let base = preview_latex_env_base(env)
+    if env.eq(b"document") {
+        preview_latex_close(mut p, start)
+        p.stop = true
+        return
+    }
+    if base.eq(b"itemize") || base.eq(b"enumerate") || base.eq(b"description") || base.eq(b"thebibliography") {
+        preview_latex_close(mut p, start)
+        let n = p.lists.len()
+        if n > 0 { p.lists.truncate(n - 1) }
+        return
+    }
+    if base.eq(b"quote") || base.eq(b"quotation") || base.eq(b"verse") || base.eq(b"abstract") {
+        preview_latex_close(mut p, start)
+        if p.quote > 0 { p.quote -= 1 }
+        return
+    }
+    if preview_latex_is_theorem(env) || base.eq(b"figure") || base.eq(b"table") || base.eq(b"center")
+        || base.eq(b"minipage") || base.eq(b"wrapfigure") || base.eq(b"subfigure") || base.eq(b"flushleft")
+        || base.eq(b"flushright") {
+        preview_latex_close(mut p, start)
+    }
+}
+
+/// Builds a table from `tabular` content `s[from..to]` with column spec `spec`.
+priv fn preview_latex_table(mut p: PreviewLatex, s: [u8], spec: Option<(u64, u64)>, from: u64, to: u64, depth: u64, start: u64) {
+    let aligns: Vec<PreviewAlign> = []
+    if spec is .Some((a, b)) { preview_latex_aligns(s, a, b, mut aligns) }
+    // Collect cell offsets row by row.
+    let rows: Vec<Vec<(u64, u64)>> = []
+    let row: Vec<(u64, u64)> = []
+    let cell_start = from
+    let level: u64 = 0
+    let i = from
+    while i < to {
+        let c = s[i]
+        if c == '{' {
+            level += 1
+            i += 1
+        } else if c == '}' {
+            if level > 0 { level -= 1 }
+            i += 1
+        } else if c == '%' {
+            let nl = std.bytes.find_byte(s, i, to, '\n')
+            i = if nl < to { nl + 1 } else { to }
+        } else if c == '\\' && i + 1 < to && s[i + 1] == '\\' && level == 0 {
+            row.push((cell_start, i))
+            rows.push(std.mem.take(mut row))
+            i += 2
+            let _ = preview_latex_optional(s, mut i, to)
+            cell_start = i
+        } else if c == '\\' {
+            i += 2
+        } else if c == '&' && level == 0 {
+            row.push((cell_start, i))
+            i += 1
+            cell_start = i
+        } else {
+            i += 1
+        }
+    }
+    row.push((cell_start, to))
+    rows.push(row)
+    let columns = aligns.len()
+    for r in rows {
+        if r.len() > columns { columns = r.len() }
+    }
+    if columns > PREVIEW_TABLE_MAX_COLUMNS { columns = PREVIEW_TABLE_MAX_COLUMNS }
+    if aligns.len() > columns { aligns.truncate(columns) }
+    if columns == 0 { return }
+    if aligns.len() < columns {
+        aligns.reserve(columns - aligns.len())
+        while aligns.len() < columns { aligns.push(.Default) }
+    }
+    let table = PreviewTable { columns, aligns }
+    let saved_from = p.from
+    p.in_cell = true
+    for r in rows {
+        if table.cells.len() + columns > PREVIEW_TABLE_MAX_CELLS { break }
+        if preview_latex_row_blank(s, r) { continue }
+        for k in 0..columns {
+            let cell_from = p.doc.inlines.len()
+            if k < r.len() {
+                let (a, b) = r[k]
+                let ca = a
+                p.from = cell_from
+                preview_latex_strip_rules(s, mut ca, b)
+                preview_latex_run(mut p, s, mut ca, b, PreviewFlags {}, "", depth + 1, false)
+                preview_latex_flush(mut p)
+                preview_latex_trim_tail(mut p)
+                preview_latex_trim_head(mut p, cell_from)
+            }
+            table.cells.push(PreviewRange { start: cell_from, end: p.doc.inlines.len() })
+        }
+    }
+    p.in_cell = false
+    p.from = saved_from
+    if table.cells.is_empty() { return }
+    let ix = p.doc.tables.len()
+    p.doc.tables.push(table)
+    let _ = preview_latex_block(mut p, .Table { table: ix }, start)
+}
+
+/// Trims leading whitespace from the first run since `from`.
+priv fn preview_latex_trim_head(mut p: PreviewLatex, from: u64) {
+    if p.doc.inlines.len() > from {
+        let t = p.doc.inlines[from].text.trim_start()
+        p.doc.inlines[from].text = t
+    }
+}
+
+/// True when every cell of `row` holds only whitespace and rule commands.
+priv fn preview_latex_row_blank(s: [u8], row: Vec<(u64, u64)>) -> bool {
+    for cell in row {
+        let (a, b) = cell
+        let i = a
+        preview_latex_strip_rules(s, mut i, b)
+        if !preview_is_blank(s[i..(if b > i { b } else { i })]) { return false }
+    }
+    true
+}
+
+/// Skips leading whitespace and `\hline`-style rule commands.
+priv fn preview_latex_strip_rules(s: [u8], mut at: u64, end: u64) {
+    loop {
+        preview_latex_skip_spaces(s, mut at, end)
+        if at >= end || s[at] != '\\' { return }
+        let j = at + 1
+        while j < end && preview_is_alpha(s[j]) { j += 1 }
+        let name = s[at + 1..j]
+        if !(name.eq(b"hline") || name.eq(b"toprule") || name.eq(b"midrule") || name.eq(b"bottomrule")
+            || name.eq(b"cline") || name.eq(b"cmidrule") || name.eq(b"hhline") || name.eq(b"addlinespace")) {
+            return
+        }
+        at = j
+        if at < end && s[at] == '(' {
+            let close = std.bytes.find_byte(s, at, end, ')')
+            at = if close < end { close + 1 } else { end }
+        }
+        let _ = preview_latex_optional(s, mut at, end)
+        if !name.eq(b"hline") && !name.eq(b"toprule") && !name.eq(b"midrule") && !name.eq(b"bottomrule") {
+            let _ = preview_latex_group(s, mut at, end)
+        }
+    }
+}
+
+/// Column alignments from a `tabular` spec such as `|l|c|r|` or `p{3cm}X`.
+priv fn preview_latex_aligns(s: [u8], from: u64, to: u64, mut out: Vec<PreviewAlign>) {
+    let i = from
+    while i < to {
+        let c = s[i]
+        i += 1
+        if c == 'l' {
+            out.push(.Left)
+        } else if c == 'c' {
+            out.push(.Center)
+        } else if c == 'r' {
+            out.push(.Right)
+        } else if c == 'p' || c == 'm' || c == 'b' || c == 'X' || c == 'L' || c == 'C' || c == 'R' {
+            out.push(if c == 'C' { PreviewAlign.Center } else if c == 'R' { PreviewAlign.Right } else { PreviewAlign.Left })
+            let _ = preview_latex_group(s, mut i, to)
+        } else if c == '@' || c == '>' || c == '<' || c == '!' {
+            let _ = preview_latex_group(s, mut i, to)
+        } else if c == '*' {
+            let _ = preview_latex_group(s, mut i, to)
+            let _ = preview_latex_group(s, mut i, to)
+        }
+    }
+}

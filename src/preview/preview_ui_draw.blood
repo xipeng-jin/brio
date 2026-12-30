@@ -1,0 +1,1489 @@
+/// Layout and drawing for preview tabs.
+///
+/// Layout turns a `PreviewDoc` into a `PreviewUiLayout`: rich text wrapped into lines of styled
+/// segments, highlighted code lines and sized table columns, plus one list item per block (long
+/// code blocks and tables split into several items) with its height. `preview_ui.blood` runs it
+/// from `on`/tick and the window host whenever the document, the page width or the measured word
+/// widths change. The draw functions below only emit the items a `ui.VList` shows.
+namespace brio
+
+/// Widest page; wider panes center it.
+priv const PREVIEW_UI_PAGE_MAX_W: f32 = 820.0
+/// Narrowest page before lines would only hold a word or two.
+priv const PREVIEW_UI_PAGE_MIN_W: f32 = 240.0
+priv const PREVIEW_UI_OUTLINE_W: f32 = 220.0
+/// Space beside the page.
+priv const PREVIEW_UI_PAD_X: f32 = 40.0
+/// Space above the first block and below the last.
+priv const PREVIEW_UI_PAD_TOP: f32 = 28.0
+priv const PREVIEW_UI_PAD_BOTTOM: f32 = 72.0
+/// The tab's toolbar row.
+priv const PREVIEW_UI_BAR_H: f32 = 36.0
+priv const PREVIEW_UI_BODY_PT: f32 = 14.5
+priv const PREVIEW_UI_CODE_PT: f32 = 13.0
+priv const PREVIEW_UI_CODE_LH: f32 = 20.0
+/// Code block header (language label and copy button).
+priv const PREVIEW_UI_CODE_HEAD_H: f32 = 32.0
+priv const PREVIEW_UI_CODE_PAD_X: f32 = 16.0
+priv const PREVIEW_UI_CODE_PAD_BOTTOM: f32 = 14.0
+/// Lines per list item of a long code block, and rows per item of a long table.
+priv const PREVIEW_UI_CODE_CHUNK: u64 = 40
+priv const PREVIEW_UI_TABLE_CHUNK: u64 = 24
+/// Lines of one code block shown at most (the rest is summarized).
+priv const PREVIEW_UI_CODE_MAX_LINES: u64 = 20_000
+priv const PREVIEW_UI_INDENT: f32 = 24.0
+/// One quote level: a 3 pt bar and the gap after it.
+priv const PREVIEW_UI_QUOTE_W: f32 = 17.0
+priv const PREVIEW_UI_CELL_PAD_X: f32 = 12.0
+priv const PREVIEW_UI_CELL_PAD_Y: f32 = 6.0
+/// Height of a media block (image, diagram) until its size is known.
+priv const PREVIEW_UI_MEDIA_H: f32 = 52.0
+priv const PREVIEW_UI_MATH_LH: f32 = 28.0
+priv const PREVIEW_UI_HTML_LH: f32 = 18.0
+priv const PREVIEW_UI_PDF_LINES: u64 = 400
+
+// ---- text runs ------------------------------------------------------------------------------------
+
+/// The color role of a text run, resolved against the theme when drawn (layouts survive theme
+/// switches).
+@derive(Copy, Eq)
+pub enum PreviewUiInk { Text, Muted, Dim, Accent }
+
+/// The look of one text run.
+@derive(Copy, Eq)
+pub struct PreviewUiStyle {
+    pub face: u8
+    pub size: f32
+    pub ink: PreviewUiInk = .Text
+    pub code: bool = false
+    pub strike: bool = false
+    pub link: bool = false
+}
+
+/// One word of a paragraph: `core` without its trailing `spaces`, in style `style` (an index
+/// into the paragraph's style table), `width` points wide.
+pub struct PreviewUiPiece {
+    pub core: str
+    pub spaces: u64 = 0
+    pub style: u64
+    pub width: f32 = 0.0
+}
+
+/// A same-style stretch of one laid-out line.
+pub struct PreviewUiSeg {
+    pub line: u64
+    pub style: u64
+    pub text: str
+    pub width: f32
+}
+
+pub fn preview_ui_ink(t: Theme, ink: PreviewUiInk) -> ui.Color {
+    match ink {
+        .Text => t.editor_foreground
+        .Muted => t.text_muted
+        .Dim => t.text_dim
+        .Accent => t.accent
+    }
+}
+
+priv fn preview_ui_is_gap(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\t' || b == '\r'
+}
+
+/// Splits `text` into words appended to `out`. Leading whitespace extends the previous word's
+/// trailing spaces when it has the same style, else it becomes a word of its own with an empty
+/// `core`; runs of whitespace collapse to one space unless `keep` (code spans).
+pub fn preview_ui_split_words(text: str, style: u64, keep: bool, mut out: Vec<PreviewUiPiece>) {
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    let lead: u64 = 0
+    while i < n && preview_ui_is_gap(b[i]) {
+        lead += 1
+        i += 1
+    }
+    if lead > 0 && out.len() > 0 {
+        let k = out.len() - 1
+        if out[k].style == style {
+            out[k].spaces = if keep { out[k].spaces + lead } else { 1 }
+        } else {
+            out.push(PreviewUiPiece { core: "", spaces: if keep { lead } else { 1 }, style })
+        }
+    }
+    while i < n {
+        let s = i
+        while i < n && !preview_ui_is_gap(b[i]) { i += 1 }
+        let e = i
+        let sp: u64 = 0
+        while i < n && preview_ui_is_gap(b[i]) {
+            sp += 1
+            i += 1
+        }
+        let spaces = if keep || sp == 0 { sp } else { 1 }
+        out.push(PreviewUiPiece { core: std.text.from_utf8_lossy(b[s..e]), spaces, style })
+    }
+}
+
+/// Cuts `word` (`word_w` points wide) into slices of at most about `width` points, at character
+/// boundaries.
+pub fn preview_ui_cut(word: str, word_w: f32, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = word.len()
+    if n == 0 || !(word_w > width) || !(width > 0.0) {
+        out.push(word.clone())
+        return out
+    }
+    let per = std.num.max<u64>((n.to_f32() * width / word_w).floor().to_u64(), 1)
+    let a: u64 = 0
+    while a < n {
+        let z = if a + per >= n { n } else { word.floor_char_boundary(a + per) }
+        if z <= a {
+            // A character wider than the slice: take it whole.
+            let e = a + 1
+            let z2 = loop (k: u64 = e) {
+                if k >= n || word.is_char_boundary(k) { break k }
+                continue(k + 1)
+            }
+            out.push(word[a..z2].clone())
+            a = z2
+        } else {
+            out.push(word[a..z].clone())
+            a = z
+        }
+    }
+    out
+}
+
+/// Greedy line packing: words go on the current line while they fit in `width`; a line breaks
+/// only after a word followed by a space. A word wider than the whole line is cut into slices.
+/// `space_w[style]` is one space's width. Adjacent words of one style on a line merge into one
+/// segment; trailing spaces at line ends are dropped.
+pub fn preview_ui_pack(pieces: [PreviewUiPiece], space_w: [f32], width: f32) -> Vec<PreviewUiSeg> {
+    let segs: Vec<PreviewUiSeg> = []
+    let line: u64 = 0
+    let x: f32 = 0.0
+    let prev_spaces: u64 = 0
+    let prev_sw: f32 = 0.0
+    for p in pieces {
+        let one = if p.style < space_w.len() { space_w[p.style] } else { 0.0 }
+        let sw = p.spaces.to_f32() * one
+        if segs.len() > 0 && prev_spaces > 0 && x + p.width > width {
+            let k = segs.len() - 1
+            segs[k].text = segs[k].text.trim_end()
+            segs[k].width -= prev_sw
+            line += 1
+            x = 0.0
+        }
+        if x == 0.0 && p.width > width && p.core.len() > 1 {
+            let parts = preview_ui_cut(p.core, p.width, width)
+            let n = p.core.len().to_f32()
+            for k in 0..parts.len() {
+                if k > 0 { line += 1 }
+                let w = p.width * parts[k].len().to_f32() / n
+                segs.push(PreviewUiSeg { line, style: p.style, text: parts[k].clone(), width: w })
+                x = w
+            }
+            if p.spaces > 0 {
+                let k = segs.len() - 1
+                segs[k].text.push(std.text.repeat(" ", p.spaces))
+                segs[k].width += sw
+            }
+            x += sw
+            prev_spaces = p.spaces
+            prev_sw = sw
+            continue
+        }
+        let text = p.core.clone()
+        if p.spaces > 0 { text.push(std.text.repeat(" ", p.spaces)) }
+        let last = segs.len()
+        if last > 0 && segs[last - 1].line == line && segs[last - 1].style == p.style {
+            segs[last - 1].text.push(text)
+            segs[last - 1].width += p.width + sw
+        } else {
+            segs.push(PreviewUiSeg { line, style: p.style, text, width: p.width + sw })
+        }
+        x += p.width + sw
+        prev_spaces = p.spaces
+        prev_sw = sw
+    }
+    if segs.len() > 0 && prev_spaces > 0 {
+        let k = segs.len() - 1
+        segs[k].text = segs[k].text.trim_end()
+        segs[k].width -= prev_sw
+    }
+    segs
+}
+
+// ---- styles ---------------------------------------------------------------------------------------
+
+priv fn preview_ui_body() -> PreviewUiStyle {
+    PreviewUiStyle { face: FACE_UI, size: PREVIEW_UI_BODY_PT }
+}
+
+/// Heading sizes 26/21/17/15 for levels 1-4; levels 5 and 6 stay at body size (6 muted).
+priv fn preview_ui_heading(level: u64) -> PreviewUiStyle {
+    let size: f32 = match level {
+        1 => 26.0
+        2 => 21.0
+        3 => 17.0
+        4 => 15.0
+        _ => PREVIEW_UI_BODY_PT
+    }
+    PreviewUiStyle { face: FACE_UI_SEMIBOLD, size, ink: if level >= 6 { .Muted } else { .Text } }
+}
+
+/// Line height of text whose base size is `size`: roomy for body text, tighter for headings.
+pub fn preview_ui_line_h(size: f32) -> f32 {
+    if size > PREVIEW_UI_BODY_PT { (size * 1.3).round() } else { (size * 1.6).round() }
+}
+
+/// The look of run `r` inside text styled `base`.
+pub fn preview_ui_run_style(base: PreviewUiStyle, r: PreviewInline) -> PreviewUiStyle {
+    let s = base
+    if r.bold { s.face = if base.face == FACE_UI_SEMIBOLD || base.face == FACE_UI_BOLD { FACE_UI_BOLD } else { FACE_UI_SEMIBOLD } }
+    if r.italic && !r.bold && base.face == FACE_UI { s.face = FACE_UI_ITALIC }
+    if r.math && !r.bold { s.face = FACE_UI_ITALIC }
+    if r.code {
+        s.face = FACE_CODE
+        s.size = (base.size * 0.88).round()
+        s.code = true
+    }
+    if !r.link.is_empty() {
+        s.ink = .Accent
+        s.link = true
+    }
+    if r.strike {
+        s.strike = true
+        s.ink = .Muted
+    }
+    if !r.image.is_empty() { s.ink = .Muted }
+    s
+}
+
+priv fn preview_ui_is_code_face(face: u8) -> bool {
+    face == FACE_CODE || face == FACE_CODE_BOLD || face == FACE_CODE_ITALIC
+}
+
+priv fn preview_ui_font(s: PreviewUiStyle) -> ui.Font { ui.Font.sized(s.size, s.face) }
+
+// ---- word widths ----------------------------------------------------------------------------------
+
+/// Measured word widths of one face at one size.
+pub struct PreviewUiFontWidths {
+    pub face: u8
+    pub size: f32
+    pub words: Map<str, f32> = Map.new()
+}
+
+/// Word widths the window host measured (`preview_ui_measure`), kept across documents so a
+/// re-layout after an edit only measures new words. Code-face text needs no measuring: its width
+/// is its cell count times `cell_per_pt * size`.
+pub struct PreviewUiMetrics {
+    pub fonts: Vec<PreviewUiFontWidths> = []
+    /// Code-face advance per point of font size (`App.cell_w / App.font_size()`).
+    pub cell_per_pt: f32 = 0.6
+    /// Words stored across all fonts.
+    pub count: u64 = 0
+}
+
+priv fn PreviewUiMetrics.font_ix(m: PreviewUiMetrics, face: u8, size: f32) -> Option<u64> {
+    for i in 0..m.fonts.len() {
+        if m.fonts[i].face == face && m.fonts[i].size == size { return .Some(i) }
+    }
+    .None
+}
+
+/// The width of `text` in style `s`, or `.None` when it was never measured.
+pub fn PreviewUiMetrics.width(m: PreviewUiMetrics, s: PreviewUiStyle, text: str) -> Option<f32> {
+    if text.is_empty() { return .Some(0.0) }
+    if preview_ui_is_code_face(s.face) {
+        return .Some(ui.tokens.str_width_with(text, .Unicode).to_f32() * m.cell_per_pt * s.size)
+    }
+    let .Some(i) = m.font_ix(s.face, s.size) else { return .None }
+    m.fonts[i].words.lookup(text)
+}
+
+/// Records the measured width `w` of `text` in style `s`.
+pub fn PreviewUiMetrics.insert(mut m: PreviewUiMetrics, s: PreviewUiStyle, text: str, w: f32) {
+    let i = match m.font_ix(s.face, s.size) {
+        .Some(i) => i
+        .None => {
+            m.fonts.push(PreviewUiFontWidths { face: s.face, size: s.size })
+            m.fonts.len() - 1
+        }
+    }
+    if !m.fonts[i].words.contains(text) { m.count += 1 }
+    m.fonts[i].words.insert(text.clone(), w)
+}
+
+/// A rough width of `text` in a proportional UI face, used until the host measured it.
+pub fn preview_ui_estimate(s: PreviewUiStyle, text: str) -> f32 {
+    let em: f32 = 0.0
+    for b in std.bytes.of_str(text) {
+        if b < 0x80 {
+            em += if b == ' ' {
+                0.27
+            } else if b == 'i' || b == 'l' || b == 'j' || b == 't' || b == 'f' || b == 'r' || b == '.' || b == ',' || b == ':' || b == ';' || b == '\'' || b == '!' || b == '|' || b == 'I' {
+                0.29
+            } else if b == 'm' || b == 'w' || b == 'M' || b == 'W' {
+                0.84
+            } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+                0.64
+            } else {
+                0.54
+            }
+        } else if b >= 0xE3 {
+            em += 1.0
+        } else if b >= 0xC0 {
+            em += 0.58
+        }
+    }
+    let heavy = s.face == FACE_UI_SEMIBOLD || s.face == FACE_UI_BOLD
+    em * s.size * (if heavy { 1.05 } else { 1.0 })
+}
+
+// ---- flows ----------------------------------------------------------------------------------------
+
+/// One block's (or table cell's) rich text: its words (prepared once per document) and the lines
+/// they wrapped into at the last packed width.
+pub struct PreviewUiFlow {
+    pub styles: Vec<PreviewUiStyle> = []
+    pub pieces: Vec<PreviewUiPiece> = []
+    /// One space's width per style.
+    pub space_w: Vec<f32> = []
+    pub segs: Vec<PreviewUiSeg> = []
+    pub lines: u64 = 0
+    /// Widest line in points.
+    pub width: f32 = 0.0
+    pub line_h: f32 = 0.0
+    pub align: PreviewAlign = .Default
+}
+
+/// Splits `runs` styled from `base` into words and a style table.
+pub fn preview_ui_flow_prep(runs: [PreviewInline], base: PreviewUiStyle, align: PreviewAlign) -> PreviewUiFlow {
+    let f = PreviewUiFlow { line_h: preview_ui_line_h(base.size), align }
+    for r in runs {
+        let st = preview_ui_run_style(base, r)
+        let si = f.styles.len()
+        for k in 0..f.styles.len() {
+            if f.styles[k] == st {
+                si = k
+                break
+            }
+        }
+        if si == f.styles.len() { f.styles.push(st) }
+        let text = if r.image.is_empty() { r.text.clone() } else if r.text.is_empty() { "[image]" } else { "[${r.text}]" }
+        preview_ui_split_words(text, si, st.code, mut f.pieces)
+    }
+    f
+}
+
+/// Gives `f`'s words their widths from `m` (estimating the ones it lacks) and wraps them at
+/// `width`. Returns the number of estimated widths.
+pub fn preview_ui_flow_pack(mut f: PreviewUiFlow, m: PreviewUiMetrics, width: f32) -> u64 {
+    let missing: u64 = 0
+    f.space_w.clear()
+    for s in f.styles {
+        let w = match m.width(s, " ") {
+            .Some(w) => w
+            .None => {
+                missing += 1
+                preview_ui_estimate(s, " ")
+            }
+        }
+        f.space_w.push(if w > 0.5 { w } else { s.size * 0.28 })
+    }
+    for k in 0..f.pieces.len() {
+        let s = f.styles[f.pieces[k].style]
+        let w = match m.width(s, f.pieces[k].core) {
+            .Some(w) => w
+            .None => {
+                missing += 1
+                preview_ui_estimate(s, f.pieces[k].core)
+            }
+        }
+        // Code spans carry horizontal padding.
+        f.pieces[k].width = if s.code { w + 8.0 } else { w }
+    }
+    f.segs = preview_ui_pack(f.pieces.view_of(), f.space_w.view_of(), width)
+    f.lines = if f.segs.len() == 0 { 0 } else { f.segs[f.segs.len() - 1].line + 1 }
+    f.width = 0.0
+    let line: u64 = 0
+    let x: f32 = 0.0
+    for s in f.segs {
+        if s.line != line {
+            line = s.line
+            x = 0.0
+        }
+        x += s.width
+        if x > f.width { f.width = x }
+    }
+    missing
+}
+
+// ---- code and tables ------------------------------------------------------------------------------
+
+/// A same-tone stretch of one highlighted code line, `w` cells wide from cell `col`.
+pub struct PreviewUiCodeRun {
+    pub text: str
+    pub col: u64
+    pub w: u64
+    pub tone: syntax.Tone
+}
+
+/// A highlighted code block.
+pub struct PreviewUiCode {
+    pub lang: str
+    pub runs: Vec<PreviewUiCodeRun> = []
+    /// Index of each line's first run in `runs`, plus one past the last line.
+    pub starts: Vec<u64> = []
+    pub lines: u64 = 0
+    /// Lines past `PREVIEW_UI_CODE_MAX_LINES` that are not shown.
+    pub hidden: u64 = 0
+}
+
+/// Highlights `text` as `lang`, merging adjacent runs of one tone.
+pub fn preview_ui_code_prep(langs: LangTable, lang: str, text: str) -> PreviewUiCode {
+    let lid = langs.by_name(lang) ?? LangId.plain()
+    let state = langs.start_state(lid)
+    let spans: Vec<syntax.Span> = []
+    let c = PreviewUiCode { lang: lang.clone() }
+    let lines = text.lines()
+    let n = std.num.min<u64>(lines.len(), PREVIEW_UI_CODE_MAX_LINES)
+    for l in 0..n {
+        let first = c.runs.len()
+        c.starts.push(first)
+        let line = lines[l].replace("\t", "    ")
+        langs.highlight_line(lid, mut state, line, mut spans)
+        let lb: [u8] = line
+        if spans.len() == 0 {
+            if lb.len() > 0 { c.runs.push(PreviewUiCodeRun { text: line.clone(), col: 0, w: ui.tokens.str_width_with(line, .Unicode), tone: syntax.Tone.Plain }) }
+            continue
+        }
+        let col: u64 = 0
+        for sp in spans {
+            if sp.start >= lb.len() { break }
+            let e = if sp.end > lb.len() { lb.len() } else { sp.end }
+            if e <= sp.start { continue }
+            let seg = std.text.from_utf8_lossy(lb[sp.start..e])
+            let w = ui.tokens.str_width_with(seg, .Unicode)
+            let k = c.runs.len()
+            let joins = k > first && c.runs[k - 1].col + c.runs[k - 1].w == col
+            if sp.tone == syntax.Tone.Space {
+                // Spaces join the run before them, so same-tone words around them merge.
+                if joins {
+                    c.runs[k - 1].text.push(seg)
+                    c.runs[k - 1].w += w
+                }
+            } else if joins && c.runs[k - 1].tone == sp.tone {
+                c.runs[k - 1].text.push(seg)
+                c.runs[k - 1].w += w
+            } else {
+                c.runs.push(PreviewUiCodeRun { text: seg, col, w, tone: sp.tone })
+            }
+            col += w
+        }
+    }
+    c.starts.push(c.runs.len())
+    c.lines = n
+    c.hidden = lines.len() - n
+    c
+}
+
+/// A table's cells (flows) and the column widths and row heights they were packed into.
+pub struct PreviewUiTable {
+    pub block: u64
+    pub columns: u64 = 0
+    pub rows: u64 = 0
+    /// Flow index of each cell, row-major; row 0 is the header.
+    pub cells: Vec<u64> = []
+    /// Column widths in points, cell padding included.
+    pub widths: Vec<f32> = []
+    pub row_h: Vec<f32> = []
+}
+
+// ---- the document layout --------------------------------------------------------------------------
+
+/// What a list item draws.
+@derive(Copy, Eq)
+pub enum PreviewUiItemKind {
+    /// A heading, paragraph or list item: `PreviewUiLayout.flows[flow]`.
+    Text { flow: u64 }
+    /// Lines `first..end` of `PreviewUiLayout.codes[code]`.
+    Code { code: u64, first: u64, end: u64 }
+    /// Rows `first..end` of `PreviewUiLayout.tables[table]`.
+    Table { table: u64, first: u64, end: u64 }
+    /// Math, a diagram, an image, raw HTML or a rule, drawn from the block itself.
+    Block
+}
+
+/// One row of the virtual list: part or all of document block `block`, with the space above and
+/// below it and its content height (all in points).
+@derive(Copy)
+pub struct PreviewUiItem {
+    pub block: u64
+    pub kind: PreviewUiItemKind
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn PreviewUiItem.total(it: PreviewUiItem) -> f32 { it.top + it.height + it.bottom }
+
+/// A laid-out document.
+pub struct PreviewUiLayout {
+    pub items: Vec<PreviewUiItem> = []
+    pub flows: Vec<PreviewUiFlow> = []
+    pub codes: Vec<PreviewUiCode> = []
+    pub tables: Vec<PreviewUiTable> = []
+    /// Page width the lines were wrapped for (0 before the first pack).
+    pub width: f32 = 0.0
+    /// Code-face advance per point the code widths assumed.
+    pub cell_per_pt: f32 = 0.0
+    /// True when every word width came from the host rather than an estimate.
+    pub exact: bool = false
+}
+
+/// Indent and width of a block's content on a page `page_w` wide.
+@derive(Copy)
+pub struct PreviewUiGeom {
+    pub indent: f32
+    pub quotes: u64
+    /// A list marker column precedes the content.
+    pub marker: bool
+    pub width: f32
+}
+
+pub fn preview_ui_geom(b: PreviewBlock, page_w: f32) -> PreviewUiGeom {
+    let is_item = b.kind is .Item { .. }
+    let levels = if is_item && b.list_depth > 0 { b.list_depth - 1 } else { b.list_depth }
+    let indent = std.num.min<u64>(levels, 8).to_f32() * PREVIEW_UI_INDENT
+    let quotes = std.num.min<u64>(b.quote_depth, 6)
+    let marker_w = if is_item { PREVIEW_UI_INDENT } else { 0.0 }
+    let width = std.num.max<f32>(page_w - quotes.to_f32() * PREVIEW_UI_QUOTE_W - indent - marker_w, 80.0)
+    PreviewUiGeom { indent, quotes, marker: is_item, width }
+}
+
+/// Space above and below a block.
+priv fn preview_ui_block_space(b: PreviewBlock) -> (f32, f32) {
+    let in_list = b.list_depth > 0
+    match b.kind {
+        .Heading { level } => (if level == 1 { 30.0 } else if level == 2 { 26.0 } else { 20.0 }, if level <= 2 { 12.0 } else { 8.0 })
+        .Item { .. } => (0.0, 4.0)
+        .Paragraph => (0.0, if in_list { 6.0 } else { 14.0 })
+        .Rule => (14.0, 22.0)
+        _ => (4.0, 18.0)
+    }
+}
+
+/// Builds the items, flows, code and tables of `doc` (no widths yet; see `preview_ui_layout_pack`).
+pub fn preview_ui_layout_prep(doc: PreviewDoc, langs: LangTable) -> PreviewUiLayout {
+    let lay = PreviewUiLayout {}
+    for i in 0..doc.blocks.len() {
+        let b = doc.blocks[i]
+        let (top, bottom) = preview_ui_block_space(b)
+        let muted = b.quote_depth > 0
+        let body = if muted { PreviewUiStyle { ink: .Muted, ..preview_ui_body() } } else { preview_ui_body() }
+        match b.kind {
+            .Heading { level } => {
+                lay.flows.push(preview_ui_flow_prep(doc.runs(b.runs), preview_ui_heading(level), .Default))
+                lay.items.push(PreviewUiItem { block: i, kind: .Text { flow: lay.flows.len() - 1 }, top, bottom })
+            }
+            .Paragraph => {
+                lay.flows.push(preview_ui_flow_prep(doc.runs(b.runs), body, .Default))
+                lay.items.push(PreviewUiItem { block: i, kind: .Text { flow: lay.flows.len() - 1 }, top, bottom })
+            }
+            .Item { marker } => {
+                let done = marker is .Task { checked: true }
+                let st = if done { PreviewUiStyle { ink: .Muted, ..body } } else { body }
+                lay.flows.push(preview_ui_flow_prep(doc.runs(b.runs), st, .Default))
+                lay.items.push(PreviewUiItem { block: i, kind: .Text { flow: lay.flows.len() - 1 }, top, bottom })
+            }
+            .Code { lang, text } => {
+                let c = preview_ui_code_prep(langs, lang, text)
+                let lines = c.lines
+                lay.codes.push(c)
+                let ci = lay.codes.len() - 1
+                let first: u64 = 0
+                loop {
+                    let end = std.num.min<u64>(first + PREVIEW_UI_CODE_CHUNK, lines)
+                    let last = end >= lines
+                    lay.items.push(PreviewUiItem { block: i, kind: .Code { code: ci, first, end }, top: if first == 0 { top } else { 0.0 }, bottom: if last { bottom } else { 0.0 } })
+                    if last { break }
+                    first = end
+                }
+            }
+            .Table { table } => {
+                if table >= doc.tables.len() || doc.tables[table].columns == 0 { continue }
+                let tb = doc.tables[table]
+                let pt = PreviewUiTable { block: i, columns: tb.columns, rows: tb.rows() }
+                let head = PreviewUiStyle { face: FACE_UI_SEMIBOLD, ..body }
+                for r in 0..pt.rows {
+                    for c in 0..pt.columns {
+                        let align = tb.aligns.get_cloned(c) ?? PreviewAlign.Default
+                        let f = preview_ui_flow_prep(doc.runs(tb.cell(r, c)), if r == 0 { head } else { body }, align)
+                        lay.flows.push(PreviewUiFlow { line_h: PREVIEW_UI_LINE_CELL, ..f })
+                        pt.cells.push(lay.flows.len() - 1)
+                    }
+                }
+                let rows = pt.rows
+                lay.tables.push(pt)
+                let ti = lay.tables.len() - 1
+                let first: u64 = 0
+                loop {
+                    let end = std.num.min<u64>(first + PREVIEW_UI_TABLE_CHUNK, rows)
+                    let last = end >= rows
+                    lay.items.push(PreviewUiItem { block: i, kind: .Table { table: ti, first, end }, top: if first == 0 { top } else { 0.0 }, bottom: if last { bottom } else { 0.0 } })
+                    if last { break }
+                    first = end
+                }
+            }
+            _ => lay.items.push(PreviewUiItem { block: i, kind: .Block, top, bottom })
+        }
+    }
+    let n = lay.items.len()
+    if n > 0 {
+        lay.items[0].top = PREVIEW_UI_PAD_TOP
+        lay.items[n - 1].bottom += PREVIEW_UI_PAD_BOTTOM
+    }
+    lay
+}
+
+/// Line height of table cells.
+priv const PREVIEW_UI_LINE_CELL: f32 = 22.0
+
+/// Wraps every flow of `lay` for a page `page_w` wide and sets the item heights (media blocks get
+/// a placeholder height; `preview_ui.blood` refines them once the media size is known). Returns
+/// true when every word width came from `m` rather than an estimate.
+pub fn preview_ui_layout_pack(mut lay: PreviewUiLayout, doc: PreviewDoc, m: PreviewUiMetrics, page_w: f32) -> bool {
+    let missing: u64 = 0
+    lay.width = page_w
+    lay.cell_per_pt = m.cell_per_pt
+    for ti in 0..lay.tables.len() {
+        let bi = lay.tables[ti].block
+        if bi >= doc.blocks.len() { continue }
+        let g = preview_ui_geom(doc.blocks[bi], page_w)
+        missing += preview_ui_table_pack(mut lay, ti, m, g.width)
+    }
+    for k in 0..lay.items.len() {
+        let it = lay.items[k]
+        if it.block >= doc.blocks.len() { continue }
+        let b = doc.blocks[it.block]
+        let g = preview_ui_geom(b, page_w)
+        let h: f32 = match it.kind {
+            .Text { flow } => {
+                missing += preview_ui_flow_pack(mut lay.flows[flow], m, g.width)
+                let f = lay.flows[flow]
+                let body = f.lines.to_f32() * f.line_h
+                match b.kind {
+                    .Heading { level } => if level <= 2 { body + 9.0 } else { body }
+                    .Item { .. } => std.num.max<f32>(body, f.line_h)
+                    _ => body
+                }
+            }
+            .Code { code, first, end } => {
+                let c = lay.codes[code]
+                let h = (end - first).to_f32() * PREVIEW_UI_CODE_LH
+                let head = if first == 0 { PREVIEW_UI_CODE_HEAD_H } else { 0.0 }
+                let last = end >= c.lines
+                let tail = if !last { 0.0 } else if c.hidden > 0 { PREVIEW_UI_CODE_PAD_BOTTOM + 20.0 } else { PREVIEW_UI_CODE_PAD_BOTTOM }
+                h + head + tail
+            }
+            .Table { table, first, end } => {
+                let tb = lay.tables[table]
+                let h: f32 = if first == 0 { 1.0 } else { 0.0 }
+                for r in first..end {
+                    h += (tb.row_h.get_cloned(r) ?? PREVIEW_UI_LINE_CELL) + 1.0
+                }
+                h
+            }
+            .Block => preview_ui_block_h(b)
+        }
+        lay.items[k].height = h
+    }
+    lay.exact = missing == 0
+    lay.exact
+}
+
+/// Placeholder height of a block drawn from the block itself.
+priv fn preview_ui_block_h(b: PreviewBlock) -> f32 {
+    match b.kind {
+        .Math { tex, text } => {
+            let shown = if text.trim().is_empty() { tex } else { text }
+            std.num.max<u64>(shown.lines().len(), 1).to_f32() * PREVIEW_UI_MATH_LH + 16.0
+        }
+        .Html { raw } => std.num.max<u64>(raw.lines().len(), 1).to_f32() * PREVIEW_UI_HTML_LH + 16.0
+        .Rule => 1.0
+        _ => PREVIEW_UI_MEDIA_H
+    }
+}
+
+/// Sizes the columns of table `ti` to fit `avail` points and wraps its cells; returns the number
+/// of estimated widths.
+priv fn preview_ui_table_pack(mut lay: PreviewUiLayout, ti: u64, m: PreviewUiMetrics, avail: f32) -> u64 {
+    let missing: u64 = 0
+    let cols = lay.tables[ti].columns
+    let rows = lay.tables[ti].rows
+    let pad = 2.0 * PREVIEW_UI_CELL_PAD_X
+    // Natural widths: every cell on one line.
+    let natural: Vec<f32> = Vec.filled(cols, 0.0)
+    for r in 0..rows {
+        for c in 0..cols {
+            let fi = lay.tables[ti].cells[r * cols + c]
+            missing += preview_ui_flow_pack(mut lay.flows[fi], m, 1.0e9)
+            let w = lay.flows[fi].width + pad + 2.0
+            if w > natural[c] { natural[c] = w }
+        }
+    }
+    let lines = (cols + 1).to_f32()
+    let total: f32 = lines
+    for w in natural { total += std.num.max<f32>(w, 48.0) }
+    let widths: Vec<f32> = []
+    if total <= avail {
+        for w in natural { widths.push(std.num.max<f32>(w, 48.0).round()) }
+    } else {
+        // Too wide: share the room by natural width, capping very long columns.
+        let shares: f32 = 0.0
+        for w in natural { shares += std.num.clamp<f32>(w, 60.0, 420.0) }
+        let room = std.num.max<f32>(avail - lines, cols.to_f32() * 48.0)
+        for w in natural { widths.push(std.num.max<f32>((room * std.num.clamp<f32>(w, 60.0, 420.0) / shares).floor(), 48.0)) }
+    }
+    let row_h: Vec<f32> = []
+    for r in 0..rows {
+        let h: f32 = 0.0
+        for c in 0..cols {
+            let fi = lay.tables[ti].cells[r * cols + c]
+            missing += preview_ui_flow_pack(mut lay.flows[fi], m, std.num.max<f32>(widths[c] - pad, 20.0))
+            let fh = std.num.max<u64>(lay.flows[fi].lines, 1).to_f32() * lay.flows[fi].line_h
+            if fh > h { h = fh }
+        }
+        row_h.push(h + 2.0 * PREVIEW_UI_CELL_PAD_Y)
+    }
+    lay.tables[ti].widths = widths
+    lay.tables[ti].row_h = row_h
+    missing
+}
+
+/// Displayed size of a `nat_w` x `nat_h` point picture in a column `width` wide (never upscaled).
+pub fn preview_ui_fit(nat_w: f32, nat_h: f32, width: f32) -> (f32, f32) {
+    if !(nat_w > 0.0) || !(nat_h > 0.0) { return (0.0, 0.0) }
+    let s = if nat_w > width { width / nat_w } else { 1.0 }
+    ((nat_w * s).round(), (nat_h * s).round())
+}
+
+// ---- colors and shared pieces ---------------------------------------------------------------------
+
+/// Styles interned once per frame for every item drawn.
+@derive(Copy)
+priv struct PreviewUiKit {
+    pill: ui.StyleId
+    bar: ui.StyleId
+    hairline: ui.StyleId
+    cell_head: ui.StyleId
+    cell_body: ui.StyleId
+    card: ui.StyleId
+    note: ui.StyleId
+    note_title: ui.StyleId
+    note_detail: ui.StyleId
+    caption: ui.StyleId
+    math: ui.StyleId
+    html: ui.StyleId
+    html_text: ui.StyleId
+    lang: ui.StyleId
+    number: ui.StyleId
+}
+
+priv fn preview_ui_kit(mut v: ui.View<Msg>, t: Theme) -> PreviewUiKit {
+    PreviewUiKit {
+        pill: v.style(ui.Style { bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(4.0, 0.0) })
+        bar: v.style(ui.Style { bg: .Some(t.accent), radius: 1.5 })
+        hairline: v.style(ui.Style { bg: .Some(t.border) })
+        cell_head: v.style(ui.Style { bg: .Some(t.group_bg), pad: ui.Insets.xy(PREVIEW_UI_CELL_PAD_X, PREVIEW_UI_CELL_PAD_Y) })
+        cell_body: v.style(ui.Style { bg: .Some(t.editor_background), pad: ui.Insets.xy(PREVIEW_UI_CELL_PAD_X, PREVIEW_UI_CELL_PAD_Y) })
+        card: v.style(ui.Style { bg: .Some(t.group_bg), radius: 8.0, pad: ui.Insets.all(16.0), clip_children: true })
+        note: v.style(ui.Style { bg: .Some(t.group_bg), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+        note_title: chrome_text_style(mut v, t.text_muted, UI_PT, FACE_UI)
+        note_detail: chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+        caption: v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.aligned(UI_SMALL_PT, FACE_UI_ITALIC, .Center) })
+        math: v.style(ui.Style { color: .Some(t.editor_foreground), font: ui.Font.aligned(16.0, FACE_UI_ITALIC, .Center) })
+        html: v.style(ui.Style { bg: .Some(t.group_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0) })
+        html_text: chrome_text_style(mut v, t.text_muted, 12.0, FACE_CODE)
+        lang: chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+        number: v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.aligned(PREVIEW_UI_BODY_PT, FACE_UI, .Right) })
+    }
+}
+
+priv fn preview_ui_text_align(a: PreviewAlign) -> ui.TextAlign {
+    match a {
+        .Center => .Center
+        .Right => .Right
+        .Left | .Default => .Left
+    }
+}
+
+priv fn preview_ui_justify(a: PreviewAlign) -> ui.Justify {
+    match a {
+        .Center => .Center
+        .Right => .End
+        .Left | .Default => .Start
+    }
+}
+
+/// Width in points of one editor pane (equal shares of the work area).
+priv fn preview_ui_pane_w(app: App) -> f32 {
+    let avail = app.editor_column_w()
+    let n = app.panes.len()
+    if n > 1 && app.layout == PaneLayout.Row { (avail - (n - 1).to_f32()) / n.to_f32() } else { avail }
+}
+
+/// A small inline card standing in for something not shown: an icon, a title and a dim detail.
+priv fn preview_ui_note(mut v: ui.View<Msg>, key: str, t: Theme, k: PreviewUiKit, ic: Icon, title: str, detail: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_MEDIA_H }, gap: 10.0, align: .Center, style: k.note }) { mut v =>
+        icon(mut v, "ic", ic, 16.0, t.text_dim)
+        v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", title, k.note_title)
+            if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, k.note_detail) }
+        }
+    }
+}
+
+/// A centered message filling the tab.
+priv fn preview_ui_notice(mut v: ui.View<Msg>, t: Theme, ic: Icon, title: str, hint: str) {
+    v.col("notice", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        chrome_empty(mut v, "e", ic, title, hint, t)
+    }
+}
+
+/// The slim toolbar row at the top of a preview tab.
+priv fn preview_ui_bar_box() -> ui.Box {
+    ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_BAR_H }, align: .Center, gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }
+}
+
+// ---- tabs -----------------------------------------------------------------------------------------
+
+pub fn preview_ui_draw_tab(app: App, t: PreviewTab, mut v: ui.View<Msg>) {
+    match t {
+        .Live { buf } => preview_ui_draw_live(app, buf, mut v)
+        .File { path } => preview_ui_draw_file(app, path, mut v)
+    }
+}
+
+priv fn preview_ui_draw_live(app: App, buf: u64, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let .Some(li) = preview_ui_live_ix(app.preview, buf) else {
+        preview_ui_notice(mut v, t, Icon.Eye, "Preparing preview", "")
+        return
+    }
+    let live = app.preview.lives[li]
+    let .Some(bi) = app.buf_ix(buf) else {
+        preview_ui_notice(mut v, t, Icon.Eye, "The source buffer was closed", "")
+        return
+    }
+    let pane_w = preview_ui_pane_w(app)
+    let has_outline = live.doc.outline.len() > 0
+    let show_outline = has_outline && preview_ui_outline_shown(live, pane_w)
+    let top = preview_ui_top_block(live)
+    v.col("pvl${buf}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", preview_ui_bar_box()) { mut v =>
+            if has_outline {
+                chrome_icon_button(mut v, "outline", Icon.Outline, t, show_outline, Msg.Preview(.SetOutline { buf, show: !show_outline }))
+                v.spacer("og", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            }
+            chrome_label(mut v, "name", app.bufs[bi].name, t.text_muted, UI_PT, FACE_UI)
+            v.space()
+            chrome_icon_button(mut v, "cursor", Icon.Locate, t, false, Msg.Preview(.ToCursor { buf }))
+            let line = if top < live.doc.blocks.len() { live.doc.blocks[top].source_line } else { 0 }
+            chrome_icon_button(mut v, "edit", Icon.Edit, t, false, Msg.Preview(.Jump { buf, line }))
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if show_outline {
+                preview_ui_draw_outline(app, live, preview_ui_active_heading(live), mut v)
+                let ls = v.style(ui.Style { bg: .Some(t.border) })
+                v.rect("oline", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: ls })
+            }
+            let clip = v.style(ui.Style { clip_children: true })
+            v.col("doc", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+                if !live.built {
+                    preview_ui_notice(mut v, t, Icon.Eye, "Rendering preview", "")
+                } else if live.layout.items.len() == 0 {
+                    preview_ui_notice(mut v, t, Icon.File, "Nothing to preview yet", "Start writing in the source and it shows up here.")
+                } else {
+                    preview_ui_draw_items(app, live, mut v)
+                }
+            }
+            // Wheel notches arrive as 24 pt steps; two make a comfortable reading scroll.
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+                match e.kind {
+                    .Wheel { dy, precise, .. } => .Send(Msg.Preview(.Scroll { buf, dy: if precise { dy } else { dy * 2.0 }, view_h: e.rect.h })),
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+}
+
+priv fn preview_ui_draw_outline(app: App, live: PreviewUiLive, active: Option<u64>, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let plain = v.style(ui.Style { clip_children: true, ..chrome_row(t, ui.Color.clear(), 0.0, 0.0) })
+    let current = v.style(ui.Style { clip_children: true, ..chrome_row(t, t.current_file, 0.0, 0.0) })
+    let font = ui.Font.sized(UI_PT, FACE_UI)
+    let inner = PREVIEW_UI_OUTLINE_W - 16.0
+    v.col("outline", ui.Box { w: .Fixed { pt: PREVIEW_UI_OUTLINE_W }, h: .Fill, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        v.scroll("items", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+            for k in 0..live.doc.outline.len() {
+                let h = live.doc.outline[k]
+                let on = active is .Some(a) && a == k
+                let indent = (std.num.max<u64>(std.num.min<u64>(h.level, 6), 1) - 1).to_f32() * 12.0
+                let fg = if on || h.level <= 1 { t.editor_foreground } else { t.text_muted }
+                v.row_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, style: if on { current } else { plain } }) { mut v =>
+                    v.on_click(Msg.Preview(.Outline { buf: live.buf, block: h.block_ix }))
+                    let title = if h.title.is_empty() { "(untitled)" } else { h.title.clone() }
+                    let _ = v.paint_text(title, ui.PaintText { at: ui.Rect.new(8.0 + indent, 0.0, std.num.max<f32>(inner - 16.0 - indent, 20.0), CHROME_ROW_H), color: fg, font })
+                }
+            }
+        }
+    }
+}
+
+/// Emits the items the list shows.
+priv fn preview_ui_draw_items(app: App, live: PreviewUiLive, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let k = preview_ui_kit(mut v, t)
+    let at = live.list.shown()
+    let n = live.layout.items.len()
+    let page_w = live.layout.width
+    let flash = if app.now_ns < live.flash_until_ns { live.flash_block } else { std.u64.MAX }
+    v.list("items", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        let end = std.num.min<u64>(at.end, n)
+        for r in at.first..end {
+            preview_ui_draw_item(app, live, r, page_w, k, flash, mut v)
+        }
+    }
+}
+
+priv fn preview_ui_draw_item(app: App, live: PreviewUiLive, r: u64, page_w: f32, k: PreviewUiKit, flash: u64, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let lay = live.layout
+    let doc = live.doc
+    let it = lay.items[r]
+    let b = doc.blocks[it.block]
+    let g = preview_ui_geom(b, page_w)
+    // Quote bars run on through the gap to the next block of the same quote.
+    let joined = g.quotes > 0 && r + 1 < lay.items.len() && doc.blocks[lay.items[r + 1].block].quote_depth >= g.quotes
+    let inner_bottom = if joined { it.bottom } else { 0.0 }
+    let buf = live.buf
+    let line = b.source_line
+    v.row_ix(r, ui.Box { w: .Fill, justify: .Center }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed { pt: page_w }, pad: ui.Insets { left: 0.0, top: it.top, right: 0.0, bottom: it.bottom - inner_bottom } }) { mut v =>
+            v.row("b", ui.Box { w: .Fill }) { mut v =>
+                if flash == it.block {
+                    // The jump target glows briefly, a little wider than the text.
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-10.0, -6.0, page_w + 20.0, it.height + 12.0), fill: t.occurrence, radius: 8.0 })
+                }
+                for q in 0..g.quotes {
+                    v.rect("q${q}", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: k.bar })
+                    v.spacer("qs${q}", .Fixed { pt: PREVIEW_UI_QUOTE_W - 3.0 }, .Fixed { pt: 1.0 })
+                }
+                if g.indent > 0.0 { v.spacer("ind", .Fixed { pt: g.indent }, .Fixed { pt: 1.0 }) }
+                if b.kind is .Item { marker } {
+                    let lh = if it.kind is .Text { flow } && flow < lay.flows.len() { lay.flows[flow].line_h } else { preview_ui_line_h(PREVIEW_UI_BODY_PT) }
+                    preview_ui_marker(mut v, t, k, marker, b.list_depth, lh, buf, it.block)
+                }
+                v.col("c", ui.Box { w: .Fill }) { mut v =>
+                    preview_ui_draw_content(app, live, it, b, g, k, mut v)
+                    if inner_bottom > 0.0 { v.spacer("jb", .Fill, .Fixed { pt: inner_bottom }) }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } if clicks >= 2 => .Send(Msg.Preview(.Jump { buf, line })),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn preview_ui_draw_content(app: App, live: PreviewUiLive, it: PreviewUiItem, b: PreviewBlock, g: PreviewUiGeom, k: PreviewUiKit, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let lay = live.layout
+    match it.kind {
+        .Text { flow } => {
+            if flow >= lay.flows.len() { return }
+            preview_ui_draw_flow(mut v, "text", t, lay.flows[flow], k)
+            if b.kind is .Heading { level } && level <= 2 {
+                v.spacer("hg", .Fill, .Fixed { pt: 8.0 })
+                v.rect("hr", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: k.hairline })
+            }
+        }
+        .Code { code, first, end } => {
+            if code < lay.codes.len() { preview_ui_draw_code(mut v, app, lay.codes[code], first, end, live.buf, it.block, k) }
+        }
+        .Table { table, first, end } => {
+            if table < lay.tables.len() { preview_ui_draw_table(mut v, t, lay, lay.tables[table], first, end, k) }
+        }
+        .Block => {
+            match b.kind {
+                .Math { tex, text } => preview_ui_math(mut v, k, tex, text)
+                .Mermaid { source } => preview_ui_mermaid(mut v, app, k, source, g.width)
+                .Image { src, alt } => preview_ui_image(mut v, app, live, k, src, alt, g.width)
+                .Html { raw } => {
+                    v.col("html", ui.Box { w: .Fill, style: k.html }) { mut v =>
+                        let lines = raw.lines()
+                        for j in 0..lines.len() {
+                            v.row_ix(j, ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_HTML_LH }, align: .Center }) { mut v =>
+                                v.text("t", lines[j], k.html_text)
+                            }
+                        }
+                    }
+                }
+                .Rule => v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: k.hairline })
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---- rich text ------------------------------------------------------------------------------------
+
+/// Emits the wrapped lines of `f`, one fixed-height row per line.
+priv fn preview_ui_draw_flow(mut v: ui.View<Msg>, key: str, t: Theme, f: PreviewUiFlow, k: PreviewUiKit) {
+    if f.segs.len() == 0 { return }
+    let ids: Vec<ui.StyleId> = []
+    for s in f.styles {
+        ids.push(v.style(ui.Style { color: .Some(preview_ui_ink(t, s.ink)), font: ui.Font { size_pt: s.size, face: s.face, explicit_face: true, align: preview_ui_text_align(f.align) } }))
+    }
+    let justify = preview_ui_justify(f.align)
+    v.col(key, ui.Box { w: .Fill }) { mut v =>
+        let j: u64 = 0
+        let n = f.segs.len()
+        while j < n {
+            let line = f.segs[j].line
+            let end = j
+            while end < n && f.segs[end].line == line { end += 1 }
+            v.row_ix(line, ui.Box { w: .Fill, h: .Fixed { pt: f.line_h }, align: .Center, justify }) { mut v =>
+                for q in j..end {
+                    let si = f.segs[q].style
+                    preview_ui_seg(mut v, q, f.segs[q], f.styles[si], ids[si], f.space_w[si], t, k)
+                }
+            }
+            j = end
+        }
+    }
+}
+
+priv fn preview_ui_seg(mut v: ui.View<Msg>, j: u64, seg: PreviewUiSeg, s: PreviewUiStyle, ts: ui.StyleId, space_w: f32, t: Theme, k: PreviewUiKit) {
+    // Decorations stop before trailing spaces.
+    let trail = (seg.text.len() - seg.text.trim_end().len()).to_f32() * space_w
+    let ink_w = std.num.max<f32>(seg.width - trail, 0.0)
+    if s.code {
+        v.row_at("c", j, ui.Box { w: .Hug, h: .Fixed { pt: (s.size + 7.0).round() }, align: .Center, style: k.pill }) { mut v =>
+            v.text("t", seg.text.trim_end(), ts)
+        }
+        if trail > 0.0 { v.spacer("cs${j}", .Fixed { pt: trail }, .Fixed { pt: 1.0 }) }
+    } else if s.strike || s.link {
+        let c = preview_ui_ink(t, s.ink)
+        v.stack_at("s", j, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            if s.strike {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 1.0, ink_w, 1.0), fill: c, pin_y: .Center })
+            } else {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, -1.0, ink_w, 1.0), fill: c.with_alpha(0.4), pin_y: .End })
+            }
+            v.text("t", seg.text, ts)
+        }
+    } else {
+        v.text("t${j}", seg.text, ts)
+    }
+}
+
+priv fn preview_ui_marker(mut v: ui.View<Msg>, t: Theme, k: PreviewUiKit, marker: PreviewMarker, depth: u64, lh: f32, buf: u64, block: u64) {
+    v.stack("marker", ui.Box { w: .Fixed { pt: PREVIEW_UI_INDENT }, h: .Fixed { pt: lh } }) { mut v =>
+        match marker {
+            .Bullet => {
+                let ink = t.text_muted
+                // Filled dot, ring, then square by depth.
+                let (fill, border, radius): (ui.Color, f32, f32) = match depth % 3 {
+                    1 => (ink, 0.0, 2.5)
+                    2 => (ui.Color.clear(), 1.2, 2.5)
+                    _ => (ink, 0.0, 1.0)
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(7.0, 0.0, 5.0, 5.0), fill, radius, border_w: border, border_color: ink, pin_y: .Center })
+            }
+            .Ordered { number } => {
+                v.row("n", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 7.0, bottom: 0.0 } }) { mut v =>
+                    v.text_box("t", "${number}.", .Fill, .Hug, k.number)
+                }
+            }
+            .Task { checked } => {
+                v.row("cb", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    chrome_checkbox(mut v, "box", checked, t, Msg.Preview(.ToggleTask { buf, block }))
+                }
+            }
+        }
+    }
+}
+
+// ---- blocks ---------------------------------------------------------------------------------------
+
+/// One list item's share of a code block: lines `first..end`, with the header on the first share
+/// and the rounded bottom on the last.
+priv fn preview_ui_draw_code(mut v: ui.View<Msg>, app: App, c: PreviewUiCode, first: u64, end: u64, buf: u64, block: u64, k: PreviewUiKit) {
+    let t = app.theme
+    let is_first = first == 0
+    let is_last = end >= c.lines
+    let top_r: f32 = if is_first { 8.0 } else { 0.0 }
+    let bot_r: f32 = if is_last { 8.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(t.group_bg)
+        radii: .Some(ui.CornerRadii.new(top_r, top_r, bot_r, bot_r))
+        pad: ui.Insets { left: PREVIEW_UI_CODE_PAD_X, top: 0.0, right: 8.0, bottom: if is_last { PREVIEW_UI_CODE_PAD_BOTTOM } else { 0.0 } }
+        clip_children: true
+    })
+    let font = ui.Font.sized(PREVIEW_UI_CODE_PT, FACE_CODE)
+    let cw = std.num.max<f32>(app.cell_w / std.num.max<f32>(app.font_size(), 1.0), 0.3) * PREVIEW_UI_CODE_PT
+    let lh = PREVIEW_UI_CODE_LH
+    v.col("code", ui.Box { w: .Fill, style: st }) { mut v =>
+        if is_first {
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_CODE_HEAD_H }, align: .Center }) { mut v =>
+                v.text("lang", c.lang, k.lang)
+                v.space()
+                chrome_icon_button_sized(mut v, "copy", Icon.Copy, 22.0, t, false, Msg.Preview(.CopyCode { buf, block }))
+            }
+        }
+        let shown = if end > first { end - first } else { 0 }
+        v.stack("lines", ui.Box { w: .Fill, h: .Fixed { pt: shown.to_f32() * lh } }) { mut v =>
+            for l in first..end {
+                let y = (l - first).to_f32() * lh
+                let a = c.starts.get_cloned(l) ?? 0
+                let z = c.starts.get_cloned(l + 1) ?? a
+                for q in a..z {
+                    let run = c.runs[q]
+                    let x = run.col.to_f32() * cw
+                    if x > 4000.0 { break }
+                    let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(x, y, run.w.to_f32() * cw + cw * 2.0, lh), color: t.tone(run.tone).color, font })
+                }
+            }
+        }
+        if is_last && c.hidden > 0 {
+            v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                chrome_caption(mut v, "t", "${c.hidden} more lines are not shown; open the source to read them.", t.text_dim)
+            }
+        }
+    }
+}
+
+/// Rows `first..end` of table `tb` (the header is row 0), with hairlines between cells.
+priv fn preview_ui_draw_table(mut v: ui.View<Msg>, t: Theme, lay: PreviewUiLayout, tb: PreviewUiTable, first: u64, end: u64, k: PreviewUiKit) {
+    let cols = tb.columns
+    if cols == 0 || tb.widths.len() < cols { return }
+    let is_first = first == 0
+    let is_last = end >= tb.rows
+    let top_r: f32 = if is_first { 6.0 } else { 0.0 }
+    let bot_r: f32 = if is_last { 6.0 } else { 0.0 }
+    let frame = v.style(ui.Style {
+        bg: .Some(t.border)
+        radii: .Some(ui.CornerRadii.new(top_r, top_r, bot_r, bot_r))
+        pad: ui.Insets { left: 1.0, top: if is_first { 1.0 } else { 0.0 }, right: 1.0, bottom: 1.0 }
+        clip_children: true
+    })
+    let tracks: Vec<ui.GridTrack> = []
+    for c in 0..cols { tracks.push(ui.GridTrack.Fixed { pt: tb.widths[c] }) }
+    v.grid("table", ui.Box { w: .Hug, gap: 1.0, style: frame }, tracks.view_of()) { mut v =>
+        for r in first..end {
+            let h = tb.row_h.get_cloned(r) ?? PREVIEW_UI_LINE_CELL
+            for c in 0..cols {
+                let fi = tb.cells[r * cols + c]
+                v.col_ix(r * cols + c, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: if r == 0 { k.cell_head } else { k.cell_body } }) { mut v =>
+                    if fi < lay.flows.len() { preview_ui_draw_flow(mut v, "t", t, lay.flows[fi], k) }
+                }
+            }
+        }
+    }
+}
+
+priv fn preview_ui_math(mut v: ui.View<Msg>, k: PreviewUiKit, tex: str, text: str) {
+    let shown = if text.trim().is_empty() { tex.clone() } else { text.clone() }
+    let lines = shown.lines()
+    v.col("math", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for j in 0..std.num.max<u64>(lines.len(), 1) {
+            v.row_ix(j, ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_MATH_LH }, align: .Center }) { mut v =>
+                v.text_box("m", if j < lines.len() { lines[j].trim() } else { "" }, .Fill, .Hug, k.math)
+            }
+        }
+    }
+}
+
+priv fn preview_ui_mermaid(mut v: ui.View<Msg>, app: App, k: PreviewUiKit, source: str, width: f32) {
+    let t = app.theme
+    let .Some(di) = preview_ui_diagram_ix(app.preview, source, t.dark) else {
+        preview_ui_note(mut v, "dg", t, k, Icon.Graph, "Rendering diagram", "")
+        return
+    }
+    let d = app.preview.diagrams[di]
+    if !d.error.is_empty() {
+        preview_ui_note(mut v, "dg", t, k, Icon.Warning, "Mermaid diagram error", d.error)
+        return
+    }
+    let (dw, dh) = preview_ui_fit(d.width.to_f32() / 2.0, d.height.to_f32() / 2.0, width - 32.0)
+    let img = app.image(d.key)
+    v.col("dg", ui.Box { w: .Fill, align: .Center, style: k.card }) { mut v =>
+        let .Some((id, _, _)) = img else {
+            v.spacer("wait", .Fixed { pt: dw }, .Fixed { pt: dh })
+            return
+        }
+        let px = if d.width > 0 { dw / d.width.to_f32() } else { 0.5 }
+        v.stack("frame", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: dh } }) { mut v =>
+            v.image("img", ui.Size { w: dw, h: dh }, id)
+            v.stack("labels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for l in d.labels {
+                    let face = if l.mono { FACE_CODE } else if l.bold { FACE_UI_SEMIBOLD } else { FACE_UI }
+                    let align: ui.TextAlign = match l.align {
+                        .Left => .Left
+                        .Center => .Center
+                        .Right => .Right
+                    }
+                    let font = ui.Font { size_pt: std.num.max<f32>(l.size_px * px, 6.0), face, explicit_face: true, align }
+                    let c = ui.Color { r: l.color.r, g: l.color.g, b: l.color.b, a: l.color.a }
+                    let _ = v.paint_text(l.text, ui.PaintText { at: ui.Rect.new(l.x * px, l.y * px, l.width * px, l.height * px), color: c, font })
+                }
+            }
+        }
+    }
+}
+
+/// The image block for source `src`: the picture, or a card saying why it is not shown.
+priv fn preview_ui_image(mut v: ui.View<Msg>, app: App, live: PreviewUiLive, k: PreviewUiKit, src: str, alt: str, width: f32) {
+    let t = app.theme
+    let what = if alt.is_empty() { src.clone() } else { alt.clone() }
+    match preview_ui_ref_of(live, src) {
+        .Remote { url } => preview_ui_note(mut v, "img", t, k, Icon.Globe, "Remote image not loaded", url)
+        .Refused { reason } => preview_ui_note(mut v, "img", t, k, Icon.Lock, "Image not loaded: ${reason}", src)
+        .Local { path } => {
+            let .Some(pi) = preview_ui_pic_ix(app.preview, path) else {
+                preview_ui_note(mut v, "img", t, k, Icon.Image, "Loading image", what)
+                return
+            }
+            let pic = app.preview.pics[pi]
+            if !pic.error.is_empty() {
+                preview_ui_note(mut v, "img", t, k, Icon.Image, "Image not shown: ${pic.error}", what)
+                return
+            }
+            let (w, h) = preview_ui_fit(pic.width.to_f32() / pic.density, pic.height.to_f32() / pic.density, width)
+            v.col("img", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                match app.image(pic.key) {
+                    .Some((id, _, _)) => v.image("pic", ui.Size { w: std.num.max<f32>(w, 1.0), h: std.num.max<f32>(h, 1.0) }, id)
+                    .None => v.spacer("wait", .Fixed { pt: w }, .Fixed { pt: h })
+                }
+                if !alt.is_empty() {
+                    v.row("alt", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+                        v.text_box("t", alt, .Fill, .Hug, k.caption)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Height of a media block (diagram or image) once its size is known, `.None` while pending.
+pub fn preview_ui_media_h(app: App, live: PreviewUiLive, b: PreviewBlock, width: f32) -> Option<f32> {
+    match b.kind {
+        .Mermaid { source } => {
+            let .Some(di) = preview_ui_diagram_ix(app.preview, source, app.theme.dark) else { return .None }
+            let d = app.preview.diagrams[di]
+            if !d.rendered { return .None }
+            if !d.error.is_empty() || d.width == 0 { return .Some(PREVIEW_UI_MEDIA_H) }
+            let (_, h) = preview_ui_fit(d.width.to_f32() / 2.0, d.height.to_f32() / 2.0, width - 32.0)
+            .Some(h + 32.0)
+        }
+        .Image { src, alt } => {
+            let .Local { path } = preview_ui_ref_of(live, src) else { return .Some(PREVIEW_UI_MEDIA_H) }
+            let .Some(pi) = preview_ui_pic_ix(app.preview, path) else { return .None }
+            let pic = app.preview.pics[pi]
+            if !pic.done { return .None }
+            if !pic.error.is_empty() || pic.width == 0 { return .Some(PREVIEW_UI_MEDIA_H) }
+            let (_, h) = preview_ui_fit(pic.width.to_f32() / pic.density, pic.height.to_f32() / pic.density, width)
+            .Some(if alt.is_empty() { h } else { h + 24.0 })
+        }
+        _ => .None
+    }
+}
+
+// ---- media tabs -----------------------------------------------------------------------------------
+
+priv fn preview_ui_size_text(bytes: u64) -> str {
+    if bytes >= 1_048_576 { "${bytes / 1_048_576}.${(bytes % 1_048_576) * 10 / 1_048_576} MB" } else if bytes >= 1024 { "${bytes / 1024} KB" } else { "${bytes} B" }
+}
+
+/// One line about a media file: kind, dimensions and size.
+pub fn preview_ui_file_info(f: PreviewUiFile) -> str {
+    let size = preview_ui_size_text(f.bytes)
+    match f.kind {
+        .Pdf => if f.pdf.pages.len() == 1 { "PDF \u{00B7} 1 page \u{00B7} ${size}" } else { "PDF \u{00B7} ${f.pdf.pages.len()} pages \u{00B7} ${size}" }
+        .Image => "${f.width} \u{00D7} ${f.height} px \u{00B7} ${size}"
+        .Svg => "SVG \u{00B7} ${f.width / 2} \u{00D7} ${f.height / 2} \u{00B7} ${size}"
+    }
+}
+
+priv fn preview_ui_draw_file(app: App, path: str, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let .Some(fi) = preview_ui_file_ix(app.preview, path) else {
+        preview_ui_notice(mut v, t, Icon.Image, "Loading", "")
+        return
+    }
+    let f = app.preview.files[fi]
+    let ok = f.error.is_empty()
+    v.col("pvf", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", preview_ui_bar_box()) { mut v =>
+            v.spacer("lead", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+            chrome_label(mut v, "name", chrome_base_name(f.path), t.editor_foreground, UI_PT, FACE_UI)
+            if ok {
+                v.spacer("gap", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+                chrome_caption(mut v, "info", preview_ui_file_info(f), t.text_dim)
+            }
+            v.space()
+            if f.kind is .Svg { chrome_icon_button(mut v, "src", Icon.Edit, t, false, Msg.Preview(.ViewSource { path: f.path.clone() })) }
+            chrome_icon_button(mut v, "reload", Icon.Refresh, t, false, Msg.Preview(.Reload { path: f.path.clone() }))
+        }
+        let stage = v.style(ui.Style { bg: .Some(t.group_bg), clip_children: true })
+        v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: stage }) { mut v =>
+            if !ok {
+                preview_ui_notice(mut v, t, Icon.Warning, "Cannot preview ${chrome_base_name(f.path)}", f.error)
+            } else if f.kind is .Pdf {
+                preview_ui_pdf_pages(mut v, app, f)
+            } else {
+                preview_ui_draw_picture(mut v, app, f)
+            }
+            if ok { preview_ui_zoom_control(mut v, app, f) }
+        }
+        let p = f.path.clone()
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            match e.kind {
+                .Wheel { dy, precise, .. } => .Send(Msg.Preview(.FileScroll { path: p.clone(), dy: if precise { dy } else { dy * 2.0 }, view_h: e.rect.h })),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+priv fn preview_ui_draw_picture(mut v: ui.View<Msg>, app: App, f: PreviewUiFile) {
+    let t = app.theme
+    let .Some((id, _, _)) = app.image(f.key) else {
+        preview_ui_notice(mut v, t, Icon.Image, "Loading image", "")
+        return
+    }
+    let scale = preview_ui_file_scale(app, f)
+    let w = std.num.max<f32>((f.width.to_f32() / f.density * scale).round(), 1.0)
+    let h = std.num.max<f32>((f.height.to_f32() / f.density * scale).round(), 1.0)
+    // One list row as tall as the stage (or the picture): centered when it fits, scrolled by
+    // the wheel when it does not.
+    let vh = preview_ui_file_view_h(app, f)
+    let pad_y = std.num.max<f32>(((vh - h) / 2.0).floor(), PREVIEW_UI_STAGE_PAD)
+    let frame = if f.opaque { v.style(ui.Style { shadow_blur: 12.0, shadow_dy: 2.0, shadow_alpha: t.shadow_alpha * 0.6 }) } else { ui.StyleId.none() }
+    let at = f.list.shown()
+    v.list("pic", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        if at.first < at.end {
+            v.col_ix(0, ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: PREVIEW_UI_STAGE_PAD, top: pad_y, right: PREVIEW_UI_STAGE_PAD, bottom: pad_y } }) { mut v =>
+                v.col("frame", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
+                    v.image("img", ui.Size { w, h }, id)
+                }
+            }
+        }
+    }
+}
+
+/// The floating zoom control at the stage's bottom right: zoom out, the scale (click for 100%),
+/// zoom in and fit.
+priv fn preview_ui_zoom_control(mut v: ui.View<Msg>, app: App, f: PreviewUiFile) {
+    let t = app.theme
+    let scale = preview_ui_file_scale(app, f)
+    let pill = v.style(ui.Style {
+        bg: .Some(t.popup)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(t.popup_border)
+        shadow_blur: 12.0
+        shadow_dy: 3.0
+        shadow_alpha: t.shadow_alpha
+        pad: ui.Insets.xy(3.0, 0.0)
+    })
+    let pct = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected_inactive)
+        color: .Some(t.text_muted)
+        hover_color: .Some(t.editor_foreground)
+        font: ui.Font { size_pt: UI_SMALL_PT, face: FACE_UI, explicit_face: true, align: .Center, tabular_digits: true }
+    })
+    v.col("zoomwrap", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("zoom", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 1.0, style: pill }) { mut v =>
+            let p = f.path.clone()
+            chrome_icon_button(mut v, "out", Icon.Minus, t, false, Msg.Preview(.Zoom { path: p.clone(), scale: scale / 1.25 }))
+            v.button_box("pct", "${(scale * 100.0).round().to_u64()}%", .Fixed { pt: 48.0 }, .Fixed { pt: 24.0 }, pct, Msg.Preview(.Zoom { path: p.clone(), scale: 1.0 }))
+            chrome_icon_button(mut v, "in", Icon.Plus, t, false, Msg.Preview(.Zoom { path: p.clone(), scale: scale * 1.25 }))
+            let ds = v.style(ui.Style { bg: .Some(t.border) })
+            v.rect("div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: ds })
+            chrome_icon_button(mut v, "fit", Icon.Maximize, t, f.zoom == 0.0, Msg.Preview(.Zoom { path: p.clone(), scale: 0.0 }))
+        }
+    }
+}
+
+priv fn preview_ui_pdf_pages(mut v: ui.View<Msg>, app: App, f: PreviewUiFile) {
+    let t = app.theme
+    if f.pdf.pages.len() == 0 {
+        preview_ui_notice(mut v, t, Icon.File, "This PDF has no pages", "")
+        return
+    }
+    let ink = ui.Color.srgb(32, 33, 36, 1.0)
+    let grey = ui.Color.srgb(120, 124, 130, 1.0)
+    let paper = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        radius: 2.0
+        clip_children: true
+        shadow_blur: 14.0
+        shadow_dy: 3.0
+        shadow_alpha: t.shadow_alpha * 0.7
+    })
+    let num = v.style(ui.Style { color: .Some(t.text_dim), font: ui.Font.aligned(UI_SMALL_PT, FACE_UI, .Center) })
+    let at = f.list.shown()
+    let n = f.pdf.pages.len()
+    v.list("pages", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        let end = std.num.min<u64>(at.end, n)
+        for i in at.first..end {
+            let p = f.pdf.pages[i]
+            let (pw, ph) = preview_ui_pdf_page_size(f, p)
+            let s = pw / std.num.max<f32>(p.width_pt.to_f32(), 1.0)
+            let size = std.num.max<f32>(11.0 * s, 7.0)
+            let ls = chrome_text_style(mut v, ink, size, FACE_UI)
+            let ns = chrome_text_style(mut v, grey, std.num.max<f32>(10.5 * s, 7.0), FACE_UI_ITALIC)
+            v.col_ix(i, ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: if i == 0 { PREVIEW_UI_STAGE_PAD } else { 0.0 }, right: 0.0, bottom: if i + 1 == n { PREVIEW_UI_STAGE_PAD + 30.0 } else { 0.0 } } }) { mut v =>
+                v.col("page", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, gap: 1.0, pad: ui.Insets.xy(56.0 * s, 54.0 * s), style: paper }) { mut v =>
+                    let m = std.num.min<u64>(p.lines.len(), PREVIEW_UI_PDF_LINES)
+                    for j in 0..m {
+                        if p.lines[j].trim().is_empty() {
+                            v.spacer("g${j}", .Fill, .Fixed { pt: size * 0.7 })
+                        } else {
+                            v.text_box("l${j}", p.lines[j], .Fill, .Hug, ls)
+                        }
+                    }
+                    if p.lines.len() > m {
+                        v.text("more", "${p.lines.len() - m} more lines are not shown", ns)
+                    }
+                    if !p.note.is_empty() {
+                        v.text_box("note", "Text not extracted: ${p.note}", .Fill, .Hug, ns)
+                    } else if p.lines.len() == 0 {
+                        v.text("note", "No text on this page", ns)
+                    }
+                }
+                v.row("num", ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_UI_PDF_GAP }, align: .Center }) { mut v =>
+                    v.text_box("t", "${i + 1} / ${n}", .Fill, .Hug, num)
+                }
+            }
+        }
+    }
+}
+
+/// Stage padding around a picture or the PDF pages.
+priv const PREVIEW_UI_STAGE_PAD: f32 = 24.0
+/// Space under each PDF page, holding its page number.
+priv const PREVIEW_UI_PDF_GAP: f32 = 32.0

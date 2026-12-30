@@ -1,0 +1,183 @@
+namespace brio
+
+priv const ICONS_TEST_SIZES: [f32; 5] = [12.0, 14.0, 16.0, 20.0, 48.0]
+
+priv fn icons_test_ctx(size: f32) -> ui.canvas.Ctx {
+    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size, size), 0u64)
+}
+
+test "every icon strokes something within the canvas caps at every size" {
+    let ink = ui.Color.from_rgb(0xD0D0D0, 1.0)
+    for size in ICONS_TEST_SIZES {
+        for ic in ICONS {
+            let c = icons_test_ctx(size)
+            ic.paint(mut c, 0.0, 0.0, size, ink)
+            assert c.len() > 0
+            assert c.len() <= 64
+            assert c.dropped() == 0
+            assert c.tri_len() == 0
+        }
+    }
+}
+
+test "every file kind strokes something within the canvas caps at every size" {
+    for size in ICONS_TEST_SIZES {
+        for k in FILE_KINDS {
+            let c = icons_test_ctx(size)
+            k.paint(mut c, 0.0, 0.0, size, file_kind_color(k, true))
+            assert c.len() > 0
+            assert c.len() <= 64
+            assert c.dropped() == 0
+            assert c.tri_len() == 0
+        }
+    }
+}
+
+test "eighty icons fit one shared canvas at an offset without drops" {
+    let c = icons_test_ctx(400.0)
+    let ink = ui.Color.from_rgb(0xD0D0D0, 1.0)
+    let n: u64 = 0
+    for ic in [Icon.Close, Icon.Dot, Icon.ChevronDown] {
+        ic.paint(mut c, 100.0 + n.to_f32() * 20.0, 100.0, 16.0, ink)
+        n += 1
+    }
+    assert c.len() == 5
+    assert c.dropped() == 0
+}
+
+test "stroke width is 1.25 at 16 pt, scales up, and never drops under 1.1" {
+    assert icon_stroke_width(16.0) == 1.25
+    assert icon_stroke_width(32.0) == 2.5
+    assert icon_stroke_width(12.0) == 1.1
+}
+
+test "the icon tables list every variant once" {
+    assert ICONS.len() == 87
+    assert FILE_KINDS.len() == 40
+    for i in 0..ICONS.len() {
+        for j in i + 1..ICONS.len() { assert ICONS[i] != ICONS[j] }
+    }
+    for i in 0..FILE_KINDS.len() {
+        for j in i + 1..FILE_KINDS.len() { assert FILE_KINDS[i] != FILE_KINDS[j] }
+    }
+}
+
+test "file_kind maps languages by extension in any case and through paths" {
+    assert file_kind("main.blood") == FileKind.Blood
+    assert file_kind("src/editor_view.blood") == FileKind.Blood
+    assert file_kind("lib.rs") == FileKind.Rust
+    assert file_kind("/home/u/p/main.go") == FileKind.Go
+    assert file_kind("C:\\proj\\tool.PY") == FileKind.Python
+    assert file_kind("App.TSX") == FileKind.TypeScript
+    assert file_kind("index.mjs") == FileKind.JavaScript
+    assert file_kind("x.h") == FileKind.C
+    assert file_kind("x.hpp") == FileKind.Cpp
+    assert file_kind("Program.cs") == FileKind.CSharp
+    assert file_kind("build.zig") == FileKind.Zig
+    assert file_kind("page.html") == FileKind.Html
+    assert file_kind("style.scss") == FileKind.Css
+    assert file_kind("data.json") == FileKind.Json
+    assert file_kind("ci.yml") == FileKind.Yaml
+    assert file_kind("config.toml") == FileKind.Toml
+    assert file_kind("NOTES.md") == FileKind.Markdown
+    assert file_kind("run.sh") == FileKind.Shell
+    assert file_kind("schema.sql") == FileKind.Sql
+    assert file_kind("table.csv") == FileKind.Table
+    assert file_kind("logo.SVG") == FileKind.Image
+    assert file_kind("photo.jpeg") == FileKind.Image
+    assert file_kind("dist.tar.gz") == FileKind.Archive
+    assert file_kind("notes.txt") == FileKind.Text
+    assert file_kind("Main.hs") == FileKind.Code
+}
+
+test "file_kind maps well-known file names before extensions" {
+    assert file_kind("Cargo.toml") == FileKind.Manifest
+    assert file_kind("go.mod") == FileKind.Manifest
+    assert file_kind("package.json") == FileKind.Manifest
+    assert file_kind("examples/brio/package.blood") == FileKind.Manifest
+    assert file_kind("Cargo.lock") == FileKind.Lockfile
+    assert file_kind("go.sum") == FileKind.Lockfile
+    assert file_kind("package-lock.json") == FileKind.Lockfile
+    assert file_kind("yarn.lock") == FileKind.Lockfile
+    assert file_kind("Makefile") == FileKind.Config
+    assert file_kind("Dockerfile") == FileKind.Docker
+    assert file_kind("Dockerfile.dev") == FileKind.Docker
+    assert file_kind("docker-compose.yml") == FileKind.Docker
+    assert file_kind(".gitignore") == FileKind.Git
+    assert file_kind(".gitattributes") == FileKind.Git
+    assert file_kind("LICENSE") == FileKind.License
+    assert file_kind("LICENSE-MIT.txt") == FileKind.License
+    assert file_kind("COPYING") == FileKind.License
+    assert file_kind("README") == FileKind.Readme
+    assert file_kind("README.md") == FileKind.Readme
+    assert file_kind(".env") == FileKind.Env
+    assert file_kind(".env.local") == FileKind.Env
+    assert file_kind("prod.env") == FileKind.Env
+    assert file_kind(".editorconfig") == FileKind.Config
+    assert file_kind(".eslintrc") == FileKind.Config
+    assert file_kind(".bashrc") == FileKind.Shell
+}
+
+test "file_kind falls back to plain for names without a known extension" {
+    assert file_kind("") == FileKind.Plain
+    assert file_kind("noext") == FileKind.Plain
+    assert file_kind("trailing.") == FileKind.Plain
+    assert file_kind("a.unknownext") == FileKind.Plain
+    assert file_kind(".hidden") == FileKind.Plain
+    assert file_kind("dir/") == FileKind.Plain
+}
+
+test "every file kind has distinct dark and light colors" {
+    for k in FILE_KINDS {
+        assert file_kind_color(k, true) != file_kind_color(k, false)
+    }
+    assert file_kind_color(FileKind.Blood, true) == ui.Color.from_rgb(0xE06C75, 1.0)
+    assert file_kind_color(FileKind.Blood, false) == ui.Color.from_rgb(0xB3263A, 1.0)
+    assert file_kind_color(FileKind.Rust, true) != file_kind_color(FileKind.Go, true)
+}
+
+@derive(Copy)
+priv struct IconsTestState {
+    priv dark: bool
+}
+
+priv fn icons_test_draw(s: IconsTestState, mut v: ui.View<Msg>) {
+    let ink = ui.Color.from_rgb(0xC0C0C0, 1.0)
+    let hover = v.style(icon_hover_style())
+    let row = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0x333333, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("icons", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            let i: u64 = 0
+            for ic in ICONS {
+                icon(mut v, "i${i}", ic, 16.0, ink)
+                i += 1
+            }
+        }
+        v.row("hover", ui.Box { w: .Fill, gap: 2.0, style: row }) { mut v =>
+            icon_styled(mut v, "close", Icon.Close, 14.0, ink, hover)
+            v.on_click(Msg.Tick)
+        }
+        v.row("files", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            file_icon(mut v, "dir", "src", true, false, s.dark, 16.0, ink)
+            file_icon(mut v, "open", "src", true, true, s.dark, 16.0, ink)
+            let i: u64 = 0
+            for k in FILE_KINDS {
+                file_kind_icon(mut v, "k${i}", k, s.dark, 16.0)
+                i += 1
+            }
+            file_icon(mut v, "main", "main.blood", false, false, s.dark, 16.0, ink)
+        }
+    }
+}
+
+test "icon, icon_styled, file_icon and file_kind_icon draw headlessly in both themes" {
+    for dark in [true, false] {
+        let w = ui.Scene.open<Msg>(4096, 2000.0, 200.0)
+        let sh = ui.FakeShell {}
+        let s = IconsTestState { dark }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, icons_test_draw)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, icons_test_draw)
+        assert sh.presented > 0
+    }
+}

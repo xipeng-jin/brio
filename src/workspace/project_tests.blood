@@ -1,0 +1,646 @@
+namespace brio
+
+priv fn project_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "src/nested"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "node_modules/pkg"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+    std.sys.write_text(std.path.join(root, ".gitignore"), "build/\n*.log\n")?
+    std.sys.write_text(std.path.join(root, "README.md"), "hello world\n")?
+    std.sys.write_text(std.path.join(root, "debug.log"), "hello log\n")?
+    std.sys.write_text(std.path.join(root, "file10.txt"), "ten\n")?
+    std.sys.write_text(std.path.join(root, "File2.txt"), "two\n")?
+    std.sys.write_text(std.path.join(root, "src/main.rs"), "fn main() {\n    println!(\"Hello\");\n    hello();\n}\n")?
+    std.sys.write_text(std.path.join(root, "src/nested/util.rs"), "pub fn hello() {}\n// helloworld\n")?
+    std.sys.write_text(std.path.join(root, "build/out.txt"), "hello build\n")?
+    std.sys.write_text(std.path.join(root, "node_modules/pkg/index.js"), "hello js\n")?
+    std.sys.write_text(std.path.join(root, ".git/config"), "hello git\n")?
+    std.sys.Fs.write(std.path.join(root, "blob.bin"), [104, 101, 108, 108, 111, 0, 1, 2])?
+}
+
+priv fn project_default_excludes() -> Vec<(str, bool)> {
+    [("**/.git", true), ("**/node_modules", true), ("**/*.pyc", true), ("**/.hg", false)]
+}
+
+priv fn project_row_names(rows: Vec<ProjectRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push("${r.depth}:${r.name}") }
+    out
+}
+
+test "natural order folds case and compares digit runs by value" {
+    assert project_natural_cmp("file2", "file10") == .Less
+    assert project_natural_cmp("File2", "file10") == .Less
+    assert project_natural_cmp("abc", "ABD") == .Less
+    assert project_natural_cmp("a", "a") == .Equal
+    assert project_natural_cmp("a01", "a1") == .Less
+}
+
+test "the tree lists folders first, hides excludes and marks gitignored entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_tree")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let t = ProjectTree.open([root.clone()], project_default_excludes())
+        let rows = t.visible_rows()
+        assert project_row_names(rows) == ["0:build", "0:src", "0:.gitignore", "0:blob.bin", "0:debug.log", "0:File2.txt", "0:file10.txt", "0:README.md"]
+        assert rows[0].ignored && rows[0].is_dir
+        assert !rows[1].ignored
+        assert rows[4].ignored
+    }
+}
+
+test "expanding, collapsing and revealing keep display order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_reveal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let t = ProjectTree.open([root.clone()], project_default_excludes())
+        let found = t.reveal(std.path.join(root, "src/nested/util.rs"))
+        assert found is .Some(id) && t.nodes[id.index()].rel == "src/nested/util.rs"
+        let names = project_row_names(t.visible_rows())
+        assert names.view_of()[0..5] == ["0:build", "0:src", "1:nested", "2:util.rs", "1:main.rs"]
+        let .Some(src) = t.find(std.path.join(root, "src")) else { assert false; return }
+        t.toggle(src)
+        assert project_row_names(t.visible_rows()).len() == 8
+        assert t.reveal(std.path.join(root, "missing/file")) is .None
+    }
+}
+
+test "refresh picks up new files and keeps existing ids" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let t = ProjectTree.open([root.clone()], project_default_excludes())
+        let .Some(src) = t.find(std.path.join(root, "src")) else { assert false; return }
+        t.expand(src)
+        std.sys.write_text(std.path.join(root, "src/added.rs"), "x")?
+        std.sys.Fs.remove(std.path.join(root, "src/main.rs"))?
+        t.refresh(std.path.join(root, "src/added.rs"))
+        let .Some(src2) = t.find(std.path.join(root, "src")) else { assert false; return }
+        assert src2 == src
+        let kids: Vec<str> = []
+        for c in t.nodes[src.index()].children { kids.push(t.nodes[c.index()].name.clone()) }
+        assert kids == ["nested", "added.rs"]
+    }
+}
+
+test "several roots each show as a top-level row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_multi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, "a"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "b"))?
+        std.sys.write_text(std.path.join(root, "a/x.txt"), "x")?
+        let t = ProjectTree.open([std.path.join(root, "a"), std.path.join(root, "b")], [])
+        assert project_row_names(t.visible_rows()) == ["0:a", "1:x.txt", "0:b"]
+    }
+}
+
+test "listing files honors gitignore, files.exclude and skips .git" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_list")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let files = project_list_files(root, project_default_excludes(), 0)
+        assert files.contains("src/nested/util.rs")
+        assert files.contains(".gitignore")
+        assert !files.contains("debug.log")
+        assert !files.contains("build/out.txt")
+        assert !files.contains("node_modules/pkg/index.js")
+        assert !files.contains(".git/config")
+        assert project_list_files(root, project_default_excludes(), 2).len() == 2
+    }
+}
+
+test "quick open prefers file-name matches and reports highlight positions" {
+    let files: Vec<str> = ["src/main/other.rs", "docs/mainly_about.md", "lib/app/main.rs", "README.md"]
+    let hits = ProjectFileIndex.new(files.clone()).query("main", 10)
+    assert hits.len() == 3
+    assert hits[0].path_ix == 2
+    assert hits[0].positions == [8, 9, 10, 11]
+    let none = ProjectFileIndex.new(files.clone()).query("zzz", 10)
+    assert none.is_empty()
+    let all = ProjectFileIndex.new(files.clone()).query("", 2)
+    assert all.len() == 2 && all[1].path_ix == 1
+}
+
+test "a file index answers queries with a result cap" {
+    let ix = ProjectFileIndex.new(["a/foo_bar.txt", "foo/bar.txt", "foobar.rs", "x/y/z.md"])
+    let hits = ix.query("fb", 2)
+    assert hits.len() == 2
+    assert hits[0].path_ix == 0
+    assert hits[0].positions == [2, 6]
+}
+
+test "project search finds literal, case-folded, whole-word and regex hits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_search")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let ex = project_default_excludes()
+        let lit = project_search(root, ProjectSearchQuery { pattern: "hello", case_sensitive: true }, ex, 0)?
+        assert lit.hits.len() == 4
+        assert lit.hits[0].rel == "README.md" && lit.hits[0].col_start == 0 && lit.hits[0].col_end == 5
+        assert lit.hits[1].rel == "src/main.rs" && lit.hits[1].line == 2 && lit.hits[1].preview == "hello();"
+        assert lit.hits[1].col_start == 4 && lit.hits[1].preview_start == 0
+        let folded = project_search(root, ProjectSearchQuery { pattern: "hello" }, ex, 0)?
+        assert folded.hits.len() == 5
+        let word = project_search(root, ProjectSearchQuery { pattern: "hello", whole_word: true }, ex, 0)?
+        assert word.hits.len() == 4
+        let re = project_search(root, ProjectSearchQuery { pattern: "fn \\w+", regex: true, case_sensitive: true }, ex, 0)?
+        assert re.hits.len() == 2
+        assert re.hits[0].preview.starts_with("fn main")
+        let inc = project_search(root, ProjectSearchQuery { pattern: "hello", include_glob: "src" }, ex, 0)?
+        assert inc.hits.len() == 4
+        let exc = project_search(root, ProjectSearchQuery { pattern: "hello", exclude_glob: "*.rs" }, ex, 0)?
+        assert exc.hits.len() == 1
+        let capped = project_search(root, ProjectSearchQuery { pattern: "hello" }, ex, 2)?
+        assert capped.hits.len() == 2 && capped.truncated
+    }
+}
+
+test "a bad regex fails project search" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_badre")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let r = try project_search(root, ProjectSearchQuery { pattern: "(", regex: true }, [], 0)
+        assert r.is_err()
+    }
+}
+
+test "long lines are cut around the hit with adjusted preview columns" {
+    let line: str = ""
+    for _ in 0..100 { line.push("abcd") }
+    line.push("NEEDLE")
+    for _ in 0..100 { line.push("wxyz") }
+    let (preview, ps, pe) = project_preview(line, 400, 406)
+    assert preview.starts_with("…") && preview.ends_with("…")
+    assert preview[ps..pe] == "NEEDLE"
+}
+
+test "replace in file counts literal and regex replacements with captures" {
+    let (a, n) = project_replace_in_file("foo bar foo", ProjectSearchQuery { pattern: "foo", case_sensitive: true }, "baz")?
+    assert a == "baz bar baz" && n == 2
+    let (b, m) = project_replace_in_file("Foo foo", ProjectSearchQuery { pattern: "foo" }, "x")?
+    assert b == "x x" && m == 2
+    let (c, k) = project_replace_in_file("a=1, b=2", ProjectSearchQuery { pattern: "(\\w)=(\\d)", regex: true }, "$2=$1")?
+    assert c == "1=a, 2=b" && k == 2
+    let (d, z) = project_replace_in_file("a.b", ProjectSearchQuery { pattern: ".", case_sensitive: false }, "-")?
+    assert d == "a-b" && z == 1
+}
+
+test "a preview keeps the match on char boundaries after invalid utf-8" {
+    let line: Vec<u8> = [99, 97, 102, 0xE9, 32, 104, 101, 108, 108, 111, 32, 0xFF]
+    let (preview, ps, pe) = project_preview(line, 5, 10)
+    assert preview[ps..pe] == "hello"
+    assert preview.starts_with("caf")
+}
+
+test "a long line with multibyte text is cut on char boundaries" {
+    let line: str = ""
+    for _ in 0..200 { line.push("é") }
+    line.push("NEEDLE")
+    for _ in 0..200 { line.push("ü") }
+    let (preview, ps, pe) = project_preview(line, 400, 406)
+    assert preview[ps..pe] == "NEEDLE"
+    assert preview.len() < 260
+}
+
+test "span collection stops at the hit cap" {
+    let data: str = ""
+    for _ in 0..10_000 { data.push("ab ") }
+    let spans: Vec<(u64, u64)> = []
+    project_find_spans_capped(project_finder(ProjectSearchQuery { pattern: "ab", case_sensitive: true })?, data, 4, mut spans)
+    assert spans.len() == 4
+    spans.clear()
+    project_find_spans_capped(project_finder(ProjectSearchQuery { pattern: "a.", regex: true })?, data, 7, mut spans)
+    assert spans.len() == 7
+}
+
+test "search hits carry file offsets and files carry stamps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_offsets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let r = project_search(root, ProjectSearchQuery { pattern: "hello", case_sensitive: true }, project_default_excludes(), 0)?
+        let h = r.hits[1]
+        assert h.rel == "src/main.rs" && h.start == 39 && h.end == 44
+        assert r.files.len() == r.files_matched
+        assert r.files[1].rel == "src/main.rs"
+        assert r.files[1].stamp == project_file_stamp(h.path)
+        assert r.stamp_of(h.path) == project_file_stamp(h.path)
+        assert r.spans_of(h.path) == [(39, 44)]
+    }
+}
+
+test "a search job can run a few files at a time" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_job")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let q = ProjectSearchQuery { pattern: "hello" }
+        let job = ProjectSearchJob.start(root, q, project_default_excludes(), 0)?
+        assert !job.step(1)
+        assert job.result.files_searched == 1
+        let steps: u64 = 1
+        while !job.step(1) { steps += 1 }
+        assert steps >= 3
+        let all = project_search(root, ProjectSearchQuery { pattern: "hello" }, project_default_excludes(), 0)?
+        assert job.result.hits == all.hits
+        let empty = ProjectSearchJob.start(root, ProjectSearchQuery { pattern: "" }, [], 0)?
+        assert empty.done && empty.step(5)
+    }
+}
+
+test "open buffers are searched instead of their disk copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_bufs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let readme = std.path.join(root, "README.md")
+        let bufs: Vec<(str, str)> = [(readme.clone(), "unsaved hello and hello\n")]
+        let job = ProjectSearchJob.start(root, ProjectSearchQuery { pattern: "hello", case_sensitive: true }, project_default_excludes(), 0)?.with_buffers(bufs.view_of())
+        let _ = job.step(0)
+        assert job.result.hits[0].rel == "README.md" && job.result.hits[0].start == 8
+        assert job.result.hits[1].rel == "README.md" && job.result.hits[1].start == 18
+        assert job.result.stamp_of(readme) is .None
+    }
+}
+
+test "replacing spans touches only the given matches and checks they still match" {
+    let q = ProjectSearchQuery { pattern: "foo", case_sensitive: true }
+    let spans: Vec<(u64, u64)> = [(8, 11)]
+    let r = project_replace_spans("foo bar foo baz foo", spans.view_of(), q, "X")?
+    assert r == .Some(("foo bar X baz foo", 1))
+    let moved: Vec<(u64, u64)> = [(9, 12)]
+    assert project_replace_spans("foo bar foo baz foo", moved.view_of(), q, "X")? is .None
+    let re = ProjectSearchQuery { pattern: "(\\w)=(\\d)", regex: true }
+    let two: Vec<(u64, u64)> = [(5, 8), (0, 3)]
+    let swapped = project_replace_spans("a=1, b=2, c=3", two.view_of(), re, "$2=$1")?
+    assert swapped == .Some(("1=a, 2=b, c=3", 2))
+}
+
+test "replacement line breaks follow the file's line endings" {
+    let q = ProjectSearchQuery { pattern: "X", case_sensitive: true }
+    let at: Vec<(u64, u64)> = [(3, 4)]
+    let crlf = project_replace_spans("a\r\nX\r\n", at.view_of(), q, "1\n2")?
+    assert crlf == .Some(("a\r\n1\r\n2\r\n", 1))
+    let at2: Vec<(u64, u64)> = [(2, 3)]
+    let lf = project_replace_spans("a\nX\n", at2.view_of(), q, "1\r\n2")?
+    assert lf == .Some(("a\n1\n2\n", 1))
+}
+
+test "replace in files refuses files changed since the search and keeps permissions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_repl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let script = std.path.join(root, "a.sh")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 493)?
+        std.sys.Fs.close(move fd)?
+        project_write_atomic(script, std.bytes.of_str("echo old\r\necho old\r\n").view_of())?
+        assert std.sys.Fs.stat(script)?.mode & 73 == 73
+        std.sys.write_text(std.path.join(root, "b.txt"), "old\n")?
+        std.sys.write_text(std.path.join(root, "c.txt"), "old\n")?
+        let q = ProjectSearchQuery { pattern: "old", case_sensitive: true }
+        let r = project_search(root, q, [], 3)?
+        assert r.truncated && r.hits.len() == 3
+        std.sys.write_text(std.path.join(root, "b.txt"), "old but newer\n")?
+        let outcomes = project_replace_all(r, q, "new", [])
+        assert outcomes.len() == 2
+        assert outcomes[0].path == script && outcomes[0].replaced == 2 && outcomes[0].error is .None
+        assert outcomes[1].error == .Some(.Changed)
+        assert std.sys.Fs.read_text(script)? == "echo new\r\necho new\r\n"
+        assert std.sys.Fs.stat(script)?.mode & 73 == 73
+        assert std.sys.Fs.read_text(std.path.join(root, "b.txt"))? == "old but newer\n"
+        assert std.sys.Fs.read_text(std.path.join(root, "c.txt"))? == "old\n"
+    }
+}
+
+test "atomic writes go through symlinks and keep the link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_wlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let real = std.path.join(root, "real.txt")
+        let link = std.path.join(root, "link.txt")
+        std.sys.write_text(real, "old")?
+        std.sys.Fs.symlink("real.txt", link)?
+        project_write_atomic(link, std.bytes.of_str("new").view_of())?
+        assert std.sys.Fs.lstat(link)?.kind is std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text(real)? == "new"
+    }
+}
+
+test "replace in files skips open buffers and refuses stale matches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_repl2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let a = std.path.join(root, "a.txt")
+        let b = std.path.join(root, "b.txt")
+        std.sys.write_text(a, "one two\n")?
+        std.sys.write_text(b, "two\n")?
+        let q = ProjectSearchQuery { pattern: "two", case_sensitive: true }
+        let r = project_search(root, q, [], 0)?
+        let skip: Vec<str> = [b.clone()]
+        let outcomes = project_replace_all(r, q, "2", skip.view_of())
+        assert outcomes.len() == 1 && outcomes[0].replaced == 1
+        assert std.sys.Fs.read_text(b)? == "two\n"
+        let stamp = project_file_stamp(a) ?? ProjectFileStamp { len: 0, mtime_ns: 0 }
+        let stale = try project_replace_file(a, stamp, r.hits.view_of()[0..1], q, "2")
+        assert stale.err() == .Some(ProjectReplaceError.Stale)
+    }
+}
+
+test "search results group into folder, file and hit rows" {
+    let r = ProjectSearchResult {}
+    for rel in ["README.md", "src/a.rs", "src/a.rs", "src/sub/b.rs"] {
+        r.hits.push(ProjectSearchHit { path: "/p/$rel", rel: rel.clone(), line: 0, col_start: 0, col_end: 1, preview: "x", preview_start: 0, preview_end: 1 })
+    }
+    let rows = r.as_tree()
+    let shape: Vec<str> = []
+    for row in rows { shape.push("${row.depth}:${row.label}:${row.count}") }
+    assert shape == ["0:README.md:1", "1:x:1", "0:src:3", "1:a.rs:2", "2:x:1", "2:x:1", "1:sub:1", "2:b.rs:1", "3:x:1"]
+    assert rows[5].hit_ix == .Some(2)
+}
+
+priv fn project_test_hit(rel: str) -> ProjectSearchHit {
+    ProjectSearchHit { path: "/p/$rel", rel: rel.clone(), line: 0, col_start: 0, col_end: 1, preview: "x", preview_start: 0, preview_end: 1 }
+}
+
+test "search tree reopens a folder after a sibling folder and counts every hit once" {
+    let r = ProjectSearchResult {}
+    for rel in ["a/x.rs", "a/b/y.rs", "a/b/y.rs", "a/z.rs", "c/d/e/w.rs"] { r.hits.push(project_test_hit(rel)) }
+    let shape: Vec<str> = []
+    for row in r.as_tree() {
+        if row.hit_ix is .None { shape.push("${row.depth}:${row.path}:${row.count}") }
+    }
+    assert shape == ["0:a:4", "1:a/x.rs:1", "1:a/b:2", "2:a/b/y.rs:2", "1:a/z.rs:1", "0:c:1", "1:c/d:1", "2:c/d/e:1", "3:c/d/e/w.rs:1"]
+}
+
+test "search tree grouping stays fast for many folders" {
+    let r = ProjectSearchResult {}
+    for i in 0..4000 { r.hits.push(project_test_hit("d${i}/sub/f.rs")) }
+    let rows = r.as_tree()
+    assert rows.len() == 4000 * 4
+    assert rows[0].count == 1 && rows[1].count == 1
+}
+
+test "refreshing a deleted folder removes it and stale folders re-list on demand" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("brio_stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        project_fixture(root)?
+        let t = ProjectTree.open([root.clone()], project_default_excludes())
+        let .Some(nested) = t.reveal(std.path.join(root, "src/nested/util.rs")) else { assert false; return }
+        assert t.refresh_stale() == 0
+        std.sys.Fs.remove_tree(std.path.join(root, "src/nested"))?
+        t.refresh(std.path.join(root, "src/nested"))
+        assert t.find(std.path.join(root, "src/nested")) is .None
+        assert t.nodes[nested.index()].name == "util.rs"
+        // Folder mtimes may tick coarsely; let the clock move past the last listing.
+        std.time.sleep(std.time.millis(30))
+        std.sys.write_text(std.path.join(root, "src/fresh.rs"), "x")?
+        std.sys.write_text(std.path.join(root, "top.txt"), "x")?
+        assert t.refresh_stale() == 2
+        assert t.find(std.path.join(root, "src/fresh.rs")) is .Some(_)
+        assert t.find(std.path.join(root, "top.txt")) is .Some(_)
+        assert t.refresh_stale() == 0
+        std.sys.write_text(std.path.join(root, "src/later.rs"), "x")?
+        let .Some(src) = t.find(std.path.join(root, "src")) else { assert false; return }
+        t.refresh_folder(src)
+        assert t.find(std.path.join(root, "src/later.rs")) is .Some(_)
+    }
+}
+
+test "a folder with many files refreshes and keeps child ids" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_wide")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        for i in 0..600 { std.sys.write_text(std.path.join(root, "f${i}.txt"), "")? }
+        let t = ProjectTree.open([root.clone()], [])
+        let before = t.nodes.len()
+        let .Some(f7) = t.find(std.path.join(root, "f7.txt")) else { assert false; return }
+        t.refresh_all()
+        assert t.nodes.len() == before
+        assert t.find(std.path.join(root, "f7.txt")) == .Some(f7)
+    }
+}
+
+test "symlinked folders do not loop the tree or quick open" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_loop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, "a"))?
+        std.sys.write_text(std.path.join(root, "a/x.txt"), "hello")?
+        std.sys.Fs.symlink("..", std.path.join(root, "a/up"))?
+        let files = project_list_files(root, [], 0)
+
+        assert files == ["a/x.txt"]
+        let r = project_search(root, ProjectSearchQuery { pattern: "hello" }, [], 0)?
+        assert r.hits.len() == 1
+        let t = ProjectTree.open([root.clone()], [])
+        let .Some(link) = t.reveal(std.path.join(root, "a/up")) else { assert false; return }
+        assert t.nodes[link.index()].is_dir
+        let .Some(deep) = t.reveal(std.path.join(root, "a/up/a/up/a/x.txt")) else { assert false; return }
+        assert t.nodes[deep.index()].name == "x.txt"
+        t.refresh_all()
+        assert t.refresh_stale() == 0
+    }
+}
+
+test "quick open lists recent files first and breaks ties by recency" {
+    let ix = ProjectFileIndex.new(["a/one.rs", "b/two.rs", "c/three.rs", "d/four.rs"])
+    let recent: Vec<str> = ["c/three.rs", "missing.rs", "a/one.rs"]
+    let cache = ProjectQuickCache.new()
+    let empty = ix.query_recent("", recent.view_of(), 0, mut cache)
+    let order: Vec<u64> = []
+    for m in empty { order.push(m.path_ix) }
+    assert order == [2, 0, 1, 3]
+    assert ix.query_recent("", recent.view_of(), 1, mut cache)[0].path_ix == 2
+    let tie = ProjectFileIndex.new(["x/main.rs", "y/main.rs"])
+    let pick: Vec<str> = ["y/main.rs"]
+    assert tie.query_recent("main", pick.view_of(), 0, mut cache)[0].path_ix == 1
+    let fresh = ProjectQuickCache.new()
+    assert tie.query_recent("main", [], 0, mut fresh)[0].path_ix == 0
+}
+
+test "quick open narrows from the previous keystroke and matches a full scan" {
+    let files: Vec<str> = []
+    for i in 0..300 { files.push("src/mod${i % 17}/file_${i}.rs") }
+    files.push("docs/readme.md")
+    let ix = ProjectFileIndex.new(files.clone())
+    let cache = ProjectQuickCache.new()
+    for q in ["f", "fi", "fil", "file_1", "file_12", "file_1", "m", "md"] {
+        let typed = ix.query_recent(q, [], 20, mut cache)
+        assert typed == ix.query(q, 20)
+    }
+    let small = ProjectFileIndex.new(["zz.md"])
+    assert small.query_recent("mdx", [], 20, mut cache).is_empty()
+    assert small.query_recent("z", [], 20, mut cache).len() == 1
+}
+
+test "go-to suffixes split off the file query" {
+    assert project_parse_goto("src/a.rs:12:4") == ProjectGoto { query: "src/a.rs", line: .Some(12), col: .Some(4) }
+    assert project_parse_goto("src/a.rs:12") == ProjectGoto { query: "src/a.rs", line: .Some(12) }
+    assert project_parse_goto("src/a.rs:") == ProjectGoto { query: "src/a.rs" }
+    assert project_parse_goto(":42") == ProjectGoto { query: "", line: .Some(42) }
+    assert project_parse_goto("  main  ") == ProjectGoto { query: "main" }
+    assert project_parse_goto("a.rs#L10") == ProjectGoto { query: "a.rs", line: .Some(10) }
+    assert project_parse_goto("a.rs#L10C3") == ProjectGoto { query: "a.rs", line: .Some(10), col: .Some(3) }
+    assert project_parse_goto("a.rs#L10-L20") == ProjectGoto { query: "a.rs", line: .Some(10) }
+    assert project_parse_goto("a.rs:0") == ProjectGoto { query: "a.rs" }
+    assert project_parse_goto("a.rs:99999999999999999999999") == ProjectGoto { query: "a.rs" }
+    assert project_parse_goto("v1.2") == ProjectGoto { query: "v1.2" }
+    assert project_parse_goto("#Lx") == ProjectGoto { query: "#Lx" }
+}
+
+test "file names are validated" {
+    assert project_valid_name("a.txt") && project_valid_name(".env") && project_valid_name("..x")
+    assert !project_valid_name("") && !project_valid_name(".") && !project_valid_name("..")
+    assert !project_valid_name("a/b") && !project_valid_name("a\x00b")
+    let long: str = ""
+    for _ in 0..256 { long.push("x") }
+    assert !project_valid_name(long)
+}
+
+test "file operation errors read as one-line messages" {
+    assert ProjectFsError { kind: .Exists, path: "/p/a.txt" }.message() == "a.txt already exists"
+    assert ProjectFsError { kind: .InvalidName, path: "a/b" }.message().contains("not a valid")
+    assert ProjectFsError { kind: .Io, path: "/p/x", io: .Some(.Denied) }.message().starts_with("cannot change x")
+}
+
+test "copy names follow the copy, copy 2 pattern" {
+    assert project_copy_name("a.txt", false, 1) == "a copy.txt"
+    assert project_copy_name("a.txt", false, 3) == "a copy 3.txt"
+    assert project_copy_name(".env", false, 1) == ".env copy"
+    assert project_copy_name("src.v2", true, 2) == "src.v2 copy 2"
+    assert project_copy_name("Makefile", false, 1) == "Makefile copy"
+}
+
+test "relative and absolute path text" {
+    let roots: Vec<str> = ["/p", "/p/sub", "/q/"]
+    assert project_relative_path(roots.view_of(), "/p/a/b.rs") == "a/b.rs"
+    assert project_relative_path(roots.view_of(), "/p/sub/c.rs") == "c.rs"
+    assert project_relative_path(roots.view_of(), "/q") == "."
+    assert project_relative_path(roots.view_of(), "/elsewhere/x") == "/elsewhere/x"
+    assert project_absolute_path("/p/./a//b/../c") == "/p/a/c"
+}
+
+test "creating files and folders refuses names, escapes and existing entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_ops")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let root = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(base, "outside"))?
+        std.sys.Fs.symlink(std.path.join(base, "outside"), std.path.join(root, "escape"))?
+        let roots: Vec<str> = [root.clone()]
+        let f = project_create_file(roots.view_of(), std.path.join(root, "src"), "new.rs")?
+        assert f == std.path.join(root, "src/new.rs") && std.sys.Fs.read_text(f)? == ""
+        let dup = try project_create_file(roots.view_of(), std.path.join(root, "src"), "new.rs")
+        assert (dup.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .Exists
+        let dir = project_create_folder(roots.view_of(), root, "docs")?
+        assert std.sys.Fs.stat(dir)?.kind is std.sys.FileKind.Dir
+        let again = try project_create_folder(roots.view_of(), root, "docs")
+        assert (again.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .Exists
+        for bad in ["", ".", "..", "a/b"] {
+            let r = try project_create_file(roots.view_of(), root, bad)
+            assert (r.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .InvalidName
+        }
+        let up = try project_create_file(roots.view_of(), std.path.join(root, ".."), "x.txt")
+        assert (up.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .OutsideRoots
+        let via_link = try project_create_file(roots.view_of(), std.path.join(root, "escape"), "x.txt")
+        assert (via_link.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .OutsideRoots
+        assert !(std.sys.Fs.exists(std.path.join(base, "outside/x.txt"))?)
+        assert !(std.sys.Fs.exists(std.path.join(base, "x.txt"))?)
+    }
+}
+
+test "rename, move and duplicate never overwrite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_mv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/inner"))?
+        std.sys.write_text(std.path.join(root, "src/a.rs"), "a")?
+        std.sys.write_text(std.path.join(root, "src/b.rs"), "b")?
+        std.sys.write_text(std.path.join(root, "src/inner/c.rs"), "c")?
+        let roots: Vec<str> = [root.clone()]
+        let taken = try project_rename(roots.view_of(), std.path.join(root, "src/a.rs"), "b.rs")
+        assert (taken.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .Exists
+        assert std.sys.Fs.read_text(std.path.join(root, "src/b.rs"))? == "b"
+        let renamed = project_rename(roots.view_of(), std.path.join(root, "src/a.rs"), "z.rs")?
+        assert renamed == std.path.join(root, "src/z.rs") && std.sys.Fs.read_text(renamed)? == "a"
+        let root_rename = try project_rename(roots.view_of(), root, "other")
+        assert (root_rename.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .IsRoot
+        let into = try project_move(roots.view_of(), std.path.join(root, "src"), std.path.join(root, "src/inner"))
+        assert (into.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .IntoItself
+        let moved = project_move(roots.view_of(), std.path.join(root, "src/z.rs"), std.path.join(root, "src/inner"))?
+        assert moved == std.path.join(root, "src/inner/z.rs")
+        std.sys.write_text(std.path.join(root, "src/z.rs"), "again")?
+        let clash = try project_move(roots.view_of(), std.path.join(root, "src/z.rs"), std.path.join(root, "src/inner"))
+        assert (clash.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .Exists
+        let c1 = project_duplicate(roots.view_of(), std.path.join(root, "src/b.rs"))?
+        let c2 = project_duplicate(roots.view_of(), std.path.join(root, "src/b.rs"))?
+        assert c1 == std.path.join(root, "src/b copy.rs") && c2 == std.path.join(root, "src/b copy 2.rs")
+        assert std.sys.Fs.read_text(c2)? == "b"
+        let d = project_duplicate(roots.view_of(), std.path.join(root, "src/inner"))?
+        assert d == std.path.join(root, "src/inner copy")
+        assert std.sys.Fs.read_text(std.path.join(d, "c.rs"))? == "c"
+        let gone = try project_duplicate(roots.view_of(), std.path.join(root, "nope.rs"))
+        assert (gone.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .NotFound
+    }
+}
+
+test "deleting moves to the xdg trash with a trashinfo and unique names" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_trash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let root = std.path.join(base, "my proj")
+        let trash = std.path.join(base, "share/Trash")
+        std.sys.Fs.make_dir_all(std.path.join(root, "dir"))?
+        std.sys.write_text(std.path.join(root, "a.txt"), "1")?
+        std.sys.write_text(std.path.join(root, "dir/a.txt"), "2")?
+        let roots: Vec<str> = [root.clone()]
+        let when = std.time.utc(std.time.Timestamp { ns: 86_400_000_000_123 })
+        let first = project_trash(roots.view_of(), std.path.join(root, "a.txt"), trash, when)?
+        assert first == std.path.join(trash, "files/a.txt")
+        assert !(std.sys.Fs.exists(std.path.join(root, "a.txt"))?)
+        let info = std.sys.Fs.read_text(std.path.join(trash, "info/a.txt.trashinfo"))?
+        assert info.starts_with("[Trash Info]\nPath=/") && info.contains("/my%20proj/a.txt\n")
+        assert info.contains("DeletionDate=1970-01-02T00:00:00")
+        let second = project_trash(roots.view_of(), std.path.join(root, "dir/a.txt"), trash, when)?
+        assert second == std.path.join(trash, "files/a.2.txt")
+        assert std.sys.Fs.read_text(second)? == "2"
+        assert std.sys.Fs.exists(std.path.join(trash, "info/a.2.txt.trashinfo"))?
+        let root_del = try project_trash(roots.view_of(), root, trash, when)
+        assert (root_del.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .IsRoot
+        let no_trash = try project_trash(roots.view_of(), std.path.join(root, "dir"), "relative/Trash", when)
+        assert (no_trash.err() ?? ProjectFsError { kind: .Io, path: "" }).kind == .NoTrash
+        assert std.sys.Fs.exists(std.path.join(root, "dir"))?
+    }
+}
+
+test "trash info percent-encodes the path" {
+    let when = std.time.utc(std.time.Timestamp { ns: 0 })
+    assert project_trash_info("/a b/é%.txt", when) == "[Trash Info]\nPath=/a%20b/%C3%A9%25.txt\nDeletionDate=1970-01-01T00:00:00\n"
+}

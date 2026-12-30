@@ -1,0 +1,186 @@
+/// CSV/TSV spreadsheet table preview model backed by `pkg/csv`, with case-insensitive filtering
+/// and numeric-aware column sorting.
+namespace brio
+
+priv const TABLE_PREVIEW_MIN_COL_WIDTH: u64 = 3
+priv const TABLE_PREVIEW_MAX_COL_WIDTH: u64 = 48
+
+/// Parsed tabular preview state: headers, data rows, capped display column widths, filter, and sort.
+@derive(Eq, Show)
+pub struct TablePreview {
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub col_widths: Vec<u64>
+    pub filter: str = ""
+    pub sort_col: Option<u64> = .None
+    pub sort_desc: bool = false
+    pub delimiter: u8 = ','
+}
+
+priv fn table_preview_split_lines(text: str, delim: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for line in text.lines() {
+        out.push(line.split(delim))
+    }
+    out
+}
+
+priv fn table_preview_parse_csv_records(text: str, delimiter: u8) -> Vec<Vec<str>> {
+    let raw: [u8] = text
+    let bom = csv.bom_len(raw)
+    let data = raw[bom..raw.len()]
+    if data.len() == 0 {
+        return []
+    }
+    let opts = csv.Options { delimiter }
+    let parsed: Vec<Vec<str>> = []
+    let ok: bool = true
+    try {
+        csv.for_each_record(data, opts) { _row, rec =>
+            let fields: Vec<str> = Vec.with_capacity(rec.len())
+            for i in 0..rec.len() {
+                fields.push(std.text.from_utf8_lossy(rec.field(i)))
+            }
+            parsed.push(move fields)
+        }?
+    } catch {
+        csv.Error.UnclosedQuote { .. }
+            | csv.Error.BareQuote { .. }
+            | csv.Error.TrailingAfterQuote { .. }
+            | csv.Error.FieldTooLarge { .. }
+            | csv.Error.TooManyFields { .. } => { ok = false },
+    }
+    if ok {
+        parsed
+    } else {
+        let sep = std.text.Builder.with_capacity(1)
+        if delimiter < 128 {
+            sep.push_byte(delimiter)
+        } else {
+            sep.push_byte(',')
+        }
+        table_preview_split_lines(text[bom..text.len()], sep.finish())
+    }
+}
+
+priv fn table_preview_compute_widths(headers: [str], rows: [Vec<str>]) -> Vec<u64> {
+    let cols = headers.len()
+    for r in rows {
+        if r.len() > cols {
+            cols = r.len()
+        }
+    }
+    let widths: Vec<u64> = Vec.filled(cols, TABLE_PREVIEW_MIN_COL_WIDTH)
+    for i in 0..headers.len() {
+        let w = std.num.clamp(headers[i].char_count(), TABLE_PREVIEW_MIN_COL_WIDTH, TABLE_PREVIEW_MAX_COL_WIDTH)
+        if w > widths[i] {
+            widths[i] = w
+        }
+    }
+    for r in rows {
+        for i in 0..r.len() {
+            let w = std.num.clamp(r[i].char_count(), TABLE_PREVIEW_MIN_COL_WIDTH, TABLE_PREVIEW_MAX_COL_WIDTH)
+            if w > widths[i] {
+                widths[i] = w
+            }
+        }
+    }
+    widths
+}
+
+/// Parses `text` into a [[TablePreview]] using `pkg/csv` for CSV (or custom non-tab delimiters)
+/// and direct tab-splitting for TSV (`delimiter == '\t'`).
+pub fn table_preview_parse(text: str, delimiter: u8) -> TablePreview {
+    let all = if delimiter == '\t' {
+        let raw: [u8] = text
+        let bom = csv.bom_len(raw)
+        table_preview_split_lines(text[bom..text.len()], "\t")
+    } else {
+        table_preview_parse_csv_records(text, delimiter)
+    }
+    if all.is_empty() {
+        return TablePreview { headers: [], rows: [], col_widths: [], delimiter }
+    }
+    let headers = all[0].clone()
+    let rows: Vec<Vec<str>> = Vec.with_capacity(all.len() - 1)
+    for i in 1..all.len() {
+        rows.push(all[i].clone())
+    }
+    let col_widths = table_preview_compute_widths(headers.view_of(), rows.view_of())
+    TablePreview { headers, rows, col_widths, delimiter }
+}
+
+priv fn table_preview_try_number(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return .None }
+    if v != v {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn table_preview_cell(row: [str], col: u64) -> str {
+    if col < row.len() { row[col].clone() } else { "" }
+}
+
+priv fn table_preview_cmp_cells(a: str, b: str) -> Ordering {
+    if table_preview_try_number(a) is .Some(fa) && table_preview_try_number(b) is .Some(fb) {
+        if fa < fb { return Ordering.Less }
+        if fa > fb { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    let c = std.text.cmp(std.text.lower(a), std.text.lower(b))
+    if c != Ordering.Equal { c } else { std.text.cmp(a, b) }
+}
+
+/// Returns indices into `t.rows` matching `t.filter` (case-insensitive substring across any cell),
+/// sorted by `t.sort_col` (numeric-aware when both cells parse as numbers) and `t.sort_desc`.
+pub fn table_preview_visible_rows(t: TablePreview) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let has_filter = !t.filter.is_empty()
+    let needle = if has_filter { std.text.lower(t.filter) } else { "" }
+    for r in 0..t.rows.len() {
+        if !has_filter {
+            out.push(r)
+        } else {
+            let matched = for cell in t.rows[r] {
+                if std.text.lower(cell).contains(needle) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matched {
+                out.push(r)
+            }
+        }
+    }
+    if t.sort_col is .Some(col) {
+        let desc = t.sort_desc
+        out.sort_by { a, b =>
+            let va = table_preview_cell(t.rows[a].view_of(), col)
+            let vb = table_preview_cell(t.rows[b].view_of(), col)
+            let ord = table_preview_cmp_cells(va, vb)
+            let dir = if desc {
+                match ord {
+                    Ordering.Less => Ordering.Greater,
+                    Ordering.Greater => Ordering.Less,
+                    Ordering.Equal => Ordering.Equal,
+                }
+            } else {
+                ord
+            }
+            if dir != Ordering.Equal { dir } else { a.cmp(b) }
+        }
+    }
+    out
+}
+
+/// Whether `path` has a `.csv` or `.tsv` extension (ASCII case-insensitive).
+pub fn table_preview_is_table_path(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".csv") || low.ends_with(".tsv")
+}

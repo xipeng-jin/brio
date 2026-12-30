@@ -1,0 +1,477 @@
+/// Messages and the command table. Every user-invokable action is a `Command` row in
+/// `COMMANDS` (palette title + default key chord); key chords use `mods.cmd` for Ctrl on Linux and
+/// Windows (Cmd on macOS) and `opt` for Alt.
+namespace brio
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Command {
+    NewFile
+    Save
+    SaveAll
+    CloseTab
+    QuickOpen
+    CommandPalette
+    GotoLine
+    GotoSymbol
+    Find
+    Replace
+    FindNext
+    FindPrev
+    FindInFiles
+    SearchDialog
+    SplitRight
+    SplitDown
+    FocusNextPane
+    ToggleSidebar
+    ShowExplorer
+    ShowSearch
+    ShowGit
+    ShowOutline
+    ShowPlugins
+    TogglePanel
+    ToggleTerminal
+    NewTerminal
+    SplitTerminal
+    ToggleTerminalTheme
+    RunFile
+    RunConfig
+    EditRunConfigs
+    ShowProblems
+    ShowOutput
+    FormatDocument
+    GotoDefinition
+    FindReferences
+    FindUsages
+    Rename
+    CodeActions
+    Hover
+    TriggerCompletion
+    ToggleInlayHints
+    RestartLsp
+    ToggleComment
+    DuplicateLine
+    MoveLineUp
+    MoveLineDown
+    DeleteLine
+    SelectLine
+    SelectAllOccurrences
+    AddCursorAbove
+    AddCursorBelow
+    Indent
+    Outdent
+    OpenPreview
+    ColorPicker
+    GitRefresh
+    GitCommit
+    GitPush
+    GitPull
+    GitFetch
+    GitShowGraph
+    GitShowChanges
+    GitToggleBlame
+    GitStageFile
+    GitOpenDiff
+    ThemeDark
+    ThemeLight
+    SelectTheme
+    OpenSettings
+    ReloadSettings
+    ReloadPlugins
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    Quit
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    SelectAll
+    NavBack
+    NavForward
+    NewFolder
+    CopyPath
+    CopyRelativePath
+    RevealInExplorer
+    CloseOtherTabs
+    CloseAllTabs
+    CloseSavedTabs
+    TrustFolder
+    RevokeTrust
+    ShowWelcome
+    OpenSettingsUi
+    ShowReleaseNotes
+    CheckForUpdates
+    CollapseExplorer
+    ToggleWordWrap
+    ToggleMinimap
+    ToggleStickyScroll
+    ToggleVimMode
+    ToggleRelativeLines
+    ToggleReadOnly
+    ToggleFocusMode
+    FoldAtCursor
+    FoldAll
+    UnfoldAll
+    ExpandSelection
+    ShrinkSelection
+    CursorUndo
+    CursorRedo
+    JumpToBracket
+    InsertLineBelow
+    InsertLineAbove
+    CopyLineUp
+    CopyLineDown
+    JoinLines
+    TransformUpper
+    TransformLower
+    TransformTitle
+    TransformToggleCase
+    TransformCamel
+    TransformSnake
+    TransformKebab
+    SortLinesAsc
+    SortLinesDesc
+    DedupeLines
+    RemoveBlankLines
+    TrimTrailingWhitespace
+    JsonPretty
+    JsonMinify
+    EscapeUnicode
+    UnescapeUnicode
+    ToggleBookmark
+    NextBookmark
+    PrevBookmark
+    ClearBookmarks
+    ToggleHexView
+    RunHttpRequest
+    ConvertEolLf
+    ConvertEolCrlf
+    ConvertEolCr
+    DetectIndentation
+    ConvertIndentSpaces
+    ConvertIndentTabs
+    ToggleExpandPane
+    PinTab
+    CloseTabsLeft
+    MruNextTab
+    TogglePanelDock
+    TogglePanelMaximize
+    GitFileHistory
+    GitResolveCurrent
+    GitResolveIncoming
+    GitResolveBoth
+}
+
+/// One palette row: `key` is a Unicode scalar (`'a'`) or one of the `KEY_*` codes; `0` = none.
+pub struct CommandSpec {
+    pub cmd: Command
+    pub title: str
+    pub key: u32
+    pub ctrl: bool
+    pub shift: bool
+    pub alt: bool
+}
+
+pub const KEY_F1: u32 = 0x1_0001
+pub const KEY_F2: u32 = 0x1_0002
+pub const KEY_F3: u32 = 0x1_0003
+pub const KEY_F5: u32 = 0x1_0005
+pub const KEY_F6: u32 = 0x1_0006
+pub const KEY_F12: u32 = 0x1_000C
+pub const KEY_UP: u32 = 0x1_0101
+pub const KEY_DOWN: u32 = 0x1_0102
+pub const KEY_TAB: u32 = 0x1_0103
+pub const KEY_LEFT: u32 = 0x1_0104
+pub const KEY_RIGHT: u32 = 0x1_0105
+
+/// Every command with its palette title and default chord. Alt+letter is avoided: on Linux it
+/// arrives as typed text, not a key. Ctrl+Q and F11 belong to the window system.
+pub const COMMANDS: [CommandSpec; 156] = [
+    CommandSpec { cmd: .NewFile, title: "File: New File", key: 'n', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .Save, title: "File: Save", key: 's', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .SaveAll, title: "File: Save All", key: 's', ctrl: true, shift: false, alt: true },
+    CommandSpec { cmd: .CloseTab, title: "View: Close Tab", key: 'w', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .QuickOpen, title: "Go to File...", key: 'p', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .CommandPalette, title: "Show All Commands", key: 'p', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .GotoLine, title: "Go to Line...", key: 'g', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .GotoSymbol, title: "Go to Symbol in File...", key: 'o', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .Find, title: "Find", key: 'f', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .Replace, title: "Replace", key: 'h', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .FindNext, title: "Find Next", key: KEY_F3, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .FindPrev, title: "Find Previous", key: KEY_F3, ctrl: false, shift: true, alt: false },
+    CommandSpec { cmd: .FindInFiles, title: "Search: Find in Files", key: 'f', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .SearchDialog, title: "Search: Open Search Dialog", key: 'f', ctrl: true, shift: false, alt: true },
+    CommandSpec { cmd: .SplitRight, title: "View: Split Editor Right", key: '\\', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .SplitDown, title: "View: Split Editor Down", key: '\\', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .FocusNextPane, title: "View: Focus Next Editor Group", key: KEY_F6, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleSidebar, title: "View: Toggle Sidebar", key: 'b', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .ShowExplorer, title: "View: Show Explorer", key: 'e', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ShowSearch, title: "View: Show Search", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ShowGit, title: "View: Show Source Control", key: 'g', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ShowOutline, title: "View: Show Outline", key: 'u', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ShowPlugins, title: "Plugins: Show Installed Plugins", key: 'x', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .TogglePanel, title: "View: Toggle Panel", key: 'j', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleTerminal, title: "Terminal: Toggle Terminal", key: '`', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .NewTerminal, title: "Terminal: New Terminal", key: '`', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .SplitTerminal, title: "Terminal: Split Terminal", key: '5', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ToggleTerminalTheme, title: "Terminal: Toggle Light/Dark Theme", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RunFile, title: "Run: Run Current File in Terminal", key: KEY_F5, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RunConfig, title: "Run: Run Configuration...", key: KEY_F5, ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .EditRunConfigs, title: "Run: Edit Run Configurations (.brio/run.json)", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ShowProblems, title: "View: Show Problems", key: 'm', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ShowOutput, title: "View: Show Output", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .FormatDocument, title: "Format Document", key: 'i', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .GotoDefinition, title: "Go to Definition", key: KEY_F12, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .FindReferences, title: "Find All References", key: KEY_F12, ctrl: false, shift: true, alt: false },
+    CommandSpec { cmd: .FindUsages, title: "Find Usages (without language server)", key: KEY_F12, ctrl: false, shift: false, alt: true },
+    CommandSpec { cmd: .Rename, title: "Rename Symbol", key: KEY_F2, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CodeActions, title: "Quick Fix / Code Actions", key: '.', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .Hover, title: "Show Hover", key: 'i', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .TriggerCompletion, title: "Trigger Suggest", key: ' ', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleInlayHints, title: "Toggle Inlay Hints", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RestartLsp, title: "Restart Language Server", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleComment, title: "Toggle Line Comment", key: '/', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .DuplicateLine, title: "Duplicate Line Down", key: KEY_DOWN, ctrl: true, shift: true, alt: true },
+    CommandSpec { cmd: .MoveLineUp, title: "Move Line Up", key: KEY_UP, ctrl: false, shift: false, alt: true },
+    CommandSpec { cmd: .MoveLineDown, title: "Move Line Down", key: KEY_DOWN, ctrl: false, shift: false, alt: true },
+    CommandSpec { cmd: .DeleteLine, title: "Delete Line", key: 'k', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .SelectLine, title: "Expand Line Selection", key: 'l', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .SelectAllOccurrences, title: "Select All Occurrences", key: 'l', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .AddCursorAbove, title: "Add Cursor Above", key: KEY_UP, ctrl: false, shift: true, alt: true },
+    CommandSpec { cmd: .AddCursorBelow, title: "Add Cursor Below", key: KEY_DOWN, ctrl: false, shift: true, alt: true },
+    CommandSpec { cmd: .Indent, title: "Indent Line", key: ']', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .Outdent, title: "Outdent Line", key: '[', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .OpenPreview, title: "Markdown/LaTeX: Open Preview to the Side", key: 'v', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ColorPicker, title: "Show Color Picker", key: 'c', ctrl: true, shift: false, alt: true },
+    CommandSpec { cmd: .GitRefresh, title: "Git: Refresh", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitCommit, title: "Git: Commit", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitPush, title: "Git: Push", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitPull, title: "Git: Pull", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitFetch, title: "Git: Fetch", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitShowGraph, title: "Git: Show Commit Graph", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitShowChanges, title: "Git: Open All Changes", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitToggleBlame, title: "Git: Toggle Blame", key: 'b', ctrl: true, shift: false, alt: true },
+    CommandSpec { cmd: .GitStageFile, title: "Git: Stage Current File", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitOpenDiff, title: "Git: Open Changes (Side by Side)", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ThemeDark, title: "Preferences: Dark Theme", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ThemeLight, title: "Preferences: Light Theme", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .SelectTheme, title: "Preferences: Color Theme...", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .OpenSettingsUi, title: "Preferences: Open Settings", key: ',', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .OpenSettings, title: "Preferences: Open Settings (JSON)", key: ',', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .ReloadSettings, title: "Preferences: Reload Settings", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ReloadPlugins, title: "Plugins: Reload Plugins", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ZoomIn, title: "View: Zoom In", key: '=', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .ZoomOut, title: "View: Zoom Out", key: '-', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .ZoomReset, title: "View: Reset Zoom", key: '0', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .Quit, title: "Quit", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .Undo, title: "Edit: Undo", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .Redo, title: "Edit: Redo", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .Cut, title: "Edit: Cut", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .Copy, title: "Edit: Copy", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .Paste, title: "Edit: Paste", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .SelectAll, title: "Edit: Select All", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .NavBack, title: "Go Back", key: KEY_LEFT, ctrl: false, shift: false, alt: true },
+    CommandSpec { cmd: .NavForward, title: "Go Forward", key: KEY_RIGHT, ctrl: false, shift: false, alt: true },
+    CommandSpec { cmd: .NewFolder, title: "File: New Folder...", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CopyPath, title: "File: Copy Path of Active File", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CopyRelativePath, title: "File: Copy Relative Path of Active File", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RevealInExplorer, title: "File: Reveal Active File in Explorer", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CloseOtherTabs, title: "View: Close Other Tabs", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CloseAllTabs, title: "View: Close All Tabs", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CloseSavedTabs, title: "View: Close Saved Tabs", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TrustFolder, title: "Workspace: Trust This Folder", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RevokeTrust, title: "Workspace: Revoke Trust", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ShowWelcome, title: "Help: Welcome", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ShowReleaseNotes, title: "Help: Release Notes", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CheckForUpdates, title: "Help: Check for Updates...", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CollapseExplorer, title: "Explorer: Collapse Folders", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleWordWrap, title: "View: Toggle Word Wrap", key: 'z', ctrl: true, shift: false, alt: true },
+    CommandSpec { cmd: .ToggleMinimap, title: "View: Toggle Minimap", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleStickyScroll, title: "View: Toggle Sticky Scroll", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleVimMode, title: "Editor: Toggle Vim Mode", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleRelativeLines, title: "View: Toggle Relative Line Numbers", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleReadOnly, title: "File: Toggle Read-Only Mode", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleFocusMode, title: "View: Toggle Focus Mode", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .FoldAtCursor, title: "Fold: Toggle Fold at Cursor", key: '[', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .FoldAll, title: "Fold: Fold All", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .UnfoldAll, title: "Fold: Unfold All", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ExpandSelection, title: "Selection: Expand Selection", key: KEY_RIGHT, ctrl: false, shift: true, alt: true },
+    CommandSpec { cmd: .ShrinkSelection, title: "Selection: Shrink Selection", key: KEY_LEFT, ctrl: false, shift: true, alt: true },
+    CommandSpec { cmd: .CursorUndo, title: "Selection: Cursor Undo", key: 'u', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .CursorRedo, title: "Selection: Cursor Redo", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .JumpToBracket, title: "Go to Matching Bracket", key: 'm', ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .InsertLineBelow, title: "Edit: Insert Line Below", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .InsertLineAbove, title: "Edit: Insert Line Above", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CopyLineUp, title: "Edit: Copy Line Up", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CopyLineDown, title: "Edit: Copy Line Down", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .JoinLines, title: "Edit: Join Lines", key: 'j', ctrl: true, shift: true, alt: false },
+    CommandSpec { cmd: .TransformUpper, title: "Transform to Uppercase", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformLower, title: "Transform to Lowercase", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformTitle, title: "Transform to Title Case", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformToggleCase, title: "Transform: Toggle Case", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformCamel, title: "Transform to camelCase", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformSnake, title: "Transform to snake_case", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TransformKebab, title: "Transform to kebab-case", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .SortLinesAsc, title: "Sort Lines Ascending", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .SortLinesDesc, title: "Sort Lines Descending", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .DedupeLines, title: "Remove Duplicate Lines", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RemoveBlankLines, title: "Remove Blank Lines", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TrimTrailingWhitespace, title: "Trim Trailing Whitespace", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .JsonPretty, title: "JSON: Pretty Print", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .JsonMinify, title: "JSON: Minify", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .EscapeUnicode, title: "Unicode: Escape Non-ASCII", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .UnescapeUnicode, title: "Unicode: Unescape \\uXXXX", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleBookmark, title: "Bookmarks: Toggle Bookmark", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .NextBookmark, title: "Bookmarks: Jump to Next", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .PrevBookmark, title: "Bookmarks: Jump to Previous", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ClearBookmarks, title: "Bookmarks: Clear All", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleHexView, title: "View: Open Hex Viewer", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .RunHttpRequest, title: "HTTP: Run Request at Cursor", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ConvertEolLf, title: "Change End of Line Sequence to LF", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ConvertEolCrlf, title: "Change End of Line Sequence to CRLF", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ConvertEolCr, title: "Change End of Line Sequence to CR", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .DetectIndentation, title: "Indentation: Detect from Content", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ConvertIndentSpaces, title: "Indentation: Convert to Spaces", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ConvertIndentTabs, title: "Indentation: Convert to Tabs", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .ToggleExpandPane, title: "View: Maximize / Restore Editor Group", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .PinTab, title: "View: Pin / Unpin Tab", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .CloseTabsLeft, title: "View: Close Tabs to the Left", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .MruNextTab, title: "View: Switch to Recent Tab", key: KEY_TAB, ctrl: true, shift: false, alt: false },
+    CommandSpec { cmd: .TogglePanelDock, title: "View: Move Panel Between Bottom and Right", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .TogglePanelMaximize, title: "View: Maximize / Restore Panel", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitFileHistory, title: "Git: Show Current File History", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitResolveCurrent, title: "Git Merge: Accept Current Change", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitResolveIncoming, title: "Git Merge: Accept Incoming Change", key: 0, ctrl: false, shift: false, alt: false },
+    CommandSpec { cmd: .GitResolveBoth, title: "Git Merge: Accept Both Changes", key: 0, ctrl: false, shift: false, alt: false },
+]
+
+/// The palette title of `c`.
+pub fn Command.title(c: Command) -> str {
+    for s in COMMANDS {
+        if s.cmd == c { return s.title.clone() }
+    }
+    ""
+}
+
+/// The chord text of `c` (`Ctrl+Shift+P`), empty when it has none.
+pub fn Command.chord(c: Command) -> str {
+    for s in COMMANDS {
+        if s.cmd == c { return command_chord_text(s) }
+    }
+    ""
+}
+
+/// `ui.KeyIn` for a `CommandSpec.key` code.
+pub fn command_key_in(key: u32) -> Option<ui.KeyIn> {
+    if key == 0 { return .None }
+    if key == KEY_UP { return .Some(.Up) }
+    if key == KEY_DOWN { return .Some(.Down) }
+    if key == KEY_TAB { return .Some(.Tab) }
+    if key == KEY_LEFT { return .Some(.Left) }
+    if key == KEY_RIGHT { return .Some(.Right) }
+    if key == ' ' { return .Some(.Space) }
+    if key >= 0x1_0001 && key <= 0x1_000C { return .Some(.F { n: (key - 0x1_0000).to_u8() }) }
+    .Some(.Char { ch: key })
+}
+
+/// Human-readable chord text such as `Ctrl+Shift+P`.
+pub fn command_chord_text(s: CommandSpec) -> str {
+    if s.key == 0 { return "" }
+    let out = ""
+    if s.ctrl { out.push(if std.os.target() is .MacOs { "Cmd+" } else { "Ctrl+" }) }
+    if s.alt { out.push(if std.os.target() is .MacOs { "Opt+" } else { "Alt+" }) }
+    if s.shift { out.push("Shift+") }
+    if s.key == KEY_UP { out.push("Up") } else if s.key == KEY_DOWN { out.push("Down") } else if s.key == KEY_LEFT { out.push("Left") } else if s.key == KEY_RIGHT { out.push("Right") } else if s.key == KEY_TAB { out.push("Tab") } else if s.key == ' ' { out.push("Space") } else if s.key >= 0x1_0001 && s.key <= 0x1_000C {
+        out.push("F")
+        std.text.push_u64(mut out, (s.key - 0x1_0000).to_u64())
+    } else if s.key < 128 {
+        let c = (s.key & 127).to_u8()
+        let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        std.text.push_byte(mut out, up & 127)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum SideView { Explorer, Search, Git, Outline, Plugins }
+
+@derive(Copy, Eq)
+pub enum PanelView { Terminal, Problems, Output }
+
+@derive(Copy, Eq)
+pub enum FindOption { Regex, Case, Word, InSelection, Replace }
+
+@derive(Copy, Eq)
+pub enum SearchOption { Regex, Case, Word, Tree, Expand }
+
+/// Every message the window can send to `on`.
+pub enum Msg {
+    Tick
+    Resized { w: f32, h: f32 }
+    Run(Command)
+    EditorInput { pane: u64, ev: ui.InputEvent }
+    GutterClick { pane: u64, line: u64 }
+    OpenPath(str)
+    OpenAt { path: str, line: u64, col: u64 }
+    TreeToggle(u64)
+    SelectTab { pane: u64, tab: u64 }
+    CloseTabAt { pane: u64, tab: u64 }
+    FocusPane(u64)
+    Side(SideView)
+    Panel(PanelView)
+    FindText(str)
+    ReplaceText(str)
+    FindToggle(FindOption)
+    FindNav(i64)
+    ReplaceOne
+    ReplaceAll
+    CloseFind
+    PaletteText(str)
+    PaletteMove(i64)
+    PalettePick(u64)
+    SearchText(str)
+    SearchReplaceText(str)
+    SearchInclude(str)
+    SearchExclude(str)
+    SearchToggle(SearchOption)
+    SearchRun
+    SearchOpenHit(u64)
+    SearchReplaceAll
+    SearchReplaceAllConfirmed
+    SearchDialogClose
+    ProblemOpen(u64)
+    PreviewJump { buf: u64, line: u64 }
+    ColorHsv { h: f32, s: f32, v: f32, a: f32 }
+    ColorApply
+    PluginRun(u64)
+    PluginToggle(u64)
+    ThemePick(u64)
+    RenameText(str)
+    Dismiss
+    Paste(str)
+    /// Events from language server `slot` (with what each answer was for).
+    LspEvents { slot: u64, ready: bool, inlay: bool, utf8: bool, items: Vec<(Option<LspAsk>, str, LspEvent)> }
+    LspFailed { slot: u64, message: str }
+    Git(GitMsg)
+    Preview(PreviewMsg)
+    Term(TermMsg)
+    /// Menus, dialogs, prompts, notifications, splitters, closing and quitting, file operations.
+    Wb(WbMsg)
+    /// A background job finished (see `BrioHost.poll_jobs`).
+    JobDone(HostJobDone)
+    Settings(SettingsMsg)
+    Start(StartMsg)
+    Update(UpdateMsg)
+    ExplorerKey(ui.KeyIn)
+    ExplorerFilter(str)
+    ExplorerWheel(f32)
+    ConflictReload(u64)
+    ConflictKeep(u64)
+    StatusEolMenu { x: f32, y: f32 }
+    StatusIndentMenu { x: f32, y: f32 }
+    StatusLangMenu { x: f32, y: f32 }
+    SetBufLang { buf: u64, lang: LangId }
+    TableFilter { pane: u64, tab: u64, query: str }
+    TableSort { pane: u64, tab: u64, col: u64 }
+}

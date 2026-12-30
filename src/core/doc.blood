@@ -1,0 +1,1331 @@
+/// Text storage for one open file: a piece table over an immutable original buffer (the file's
+/// bytes, read once) plus an append-only add buffer. Edits never copy the original, so a
+/// gigabyte file stays one allocation, and undo history records runs of those two buffers rather
+/// than byte copies, so deleting or replacing a huge range costs a few pieces. A sparse line index
+/// (a mark at most every `DOC_LINE_MARK` lines and `DOC_MARK_BYTES` bytes of the original) plus
+/// per-piece newline counts keep line lookups bounded regardless of file size or line length.
+/// Offsets are UTF-8 byte offsets; undo groups record the byte edits plus caret selections.
+namespace brio
+
+/// Most lines of the original buffer between two sparse index marks.
+priv const DOC_LINE_MARK: u64 = 1024
+/// Most bytes of the original buffer between two sparse index marks (bounds every count).
+priv const DOC_MARK_BYTES: u64 = 16_384
+/// Largest add-buffer piece, so line lookups inside pasted or formatted text stay bounded.
+priv const DOC_ADD_PIECE_MAX: u64 = 65_536
+/// Bytes copied per window by `Doc.find_all`.
+priv const DOC_FIND_WINDOW: u64 = 1_048_576
+/// Consecutive typing within this window merges into one undo step.
+priv const DOC_MERGE_NS: u64 = 1_000_000_000
+/// Undo history depth.
+priv const DOC_UNDO_MAX: u64 = 2000
+
+@derive(Copy, Eq)
+pub enum DocSource { Orig, Add }
+
+/// One run of the document: `len` bytes of `src` starting at `off`, holding `lines` newlines.
+@derive(Copy, Eq)
+pub struct DocPiece {
+    pub src: DocSource
+    pub off: u64
+    pub len: u64
+    pub lines: u64
+}
+
+/// Line ending style detected on open and used for inserted newlines.
+@derive(Copy, Eq, Hash, Show)
+pub enum DocEol { Lf, CrLf, Cr }
+
+/// Human-readable status-bar label for a line ending style.
+pub fn doc_eol_label(e: DocEol) -> str {
+    match e {
+        .Lf => "LF"
+        .CrLf => "CRLF"
+        .Cr => "CR"
+    }
+}
+
+/// Character encoding of a document on disk.
+@derive(Copy, Eq, Hash, Show)
+pub enum DocEncoding {
+    Utf8
+    Utf8Bom
+    Utf16Le
+    Utf16Be
+    Latin1
+    UnicodeEscapes
+}
+
+/// Human-readable status-bar label for a document encoding.
+pub fn doc_encoding_label(e: DocEncoding) -> str {
+    match e {
+        .Utf8 => "UTF-8"
+        .Utf8Bom => "UTF-8 with BOM"
+        .Utf16Le => "UTF-16 LE"
+        .Utf16Be => "UTF-16 BE"
+        .Latin1 => "Windows-1252"
+        .UnicodeEscapes => "Unicode Escapes"
+    }
+}
+
+/// A caret selection: `anchor` stays put while `head` moves. Both are byte offsets.
+@derive(Copy, Eq, Show)
+pub struct DocSel {
+    pub anchor: u64
+    pub head: u64
+}
+
+pub fn DocSel.caret(at: u64) -> DocSel { DocSel { anchor: at, head: at } }
+
+pub fn DocSel.from(s: DocSel) -> u64 { if s.anchor < s.head { s.anchor } else { s.head } }
+
+pub fn DocSel.to(s: DocSel) -> u64 { if s.anchor < s.head { s.head } else { s.anchor } }
+
+pub fn DocSel.is_empty(s: DocSel) -> bool { s.anchor == s.head }
+
+/// Why an undo group was recorded; consecutive `Typing` groups merge.
+@derive(Copy, Eq)
+pub enum DocEditKind { Typing, Deleting, Other }
+
+/// One replacement in document coordinates: `[from, to)` becomes `text`.
+pub struct DocChange {
+    pub from: u64
+    pub to: u64
+    pub text: Vec<u8>
+}
+
+/// One applied replacement, kept for undo: at `at` (in the coordinates before its step), the
+/// `removed_len` bytes of `removed` were replaced by the `inserted_len` bytes of `inserted`. Both
+/// are runs of the immutable original and append-only add buffers, never byte copies.
+pub struct DocEdit {
+    pub at: u64
+    pub removed: Vec<DocPiece>
+    pub removed_len: u64
+    pub inserted: Vec<DocPiece>
+    pub inserted_len: u64
+}
+
+/// An undo step: edits in ascending, non-overlapping order and the selections around it.
+pub struct DocUndo {
+    pub edits: Vec<DocEdit>
+    pub before: Vec<DocSel>
+    pub after: Vec<DocSel>
+    pub kind: DocEditKind
+    pub time_ns: u64
+}
+
+/// A sparse line index entry: `lines` newlines lie before byte `off` of the original buffer.
+@derive(Copy)
+priv struct DocMark {
+    priv off: u64
+    priv lines: u64
+}
+
+/// One replacement of a splice: `[from, to)` becomes pieces `lo..hi` of the splice's piece list.
+@derive(Copy)
+priv struct DocSplice {
+    priv from: u64
+    priv to: u64
+    priv lo: u64
+    priv hi: u64
+}
+
+/// A document.
+pub struct Doc {
+    priv orig: std.bytes.Bytes
+    priv add: std.bytes.Bytes
+    priv pieces: Vec<DocPiece>
+    priv piece_bytes: Vec<u64>
+    priv piece_lines: Vec<u64>
+    priv marks: Vec<DocMark>
+    priv total_len: u64
+    priv newlines: u64
+    priv undo: Vec<DocUndo>
+    priv redo: Vec<DocUndo>
+    /// Lowest offset changed since `take_changed_from` last ran.
+    priv changed_from: Option<u64>
+    pub eol: DocEol
+    /// Character encoding associated with this document.
+    pub encoding: DocEncoding = .Utf8
+    /// When true, interactive editor commands refuse to mutate this document.
+    pub read_only: bool = false
+    /// Bumped on every change (also the LSP document version).
+    pub rev: u64
+    /// `rev` at the last save or load.
+    pub saved_rev: u64
+}
+
+/// A document over in-memory `text`.
+pub fn Doc.from_str(text: str) -> Doc {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    Doc.from_bytes(move b)
+}
+
+/// A document over `bytes` (any encoding; invalid UTF-8 is kept byte-for-byte).
+pub fn Doc.from_bytes(move bytes: std.bytes.Bytes) -> Doc {
+    let data = bytes.view_of()
+    let marks: Vec<DocMark> = [DocMark { off: 0, lines: 0 }]
+    let newlines = doc_index_lines(data, mut marks)
+    let n = data.len()
+    let eol = doc_detect_eol_bytes(data)
+    let pieces: Vec<DocPiece> = []
+    if n > 0 { pieces.push(DocPiece { src: .Orig, off: 0, len: n, lines: newlines }) }
+    let d = Doc {
+        orig: move bytes
+        add: std.bytes.Bytes.new()
+        pieces
+        piece_bytes: []
+        piece_lines: []
+        marks
+        total_len: n
+        newlines
+        undo: []
+        redo: []
+        changed_from: .None
+        eol
+        rev: 0
+        saved_rev: 0
+    }
+    d.reindex()
+    d
+}
+
+/// Opens `path`, reading it once into the original buffer. Decodes BOM-marked UTF-8 / UTF-16
+/// files and non-UTF-8 text files without NUL bytes via [[doc_decode_bytes]], recording the
+/// detected `encoding`; binary files (NUL bytes without a UTF-16 BOM) stay raw so
+/// [[hex_is_binary]] detects them.
+pub fn Doc.open(path: str) -> Doc needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let raw = bytes.view_of()
+    let has_bom = (raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        || (raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)))
+    if has_bom || ((try std.bytes.validate_utf8(raw)).is_err() && std.bytes.find_byte(raw, 0, raw.len(), 0u8) >= raw.len()) {
+        let (text, enc) = doc_decode_bytes(raw, .None)
+        let d = Doc.from_str(text)
+        d.encoding = enc
+        return d
+    }
+    Doc.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+}
+
+/// Counts line breaks (`\n`, `\r\n`, or standalone `\r`) strictly within `data[a..b]`.
+priv fn doc_count_breaks(data: [u8], a: u64, b: u64) -> u64 {
+    if b <= a { return 0 }
+    let count = std.bytes.count_byte(data[a..b], '\n')
+    let first_cr = std.bytes.find_byte(data, a, b, '\r')
+    if first_cr >= b { return count }
+    let p = first_cr
+    while p < b {
+        if p + 1 >= b || data[p + 1] != '\n' {
+            count += 1
+        }
+        p = std.bytes.find_byte(data, p + 1, b, '\r')
+    }
+    count
+}
+
+/// First index of `\n` or `\r` in `data[from..to]`, or `to` when none.
+priv fn doc_find_break(data: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to {
+        let lim = if to - p > 4096 { p + 4096 } else { to }
+        let q_lf = std.bytes.find_byte(data, p, lim, '\n')
+        let q_cr = std.bytes.find_byte(data, p, q_lf, '\r')
+        if q_cr < q_lf { return q_cr }
+        if q_lf < lim { return q_lf }
+        p = lim
+    }
+    to
+}
+
+/// Offset immediately after the line break starting at `q` inside `data[..end]`.
+priv fn doc_after_break(data: [u8], q: u64, end: u64) -> u64 {
+    if data[q] == '\r' && q + 1 < end && data[q + 1] == '\n' { q + 2 } else { q + 1 }
+}
+
+/// Counts line breaks (`\n`, `\r\n`, and standalone `\r`) in `data`, pushing a mark after every
+/// `DOC_LINE_MARK` lines and at least every `DOC_MARK_BYTES` bytes, so one line of hundreds of
+/// megabytes still gets marks. Marks never split a `\r\n` pair.
+priv fn doc_index_lines(data: [u8], mut marks: Vec<DocMark>) -> u64 {
+    let n = data.len()
+    let count: u64 = 0
+    let last_lines: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let end = if n - pos > DOC_MARK_BYTES { pos + DOC_MARK_BYTES } else { n }
+        if end < n && data[end - 1] == '\r' && data[end] == '\n' {
+            end += 1
+        }
+        let c = doc_count_breaks(data, pos, end)
+        if count + c - last_lines < DOC_LINE_MARK {
+            count += c
+        } else {
+            let p = pos
+            while p < end {
+                let q = doc_find_break(data, p, end)
+                if q >= end { break }
+                let nxt = doc_after_break(data, q, end)
+                count += 1
+                if count - last_lines >= DOC_LINE_MARK && nxt < end {
+                    marks.push(DocMark { off: nxt, lines: count })
+                    last_lines = count
+                }
+                p = nxt
+            }
+        }
+        marks.push(DocMark { off: end, lines: count })
+        last_lines = count
+        pos = end
+    }
+    count
+}
+
+/// Detects the first line ending style in the leading 64 KiB of `data`.
+priv fn doc_detect_eol_bytes(data: [u8]) -> DocEol {
+    let lim = if data.len() > 65536 { 65536 } else { data.len() }
+    let q_cr = std.bytes.find_byte(data, 0, lim, '\r')
+    let q_lf = std.bytes.find_byte(data, 0, lim, '\n')
+    if q_cr < lim && (q_lf >= lim || q_cr < q_lf) {
+        if q_cr + 1 < data.len() && data[q_cr + 1] == '\n' { .CrLf } else { .Cr }
+    } else {
+        .Lf
+    }
+}
+
+/// Byte length.
+pub fn Doc.len(d: Doc) -> u64 { d.total_len }
+
+/// Number of lines (a trailing newline starts one more, empty line).
+pub fn Doc.line_count(d: Doc) -> u64 { d.newlines + 1 }
+
+/// Unsaved changes exist.
+pub fn Doc.is_dirty(d: Doc) -> bool { d.rev != d.saved_rev }
+
+/// The lowest byte offset any edit, undo or redo touched since the last call (`.None` when
+/// nothing changed), then forgets it. Callers invalidate caches (highlight checkpoints, find
+/// matches) from the line of this offset, which also covers edits at other carets.
+pub fn Doc.take_changed_from(mut d: Doc) -> Option<u64> {
+    let c = d.changed_from
+    d.changed_from = .None
+    c
+}
+
+/// Whether piece `i` ends with `\r` and piece `i + 1` starts with `\n` (a CRLF split across pieces).
+priv fn Doc.piece_crlf_seam(d: Doc, i: u64) -> bool {
+    if i + 1 >= d.pieces.len() { return false }
+    let p = d.pieces[i]
+    let q = d.pieces[i + 1]
+    p.len > 0 && q.len > 0
+        && d.src_view(p.src)[p.off + p.len - 1] == '\r'
+        && d.src_view(q.src)[q.off] == '\n'
+}
+
+priv fn Doc.reindex(mut d: Doc) { d.reindex_from(0) }
+
+/// Recomputes the prefix sums from piece `k` on (starting one piece earlier when `k > 0` so a
+/// CRLF seam at `k - 1 | k` stays exact).
+priv fn Doc.reindex_from(mut d: Doc, k: u64) {
+    let clamped = if k > d.piece_bytes.len() { d.piece_bytes.len() } else { k }
+    let from = if clamped > 0 { clamped - 1 } else { 0 }
+    let b: u64 = if from > 0 { d.piece_bytes[from - 1] + d.pieces[from - 1].len } else { 0 }
+    let l: u64 = if from > 0 {
+        let prev_lines = if d.piece_crlf_seam(from - 1) { d.pieces[from - 1].lines - 1 } else { d.pieces[from - 1].lines }
+        d.piece_lines[from - 1] + prev_lines
+    } else {
+        0
+    }
+    d.piece_bytes.truncate(from)
+    d.piece_lines.truncate(from)
+    for i in from..d.pieces.len() {
+        d.piece_bytes.push(b)
+        d.piece_lines.push(l)
+        b += d.pieces[i].len
+        let eff_lines = if d.piece_crlf_seam(i) { d.pieces[i].lines - 1 } else { d.pieces[i].lines }
+        l += eff_lines
+    }
+    d.total_len = b
+    d.newlines = l
+}
+
+/// Index of the last sparse mark at or before `off`.
+priv fn Doc.mark_before(d: Doc, off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = d.marks.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if d.marks[mid].off <= off { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Completed line breaks in the original buffer before byte `off` (scans at most `DOC_MARK_BYTES`).
+priv fn Doc.orig_line_of(d: Doc, off: u64) -> u64 {
+    let data = d.orig.view_of()
+    let m = d.marks[d.mark_before(off)]
+    let end = if off > data.len() { data.len() } else { off }
+    if end <= m.off { return m.lines }
+    let c = doc_count_breaks(data, m.off, end)
+    if end < data.len() && data[end - 1] == '\r' && data[end] == '\n' {
+        m.lines + c - 1
+    } else {
+        m.lines + c
+    }
+}
+
+/// Offset just after the `m`-th line break of the original buffer (`0` for `m == 0`, the buffer's
+/// length past its last line break).
+priv fn Doc.orig_line_start(d: Doc, m: u64) -> u64 {
+    let data = d.orig.view_of()
+    let n = data.len()
+    if m == 0 { return 0 }
+    // The `m`-th line break lies after the last mark with fewer than `m` line breaks before it.
+    let lo: u64 = 0
+    let hi: u64 = d.marks.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if d.marks[mid].lines < m { lo = mid } else { hi = mid }
+    }
+    let pos = d.marks[lo].off
+    let left = m - d.marks[lo].lines
+    while left > 0 {
+        let q = doc_find_break(data, pos, n)
+        if q >= n { return n }
+        pos = doc_after_break(data, q, n)
+        left -= 1
+    }
+    pos
+}
+
+priv fn Doc.src_view(d: Doc, src: DocSource) -> [u8] {
+    match src {
+        .Orig => d.orig.view_of()
+        .Add => d.add.view_of()
+    }
+}
+
+/// Line breaks strictly within `[a, b)` of `src`; bounded work for any range of a piece.
+priv fn Doc.src_newlines(d: Doc, src: DocSource, a: u64, b: u64) -> u64 {
+    if b <= a { return 0 }
+    match src {
+        .Add => doc_count_breaks(d.add.view_of(), a, b)
+        .Orig => {
+            let data = d.orig.view_of()
+            if b - a <= 4 * DOC_MARK_BYTES {
+                doc_count_breaks(data, a, b)
+            } else {
+                let base = d.orig_line_of(b) - d.orig_line_of(a)
+                if b < data.len() && data[b - 1] == '\r' && data[b] == '\n' { base + 1 } else { base }
+            }
+        }
+    }
+}
+
+/// Index of the piece holding byte `off` (`pieces.len()` at the end of the document).
+priv fn Doc.piece_at(d: Doc, off: u64) -> u64 {
+    let n = d.pieces.len()
+    if n == 0 || off >= d.total_len { return n }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if d.piece_bytes[mid] <= off { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Byte at `off`, or `0` past the end.
+pub fn Doc.byte_at(d: Doc, off: u64) -> u8 {
+    let i = d.piece_at(off)
+    if i >= d.pieces.len() { return 0 }
+    let p = d.pieces[i]
+    d.src_view(p.src)[p.off + off - d.piece_bytes[i]]
+}
+
+/// The first offset in `[from, to)` holding byte `b`, or `to` (clamped to the end) when none.
+pub fn Doc.find_byte(d: Doc, from: u64, to: u64, b: u8) -> u64 {
+    let end = if to > d.total_len { d.total_len } else { to }
+    if from >= end { return end }
+    let i = d.piece_at(from)
+    let at = from
+    while at < end && i < d.pieces.len() {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        let lim = if pb + p.len < end { pb + p.len } else { end }
+        let a = p.off + at - pb
+        let z = p.off + lim - pb
+        let q = std.bytes.find_byte(d.src_view(p.src), a, z, b)
+        if q < z { return pb + q - p.off }
+        at = lim
+        i += 1
+    }
+    end
+}
+
+/// The start of the line after the one holding `off` (the document length on the last line).
+/// Walking lines with this is linear in bytes, unlike repeated `line_start` calls.
+pub fn Doc.next_line_start(d: Doc, off: u64) -> u64 {
+    if off >= d.total_len { return d.total_len }
+    let i = d.piece_at(off)
+    let at = off
+    while at < d.total_len && i < d.pieces.len() {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        let a = p.off + at - pb
+        let z = p.off + p.len
+        let v = d.src_view(p.src)
+        let q = doc_find_break(v, a, z)
+        if q < z {
+            let doc_q = pb + q - p.off
+            if v[q] == '\r' && doc_q + 1 < d.total_len && d.byte_at(doc_q + 1) == '\n' {
+                return doc_q + 2
+            }
+            return doc_q + 1
+        }
+        at = pb + p.len
+        i += 1
+    }
+    d.total_len
+}
+
+/// Offset where line `line` starts (clamped to the end).
+pub fn Doc.line_start(d: Doc, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    if line > d.newlines { return d.total_len }
+    let n = d.pieces.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if d.piece_lines[mid] < line { lo = mid } else { hi = mid }
+    }
+    let p = d.pieces[lo]
+    let k = line - d.piece_lines[lo]
+    let pos = match p.src {
+        .Orig => {
+            let data = d.orig.view_of()
+            let end = p.off + p.len
+            if k == p.lines && end < data.len() && p.len > 0 && data[end - 1] == '\r' && data[end] == '\n' {
+                end
+            } else {
+                let g = d.orig_line_of(p.off)
+                d.orig_line_start(g + k)
+            }
+        }
+        .Add => {
+            let data = d.add.view_of()
+            let end = p.off + p.len
+            let q = p.off
+            let left = k
+            while left > 0 && q < end {
+                let br = doc_find_break(data, q, end)
+                if br >= end {
+                    q = end
+                    break
+                }
+                q = doc_after_break(data, br, end)
+                left -= 1
+            }
+            q
+        }
+    }
+    d.piece_bytes[lo] + pos - p.off
+}
+
+/// Offset of the end of line `line`, before its `\n`, `\r\n`, or standalone `\r`.
+pub fn Doc.line_end(d: Doc, line: u64) -> u64 {
+    if line >= d.newlines { return d.total_len }
+    let e = d.line_start(line + 1) - 1
+    if e > 0 && d.byte_at(e) == '\n' && d.byte_at(e - 1) == '\r' { e - 1 } else { e }
+}
+
+/// Line holding byte `off`.
+pub fn Doc.line_of(d: Doc, off: u64) -> u64 {
+    if off >= d.total_len { return d.newlines }
+    let i = d.piece_at(off)
+    let p = d.pieces[i]
+    let rel = off - d.piece_bytes[i]
+    let c = d.src_newlines(p.src, p.off, p.off + rel)
+    let v = d.src_view(p.src)
+    if rel > 0 && v[p.off + rel - 1] == '\r' && v[p.off + rel] == '\n' {
+        d.piece_lines[i] + c - 1
+    } else {
+        d.piece_lines[i] + c
+    }
+}
+
+/// Appends bytes `[from, to)` to `out`.
+pub fn Doc.read_into(d: Doc, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let end = if to > d.total_len { d.total_len } else { to }
+    if from >= end { return }
+    let i = d.piece_at(from)
+    let at = from
+    while at < end && i < d.pieces.len() {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        let a = p.off + at - pb
+        let lim = if pb + p.len < end { pb + p.len } else { end }
+        let b = p.off + lim - pb
+        out.push_bytes(d.src_view(p.src)[a..b])
+        at = lim
+        i += 1
+    }
+}
+
+/// Bytes `[from, to)` as text (invalid UTF-8 replaced).
+pub fn Doc.text_range(d: Doc, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    d.read_into(from, to, mut b)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Bytes `[from, to)` exactly as stored (use this, not `text_range`, to move document text).
+pub fn Doc.bytes_range(d: Doc, from: u64, to: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    d.read_into(from, to, mut b)
+    b.into_vec()
+}
+
+/// Text of line `line` without its line break.
+pub fn Doc.line_text(d: Doc, line: u64) -> str {
+    d.text_range(d.line_start(line), d.line_end(line))
+}
+
+/// Replaces `out` with line `line` (no line break), reusing its storage.
+pub fn Doc.line_into(d: Doc, line: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    d.read_into(d.line_start(line), d.line_end(line), mut out)
+}
+
+/// The whole document.
+pub fn Doc.to_bytes(d: Doc) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.total_len)
+    d.read_into(0, d.total_len, mut b)
+    b
+}
+
+/// The whole document as text (invalid UTF-8 replaced).
+pub fn Doc.to_text(d: Doc) -> str {
+    let b = d.to_bytes()
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Writes the document to `path` atomically (preserving `d.encoding` when non-UTF-8) and marks it
+/// saved.
+pub fn Doc.save(mut d: Doc, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if d.encoding == DocEncoding.Utf8 {
+        let b = d.to_bytes()
+        std.sys.Fs.write_atomic(path, b.view_of())?
+    } else {
+        let enc = doc_encode_bytes(d.to_text(), d.encoding)
+        std.sys.Fs.write_atomic(path, enc.view_of())?
+    }
+    d.saved_rev = d.rev
+}
+
+/// Non-overlapping occurrences of `needle` starting in `[from, to)` and ending by `to`, in order,
+/// at most `limit`. Searches the pieces through one reused window; no whole-document copy.
+pub fn Doc.find_all(d: Doc, needle: [u8], from: u64, to: u64, limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let m = needle.len()
+    let end = if to > d.total_len { d.total_len } else { to }
+    if m == 0 || limit == 0 || from >= end || end - from < m { return out }
+    let span = DOC_FIND_WINDOW + m - 1
+    let buf = std.bytes.Bytes.with_capacity(if end - from < span { end - from } else { span })
+    let start = from
+    // Matches may not start before `next` (the end of the previous match).
+    let next = from
+    while start < end && end - start >= m {
+        let win_end = if end - start > span { start + span } else { end }
+        // A match starting at or after `accept` is found again by the next window.
+        let accept = if win_end == end { end } else { start + DOC_FIND_WINDOW }
+        buf.clear()
+        d.read_into(start, win_end, mut buf)
+        let v = buf.view_of()
+        let p = next - start
+        while p + m <= v.len() {
+            let f = std.bytes.find(v, p, v.len(), needle)
+            if f >= v.len() || start + f >= accept { break }
+            out.push(start + f)
+            if out.len() >= limit { return out }
+            p = f + m
+        }
+        next = start + p
+        if win_end == end { break }
+        start = accept
+        if next < start { next = start }
+    }
+    out
+}
+
+
+/// Appends the pieces covering `[from, to)` to `out`, trimmed to the range.
+priv fn Doc.pieces_in(d: Doc, from: u64, to: u64, mut out: Vec<DocPiece>) {
+    if from >= to { return }
+    let i = d.piece_at(from)
+    while i < d.pieces.len() {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        if pb >= to { break }
+        let a = if from > pb { from - pb } else { 0 }
+        let b = if pb + p.len > to { to - pb } else { p.len }
+        doc_push_piece(mut out, d.trim_piece(p, a, b), d.src_view(p.src))
+        i += 1
+    }
+}
+
+/// Bytes `[a, b)` of piece `p`.
+priv fn Doc.trim_piece(d: Doc, p: DocPiece, a: u64, b: u64) -> DocPiece {
+    if a == 0 && b == p.len { return p }
+    DocPiece { src: p.src, off: p.off + a, len: b - a, lines: d.src_newlines(p.src, p.off + a, p.off + b) }
+}
+
+/// Pushes `p`, merging it into the previous piece when it continues the same buffer run.
+priv fn doc_push_piece(mut out: Vec<DocPiece>, p: DocPiece, src_view: [u8]) {
+    if p.len == 0 { return }
+    let n = out.len()
+    if n > 0 {
+        let q = out[n - 1]
+        let fits = p.src == DocSource.Orig || q.len + p.len <= DOC_ADD_PIECE_MAX
+        if q.src == p.src && q.off + q.len == p.off && fits {
+            let seam: u64 = if src_view[q.off + q.len - 1] == '\r' && src_view[p.off] == '\n' { 1 } else { 0 }
+            out[n - 1] = DocPiece { src: q.src, off: q.off, len: q.len + p.len, lines: q.lines + p.lines - seam }
+            return
+        }
+    }
+    out.push(p)
+}
+
+/// Appends `text` to the add buffer and its pieces (at most `DOC_ADD_PIECE_MAX` bytes each) to
+/// `ins`, without merging into a piece already in `ins` or splitting `\r\n` pairs.
+priv fn Doc.append_add(mut d: Doc, text: [u8], mut ins: Vec<DocPiece>) {
+    let base = d.add.len()
+    d.add.push_bytes(text)
+    let at: u64 = 0
+    while at < text.len() {
+        let len = if text.len() - at > DOC_ADD_PIECE_MAX { DOC_ADD_PIECE_MAX } else { text.len() - at }
+        if at + len < text.len() && text[at + len - 1] == '\r' && text[at + len] == '\n' {
+            len += 1
+        }
+        ins.push(DocPiece { src: .Add, off: base + at, len, lines: doc_count_breaks(text, at, at + len) })
+        at += len
+    }
+}
+
+/// Copies the pieces from `pos` (inside piece `i`) up to document offset `target` into `out`.
+priv fn Doc.copy_pieces(d: Doc, mut out: Vec<DocPiece>, mut i: u64, mut pos: u64, target: u64) {
+    let n = d.pieces.len()
+    while pos < target && i < n {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        let whole = pb + p.len <= target
+        let b = if whole { p.len } else { target - pb }
+        doc_push_piece(mut out, d.trim_piece(p, pos - pb, b), d.src_view(p.src))
+        pos = pb + b
+        if whole { i += 1 }
+    }
+}
+
+/// Applies `ops` (ascending, non-overlapping, in current coordinates) in one pass over the
+/// pieces from the first edited one: `O(pieces + ops)` however many carets edit at once, with
+/// the untouched prefix kept in place and the untouched tail copied wholesale.
+priv fn Doc.splice(mut d: Doc, ops: [DocSplice], ins: [DocPiece]) {
+    if ops.len() == 0 { return }
+    let n = d.pieces.len()
+    let first = ops[0].from
+    // Start one piece early so typing right after an add piece can extend it.
+    let at = d.piece_at(first)
+    let k0 = if at > 0 { at - 1 } else { 0 }
+    let out: Vec<DocPiece> = Vec.with_capacity(n - k0 + ins.len() + 2)
+    let i: u64 = k0
+    let pos: u64 = if k0 < n { d.piece_bytes[k0] } else { d.total_len }
+    for op in ops {
+        d.copy_pieces(mut out, mut i, mut pos, op.from)
+        while i < n && d.piece_bytes[i] + d.pieces[i].len <= op.to { i += 1 }
+        if op.to > pos { pos = op.to }
+        for k in op.lo..op.hi { doc_push_piece(mut out, ins[k], d.src_view(ins[k].src)) }
+    }
+    if i < n && pos > d.piece_bytes[i] {
+        // The rest of a piece the last op cut into.
+        let p = d.pieces[i]
+        doc_push_piece(mut out, d.trim_piece(p, pos - d.piece_bytes[i], p.len), d.src_view(p.src))
+        i += 1
+    }
+    if i < n {
+        if out.len() > 0 { doc_push_piece(mut out, d.pieces[i], d.src_view(d.pieces[i].src)) } else { out.push(d.pieces[i]) }
+        for k in i + 1..n { out.push(d.pieces[k]) }
+    }
+    let low = if d.changed_from is .Some(c) && c < first { c } else { first }
+    d.changed_from = .Some(low)
+    d.pieces.truncate(k0)
+    d.pieces.append_move(move out)
+    d.reindex_from(k0)
+}
+
+priv fn doc_pieces_lines(ps: [DocPiece]) -> u64 {
+    let n: u64 = 0
+    for p in ps { n += p.lines }
+    n
+}
+
+/// Applies `changes` (ascending, non-overlapping, in current-document coordinates; out-of-range
+/// or overlapping bounds are clamped) as one undo step; `before`/`after` are the selections to
+/// restore on undo/redo. Consecutive `Typing` steps within one second merge when every caret
+/// keeps typing right after its previous insertion (also with several carets).
+pub fn Doc.edit(mut d: Doc, changes: [DocChange], before: [DocSel], after: [DocSel], kind: DocEditKind, now_ns: u64) {
+    let ops: Vec<DocSplice> = Vec.with_capacity(changes.len())
+    let ins: Vec<DocPiece> = []
+    let edits: Vec<DocEdit> = Vec.with_capacity(changes.len())
+    let prev: u64 = 0
+    let total = d.total_len
+    for k in 0..changes.len() {
+        let from = std.num.clamp(changes[k].from, prev, total)
+        let to = std.num.clamp(changes[k].to, from, total)
+        if from == to && changes[k].text.len() == 0 { continue }
+        let removed: Vec<DocPiece> = []
+        d.pieces_in(from, to, mut removed)
+        let lo = ins.len()
+        d.append_add(changes[k].text.view_of(), mut ins)
+        let inserted: Vec<DocPiece> = []
+        for p in ins.view_of()[lo..ins.len()] { inserted.push(p) }
+        ops.push(DocSplice { from, to, lo, hi: ins.len() })
+        edits.push(DocEdit { at: from, removed, removed_len: to - from, inserted, inserted_len: changes[k].text.len() })
+        prev = to
+    }
+    if ops.len() == 0 { return }
+    d.splice(ops.view_of(), ins.view_of())
+    d.rev += 1
+    d.redo.clear()
+    let after_v: Vec<DocSel> = []
+    for s in after { after_v.push(s) }
+    if kind == DocEditKind.Typing && d.continues_typing(edits.view_of(), now_ns) {
+        let top = d.undo.len() - 1
+        let add_v = d.add.view_of()
+        for j in 0..edits.len() {
+            for p in edits[j].inserted { doc_push_piece(mut d.undo[top].edits[j].inserted, p, add_v) }
+            d.undo[top].edits[j].inserted_len += edits[j].inserted_len
+        }
+        d.undo[top].after = after_v
+        d.undo[top].time_ns = now_ns
+        return
+    }
+    let before_v: Vec<DocSel> = []
+    for s in before { before_v.push(s) }
+    d.undo.push(DocUndo { edits, before: before_v, after: after_v, kind, time_ns: now_ns })
+    if d.undo.len() > DOC_UNDO_MAX { d.undo.drop_front(d.undo.len() - DOC_UNDO_MAX) }
+}
+
+/// Whether `edits` (just applied) only insert text without newlines right after each insertion
+/// of the last undo step, recently enough to merge into it.
+priv fn Doc.continues_typing(d: Doc, edits: [DocEdit], now_ns: u64) -> bool {
+    let n = d.undo.len()
+    if n == 0 { return false }
+    let top = n - 1
+    if d.undo[top].kind != DocEditKind.Typing || d.undo[top].edits.len() != edits.len() { return false }
+    if now_ns < d.undo[top].time_ns || now_ns - d.undo[top].time_ns >= DOC_MERGE_NS { return false }
+    // Edit `j` of the last step now ends at its own end shifted by the edits before it.
+    let shift: i64 = 0
+    for j in 0..edits.len() {
+        let old_at = d.undo[top].edits[j].at
+        let old_ins = d.undo[top].edits[j].inserted_len
+        let end = (old_at.to_i64() + shift).to_u64() + old_ins
+        if edits[j].removed_len != 0 || edits[j].at != end || doc_pieces_lines(edits[j].inserted.view_of()) > 0 { return false }
+        shift += old_ins.to_i64() - d.undo[top].edits[j].removed_len.to_i64()
+    }
+    true
+}
+
+/// Ends the current typing run so the next edit starts a new undo step.
+pub fn Doc.seal_undo(mut d: Doc) {
+    if d.undo.len() > 0 {
+        let top = d.undo.len() - 1
+        d.undo[top].kind = .Other
+    }
+}
+
+/// Reverts the last undo step, returning the selections from before it.
+pub fn Doc.undo(mut d: Doc) -> Option<Vec<DocSel>> {
+    let step = d.undo.try_pop()
+    let .Some(g) = move step else { return .None }
+    let ops: Vec<DocSplice> = []
+    let ins: Vec<DocPiece> = []
+    // Edit `j` sits after the edits before it, shifted by their length changes.
+    let shift: i64 = 0
+    for e in g.edits {
+        let at = (e.at.to_i64() + shift).to_u64()
+        let lo = ins.len()
+        for p in e.removed { ins.push(p) }
+        ops.push(DocSplice { from: at, to: at + e.inserted_len, lo, hi: ins.len() })
+        shift += e.inserted_len.to_i64() - e.removed_len.to_i64()
+    }
+    d.splice(ops.view_of(), ins.view_of())
+    d.rev += 1
+    let sels = g.before.clone()
+    d.redo.push(move g)
+    .Some(sels)
+}
+
+/// Re-applies the last undone step, returning the selections from after it.
+pub fn Doc.redo(mut d: Doc) -> Option<Vec<DocSel>> {
+    let step = d.redo.try_pop()
+    let .Some(g) = move step else { return .None }
+    let ops: Vec<DocSplice> = []
+    let ins: Vec<DocPiece> = []
+    for e in g.edits {
+        let lo = ins.len()
+        for p in e.inserted { ins.push(p) }
+        ops.push(DocSplice { from: e.at, to: e.at + e.removed_len, lo, hi: ins.len() })
+    }
+    d.splice(ops.view_of(), ins.view_of())
+    d.rev += 1
+    let sels = g.after.clone()
+    d.undo.push(move g)
+    .Some(sels)
+}
+
+/// Replaces the whole content with `text` as one undoable step (used by formatters).
+pub fn Doc.replace_all(mut d: Doc, text: [u8], before: [DocSel], after: [DocSel], now_ns: u64) {
+    let t: Vec<u8> = []
+    t.push_bytes(text)
+    let ch: Vec<DocChange> = [DocChange { from: 0, to: d.total_len, text: t }]
+    d.edit(ch.view_of(), before, after, .Other, now_ns)
+}
+
+/// Newline text for this document's line ending style.
+pub fn Doc.newline(d: Doc) -> str {
+    match d.eol {
+        .Lf => "\n"
+        .CrLf => "\r\n"
+        .Cr => "\r"
+    }
+}
+
+/// Converts every line ending in `d` (`\r\n`, `\n`, or `\r`) to `target` in one undoable step
+/// and updates `d.eol`. Returns `true` when any bytes or `d.eol` changed.
+pub fn Doc.convert_eol(mut d: Doc, target: DocEol) -> bool {
+    let target_bytes: Vec<u8> = match target {
+        .Lf => ['\n']
+        .CrLf => ['\r', '\n']
+        .Cr => ['\r']
+    }
+    let changes: Vec<DocChange> = []
+    let pending_cr: Option<u64> = .None
+    for i in 0..d.pieces.len() {
+        let p = d.pieces[i]
+        let pb = d.piece_bytes[i]
+        let data = d.src_view(p.src)
+        let k: u64 = 0
+        if pending_cr is .Some(cr_off) {
+            if p.len > 0 && data[p.off] == '\n' {
+                if target != DocEol.CrLf {
+                    changes.push(DocChange { from: cr_off, to: pb + 1, text: target_bytes.clone() })
+                }
+                k = 1
+            } else if target != DocEol.Cr {
+                changes.push(DocChange { from: cr_off, to: cr_off + 1, text: target_bytes.clone() })
+            }
+            pending_cr = .None
+        }
+        while k < p.len {
+            let b = data[p.off + k]
+            if b == '\r' {
+                if k + 1 < p.len {
+                    if data[p.off + k + 1] == '\n' {
+                        if target != DocEol.CrLf {
+                            changes.push(DocChange { from: pb + k, to: pb + k + 2, text: target_bytes.clone() })
+                        }
+                        k += 2
+                    } else {
+                        if target != DocEol.Cr {
+                            changes.push(DocChange { from: pb + k, to: pb + k + 1, text: target_bytes.clone() })
+                        }
+                        k += 1
+                    }
+                } else {
+                    pending_cr = .Some(pb + k)
+                    k += 1
+                }
+            } else if b == '\n' {
+                if target != DocEol.Lf {
+                    changes.push(DocChange { from: pb + k, to: pb + k + 1, text: target_bytes.clone() })
+                }
+                k += 1
+            } else {
+                k += 1
+            }
+        }
+    }
+    if pending_cr is .Some(cr_off) {
+        if target != DocEol.Cr {
+            changes.push(DocChange { from: cr_off, to: cr_off + 1, text: target_bytes.clone() })
+        }
+    }
+    if changes.len() == 0 {
+        if d.eol == target { return false }
+        d.eol = target
+        return true
+    }
+    let sels: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(changes.view_of(), sels.view_of(), sels.view_of(), .Other, 0)
+    d.eol = target
+    true
+}
+
+// ---- streaming search ------------------------------------------------------------------------
+
+priv fn doc_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
+priv fn doc_is_word_boundary(d: Doc, from: u64, to: u64) -> bool {
+    if from > 0 && doc_is_word_byte(d.byte_at(from - 1)) { return false }
+    if to < d.total_len && doc_is_word_byte(d.byte_at(to)) { return false }
+    true
+}
+
+/// Matching options for [[Doc.find_all_streaming]].
+@derive(Copy, Eq)
+pub struct DocFindOptions {
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+}
+
+/// Streams through `d` in reused windows (no whole-document copy) and returns up to `max_hits`
+/// non-overlapping `(start, end)` byte offset ranges matching `needle`.
+pub fn Doc.find_all_streaming(d: Doc, needle: str, opts: DocFindOptions, max_hits: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let m = needle.len()
+    let end = d.total_len
+    if m == 0 || max_hits == 0 || end < m { return out }
+    let pat: Vec<u8> = Vec.with_capacity(m)
+    for i in 0..m {
+        let b = needle.byte(i)
+        pat.push_byte(if !opts.case_sensitive && b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let span = DOC_FIND_WINDOW + m - 1
+    let buf = std.bytes.Bytes.with_capacity(if end < span { end } else { span })
+    let start: u64 = 0
+    let next: u64 = 0
+    while start < end && end - start >= m {
+        let win_end = if end - start > span { start + span } else { end }
+        let accept = if win_end == end { end } else { start + DOC_FIND_WINDOW }
+        buf.clear()
+        d.read_into(start, win_end, mut buf)
+        if !opts.case_sensitive {
+            let mut_v = buf.slice_mut(0, buf.len())
+            for i in 0..mut_v.len() {
+                let b = mut_v[i]
+                if b >= 'A' && b <= 'Z' { mut_v[i] = b + 32 }
+            }
+        }
+        let v = buf.view_of()
+        let p = next - start
+        while p + m <= v.len() {
+            let f = std.bytes.find(v, p, v.len(), pat.view_of())
+            if f >= v.len() || start + f >= accept { break }
+            let hit_from = start + f
+            let hit_to = hit_from + m
+            if opts.whole_word && !doc_is_word_boundary(d, hit_from, hit_to) {
+                p = f + 1
+                continue
+            }
+            out.push((hit_from, hit_to))
+            if out.len() >= max_hits { return out }
+            p = f + m
+        }
+        next = start + p
+        if win_end == end { break }
+        start = accept
+        if next < start { next = start }
+    }
+    out
+}
+
+// ---- encodings -------------------------------------------------------------------------------
+
+/// Appends the UTF-8 encoding of `cp` (or U+FFFD for surrogates / out-of-range values) to `out`.
+priv fn doc_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    let v: u32 = if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF { 0xFFFD } else { cp }
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xC0 | (v >> 6)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    } else if v < 0x10000 {
+        out.push_byte((0xE0 | (v >> 12)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (v >> 18)).to_u8())
+        out.push_byte((0x80 | ((v >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    }
+}
+
+/// Maps a Windows-1252 / Latin-1 byte to its Unicode scalar value.
+priv fn doc_win1252_to_cp(b: u8) -> u32 {
+    if b < 0x80 || b >= 0xA0 { return b.to_u32() }
+    match b {
+        0x80 => 0x20AC
+        0x82 => 0x201A
+        0x83 => 0x0192
+        0x84 => 0x201E
+        0x85 => 0x2026
+        0x86 => 0x2020
+        0x87 => 0x2021
+        0x88 => 0x02C6
+        0x89 => 0x2030
+        0x8A => 0x0160
+        0x8B => 0x2039
+        0x8C => 0x0152
+        0x8E => 0x017D
+        0x91 => 0x2018
+        0x92 => 0x2019
+        0x93 => 0x201C
+        0x94 => 0x201D
+        0x95 => 0x2022
+        0x96 => 0x2013
+        0x97 => 0x2014
+        0x98 => 0x02DC
+        0x99 => 0x2122
+        0x9A => 0x0161
+        0x9B => 0x203A
+        0x9C => 0x0153
+        0x9E => 0x017E
+        0x9F => 0x0178
+        _ => b.to_u32()
+    }
+}
+
+/// Maps a Unicode scalar value to Windows-1252 / Latin-1 (lossy `'?'` when unrepresentable).
+priv fn doc_cp_to_win1252(cp: u32) -> u8 {
+    if cp <= 0xFF { return cp.to_u8() }
+    match cp {
+        0x20AC => 0x80
+        0x201A => 0x82
+        0x0192 => 0x83
+        0x201E => 0x84
+        0x2026 => 0x85
+        0x2020 => 0x86
+        0x2021 => 0x87
+        0x02C6 => 0x88
+        0x2030 => 0x89
+        0x0160 => 0x8A
+        0x2039 => 0x8B
+        0x0152 => 0x8C
+        0x017D => 0x8E
+        0x2018 => 0x91
+        0x2019 => 0x92
+        0x201C => 0x93
+        0x201D => 0x94
+        0x2022 => 0x95
+        0x2013 => 0x96
+        0x2014 => 0x97
+        0x02DC => 0x98
+        0x2122 => 0x99
+        0x0161 => 0x9A
+        0x203A => 0x9B
+        0x0153 => 0x9C
+        0x017E => 0x9E
+        0x0178 => 0x9F
+        _ => '?'
+    }
+}
+
+priv fn doc_decode_win1252(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw { doc_push_utf8(mut out, doc_win1252_to_cp(b)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn doc_encode_win1252(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for cp: u32 in text.chars() { out.push_byte(doc_cp_to_win1252(cp)) }
+    out.into_vec()
+}
+
+priv fn doc_decode_utf16(raw: [u8], le: bool) -> str {
+    let n = raw.len()
+    let i: u64 = 0
+    if le && n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE { i = 2 }
+    else if !le && n >= 2 && raw[0] == 0xFE && raw[1] == 0xFF { i = 2 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    while i + 2 <= n {
+        let u = if le { std.bytes.load_u16_le(raw, i).to_u32() } else { std.bytes.load_u16_be(raw, i).to_u32() }
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 2 <= n {
+                let lo = if le { std.bytes.load_u16_le(raw, i).to_u32() } else { std.bytes.load_u16_be(raw, i).to_u32() }
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2
+                    let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                    doc_push_utf8(mut out, cp)
+                    continue
+                }
+            }
+            doc_push_utf8(mut out, 0xFFFD)
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            doc_push_utf8(mut out, 0xFFFD)
+        } else {
+            doc_push_utf8(mut out, u)
+        }
+    }
+    if i < n { doc_push_utf8(mut out, 0xFFFD) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn doc_encode_utf16(text: str, le: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2 + 2)
+    if le {
+        out.push_byte(0xFF)
+        out.push_byte(0xFE)
+    } else {
+        out.push_byte(0xFE)
+        out.push_byte(0xFF)
+    }
+    for cp: u32 in text.chars() {
+        if cp <= 0xFFFF {
+            if le { out.push_u16_le(cp.to_u16()) } else { out.push_u16_be(cp.to_u16()) }
+        } else {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            if le {
+                out.push_u16_le(hi)
+                out.push_u16_le(lo)
+            } else {
+                out.push_u16_be(hi)
+                out.push_u16_be(lo)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn doc_hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn doc_parse_hex4(raw: [u8], at: u64) -> Option<u32> {
+    if at + 4 > raw.len() { return .None }
+    let .Some(d0) = doc_hex_val(raw[at]) else { return .None }
+    let .Some(d1) = doc_hex_val(raw[at + 1]) else { return .None }
+    let .Some(d2) = doc_hex_val(raw[at + 2]) else { return .None }
+    let .Some(d3) = doc_hex_val(raw[at + 3]) else { return .None }
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+priv fn doc_hex_digit(n: u32) -> u8 {
+    let d = (n & 0xF).to_u8()
+    if d < 10 { '0' + d } else { 'A' + (d - 10) }
+}
+
+priv fn doc_push_unicode_escape(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_byte('\\')
+    out.push_byte('u')
+    out.push_byte(doc_hex_digit(unit >> 12))
+    out.push_byte(doc_hex_digit(unit >> 8))
+    out.push_byte(doc_hex_digit(unit >> 4))
+    out.push_byte(doc_hex_digit(unit))
+}
+
+priv fn doc_decode_unicode_escapes(raw: [u8]) -> str {
+    let n = raw.len()
+    let i: u64 = if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    while i < n {
+        if raw[i] == '\\' && i + 5 < n && raw[i + 1] == 'u' {
+            if doc_parse_hex4(raw, i + 2) is .Some(u) {
+                if u >= 0xD800 && u <= 0xDBFF && i + 11 < n && raw[i + 6] == '\\' && raw[i + 7] == 'u' {
+                    if doc_parse_hex4(raw, i + 8) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+                        let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                        doc_push_utf8(mut out, cp)
+                        i += 12
+                        continue
+                    }
+                }
+                doc_push_utf8(mut out, u)
+                i += 6
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn doc_encode_unicode_escapes(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for cp: u32 in text.chars() {
+        if cp < 0x80 {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xFFFF {
+            doc_push_unicode_escape(mut out, cp)
+        } else {
+            let v = cp - 0x10000
+            doc_push_unicode_escape(mut out, 0xD800 + (v >> 10))
+            doc_push_unicode_escape(mut out, 0xDC00 + (v & 0x3FF))
+        }
+    }
+    out.into_vec()
+}
+
+/// Decodes `raw` using `hint` when provided, or auto-detecting UTF-8 BOM, UTF-16 LE/BE BOM,
+/// valid UTF-8, and falling back to Windows-1252/Latin-1.
+pub fn doc_decode_bytes(raw: [u8], hint: Option<DocEncoding>) -> (str, DocEncoding) {
+    if hint is .Some(enc) {
+        let text = match enc {
+            .Utf8 => std.text.from_utf8_lossy(raw)
+            .Utf8Bom => {
+                let off: u64 = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+                std.text.from_utf8_lossy(raw[off..raw.len()])
+            }
+            .Utf16Le => doc_decode_utf16(raw, true)
+            .Utf16Be => doc_decode_utf16(raw, false)
+            .Latin1 => doc_decode_win1252(raw)
+            .UnicodeEscapes => doc_decode_unicode_escapes(raw)
+        }
+        return (text, enc)
+    }
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        return (std.text.from_utf8_lossy(raw[3..raw.len()]), .Utf8Bom)
+    }
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        return (doc_decode_utf16(raw, true), .Utf16Le)
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        return (doc_decode_utf16(raw, false), .Utf16Be)
+    }
+    if (try std.bytes.validate_utf8(raw)).is_ok() {
+        return (std.text.from_utf8_lossy(raw), .Utf8)
+    }
+    (doc_decode_win1252(raw), .Latin1)
+}
+
+/// Encodes `text` into bytes using `enc` (writing BOMs for UTF-8 BOM and UTF-16 LE/BE).
+pub fn doc_encode_bytes(text: str, enc: DocEncoding) -> Vec<u8> {
+    match enc {
+        .Utf8 => {
+            let b = std.bytes.Bytes.with_capacity(text.len())
+            b.push_str(text)
+            b.into_vec()
+        }
+        .Utf8Bom => {
+            let b = std.bytes.Bytes.with_capacity(text.len() + 3)
+            b.push_byte(0xEF)
+            b.push_byte(0xBB)
+            b.push_byte(0xBF)
+            b.push_str(text)
+            b.into_vec()
+        }
+        .Utf16Le => doc_encode_utf16(text, true)
+        .Utf16Be => doc_encode_utf16(text, false)
+        .Latin1 => doc_encode_win1252(text)
+        .UnicodeEscapes => doc_encode_unicode_escapes(text)
+    }
+}

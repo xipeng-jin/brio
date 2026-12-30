@@ -1,0 +1,143 @@
+namespace brio
+
+test "built-in themes cover every tone and the ansi palette" {
+    let d = Theme.dark()
+    let l = Theme.light()
+    assert d.dark && !l.dark
+    assert d.tones.len() == 17 && l.tones.len() == 17
+    assert d.ansi.len() == 16 && l.ansi.len() == 16
+    assert d.tone(.Comment).italic
+    assert theme_format_hex(d.tone(.Keyword).color) == "#d7915c"
+    assert theme_format_hex(l.editor_background) == "#fbfbfc"
+    assert d.badges.len() == 10 && l.badges.len() == 10
+}
+
+test "derived colors follow the winc ink-overlay rules" {
+    let d = Theme.dark()
+    let l = Theme.light()
+    assert theme_format_hex(d.frame) == "#15171c" && theme_format_hex(d.popup) == "#23272e"
+    assert theme_format_hex(d.hover) == "#26292f"
+    assert theme_format_hex(d.border) == "#2b2e33"
+    assert theme_format_hex(d.tab_fill) == "#23314a"
+    assert theme_format_hex(l.hover) == "#f0f0f1"
+    // Cards sit on the frame; the status bar is the frame; normal buttons and inputs rest on hover.
+    assert d.sidebar_background == d.editor_background && d.status_background == d.frame
+    assert d.input_background == d.hover && d.list_active == d.selected
+    // Deleted diff lines are gray, not red.
+    assert d.diff_removed_line != theme_over_for_test(d.editor_background, d.git_deleted, 0.16)
+    assert d.shadow_alpha > l.shadow_alpha
+}
+
+priv fn theme_over_for_test(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.over_srgb(a, b, t) }
+
+test "a vs code theme with a distinct sidebar gets it as the frame and re-derives the rest" {
+    let text = "{\"type\": \"dark\", \"colors\": {\"editor.background\": \"#282c34\", \"sideBar.background\": \"#21252b\", \"list.hoverBackground\": \"#2c313a\"}}"
+    let t = theme_parse_json(text, Theme.dark())?
+    assert theme_format_hex(t.frame) == "#21252b"
+    assert theme_format_hex(t.sidebar_background) == "#282c34"
+    // Explicit keys win over derived ones; others follow the new card.
+    assert theme_format_hex(t.list_hover) == "#2c313a"
+    assert t.border != Theme.dark().border
+}
+
+test "css colors parse from hex, rgb and hsl forms" {
+    assert theme_parse_color("#fff") is .Some(w) && theme_format_hex(w) == "#ffffff"
+    assert theme_parse_color("#1e1e1e") is .Some(g) && theme_format_hex(g) == "#1e1e1e"
+    assert theme_parse_color("#11223380") is .Some(a) && theme_format_hex(a) == "#11223380"
+    assert theme_parse_color("rgb(255, 0, 0)") is .Some(r) && theme_format_hex(r) == "#ff0000"
+    assert theme_parse_color("rgba(0, 0, 255, 0.5)") is .Some(b) && theme_format_rgb(b) == "rgba(0, 0, 255, 0.5)"
+    assert theme_parse_color("hsl(120, 100%, 50%)") is .Some(h) && theme_format_hex(h) == "#00ff00"
+    assert theme_parse_color("hsl(0 0% 100% / 50%)") is .Some(h2) && theme_format_hex(h2) == "#ffffff80"
+    assert theme_parse_color("#12") is .None
+    assert theme_parse_color("blue") is .None
+}
+
+test "hsv round-trips through colors" {
+    let red = ThemeHsv { h: 0.0, s: 1.0, v: 1.0 }
+    assert theme_format_hex(red.to_color()) == "#ff0000"
+    let teal = theme_parse_color("#336699") ?? ui.Color.clear()
+    let hsv = ThemeHsv.from_color(teal)
+    assert hsv.h > 209.0 && hsv.h < 211.0
+    assert theme_format_hex(hsv.to_color()) == "#336699"
+    assert theme_format_hsl(theme_parse_color("#ff0000") ?? ui.Color.clear()) == "hsl(0, 100%, 50%)"
+}
+
+test "color literals are found in source lines" {
+    let hits = theme_find_color_literals("a { color: #fff; bg: rgba(1, 2, 3, 0.5); x: hsl(0, 100%, 50%); id: a#123; &#123; }")
+    assert hits.len() == 3
+    assert hits[0].0 == 11 && hits[0].1 == 15
+    assert hits[1].0 == 21 && hits[1].1 == 39
+    assert theme_format_hex(hits[2].2) == "#ff0000"
+    assert theme_find_color_literals("#abcdefg #12345").is_empty()
+}
+
+test "a json theme overrides colors and token colors and inherits the rest" {
+    let text = """
+        {
+          "name": "Mine",
+          "type": "dark",
+          // comment
+          "colors": {"editor.background": "#101010", "terminal.ansiRed": "#ff0000", "unknown.key": "#123456",},
+          "tokenColors": {"keyword": "#c586c0", "comment": {"foreground": "#6a9955", "fontStyle": "italic bold"}}
+        }
+        """
+    let t = theme_parse_json(text, Theme.dark())?
+    assert t.name == "Mine"
+    assert theme_format_hex(t.editor_background) == "#101010"
+    assert theme_format_hex(t.ansi[1]) == "#ff0000"
+    assert theme_format_hex(t.tone(.Keyword).color) == "#c586c0"
+    assert t.tone(.Comment).bold && t.tone(.Comment).italic
+    assert theme_format_hex(t.tone(.Comment).color) == "#6a9955"
+    assert t.cursor == Theme.dark().cursor
+}
+
+test "a light theme type switches the base theme" {
+    let t = theme_parse_json("{\"type\": \"light\", \"colors\": {}}", Theme.dark())?
+    assert !t.dark
+    assert t.editor_background == Theme.light().editor_background
+}
+
+test "vs code tokenColors arrays map scopes to tones with the most specific rule winning" {
+    let text = """
+        {"tokenColors": [
+          {"settings": {"foreground": "#d4d4d4"}},
+          {"scope": "keyword", "settings": {"foreground": "#569cd6"}},
+          {"scope": ["keyword.control", "storage.modifier"], "settings": {"foreground": "#c586c0"}},
+          {"scope": "keyword.operator", "settings": {"foreground": "#d4d4d4"}},
+          {"scope": "string, string.quoted", "settings": {"foreground": "#ce9178"}},
+          {"scope": "entity.name.function", "settings": {"foreground": "#dcdcaa"}},
+          {"scope": "comment", "settings": {"fontStyle": "italic", "foreground": "#6a9955"}},
+          {"scope": "constant.numeric", "settings": {"foreground": "#b5cea8"}}
+        ]}
+        """
+    let t = theme_parse_json(text, Theme.dark())?
+    assert theme_format_hex(t.tone(.Plain).color) == "#d4d4d4"
+    assert theme_format_hex(t.tone(.Keyword).color) == "#c586c0"
+    assert theme_format_hex(t.tone(.Operator).color) == "#d4d4d4"
+    assert theme_format_hex(t.tone(.StringLit).color) == "#ce9178"
+    assert theme_format_hex(t.tone(.Function).color) == "#dcdcaa"
+    assert theme_format_hex(t.tone(.Number).color) == "#b5cea8"
+    assert t.tone(.Comment).italic
+}
+
+test "malformed theme json fails with a positioned message" {
+    let r = try theme_parse_json("{\"colors\": ", Theme.dark())
+    assert r is .Err(e) && e.message.len() > 0
+}
+
+test "a theme folder lists json themes and reports broken ones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_themes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(dir, "ocean.json"), "{\"name\": \"Ocean\", \"colors\": {\"editor.background\": \"#002b36\"}}")?
+        std.sys.write_text(std.path.join(dir, "plain.json"), "{\"type\": \"light\"}")?
+        std.sys.write_text(std.path.join(dir, "broken.json"), "{")?
+        std.sys.write_text(std.path.join(dir, "notes.txt"), "x")?
+        let set = theme_load_dir(dir)
+        assert set.themes.len() == 2 && set.errors.len() == 1
+        assert set.themes[0].name == "Ocean"
+        assert set.themes[1].name == "plain" && !set.themes[1].theme.dark
+        assert theme_load_dir(std.path.join(dir, "missing")).themes.is_empty()
+    }
+}

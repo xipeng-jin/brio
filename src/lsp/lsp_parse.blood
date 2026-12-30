@@ -1,0 +1,475 @@
+namespace brio
+
+// Pure decoding of server messages into typed values. Positions here are still in the server's
+// units; `LspClient` converts them to byte columns before handing events out.
+
+/// One diagnostic. `severity` is 1 error, 2 warning, 3 information, 4 hint, 0 unspecified.
+/// `raw` is the server's original JSON object, echoed back verbatim in `code_action` requests.
+@derive(Eq)
+pub struct LspDiagnostic {
+    pub range: LspRange,
+    pub severity: u64,
+    pub message: str,
+    pub source: str,
+    pub code: str,
+    pub raw: str,
+}
+
+@derive(Eq)
+pub struct LspTextEdit {
+    pub range: LspRange,
+    pub new_text: str,
+}
+
+/// A completion candidate. `kind` is the LSP `CompletionItemKind` (0 when absent). Insert
+/// `edit.new_text` over `edit.range` when `edit` is present, else `insert_text` at the cursor
+/// (replacing the identifier prefix); then apply `additional_edits` (auto-imports).
+@derive(Eq)
+pub struct LspCompletionItem {
+    pub label: str,
+    pub kind: u64,
+    pub detail: str,
+    pub documentation: str,
+    pub insert_text: str,
+    pub filter_text: str,
+    pub sort_text: str,
+    pub is_snippet: bool,
+    pub edit: Option<LspTextEdit>,
+    pub additional_edits: Vec<LspTextEdit>,
+}
+
+@derive(Eq)
+pub struct LspLocation {
+    pub uri: str,
+    pub range: LspRange,
+}
+
+/// Edits to one document.
+@derive(Eq)
+pub struct LspFileEdit {
+    pub uri: str,
+    pub edits: Vec<LspTextEdit>,
+}
+
+/// Text edits grouped by document. File create/rename/delete operations are not supported (the
+/// client does not advertise `resourceOperations`) and are dropped.
+@derive(Eq)
+pub struct LspWorkspaceEdit {
+    pub changes: Vec<LspFileEdit>,
+}
+
+/// A server command; `arguments` is a raw JSON array to pass back to `execute_command`.
+@derive(Eq)
+pub struct LspCommand {
+    pub title: str,
+    pub command: str,
+    pub arguments: str,
+}
+
+/// A code action: apply `edit` first (if any), then run `command` (if any).
+@derive(Eq)
+pub struct LspCodeAction {
+    pub title: str,
+    pub kind: str,
+    pub is_preferred: bool,
+    pub edit: Option<LspWorkspaceEdit>,
+    pub command: Option<LspCommand>,
+}
+
+/// An inlay hint shown at `pos`. `kind` is 1 type, 2 parameter, 0 unspecified.
+@derive(Eq)
+pub struct LspInlayHint {
+    pub pos: LspPos,
+    pub label: str,
+    pub kind: u64,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
+
+/// A decoded JSON-RPC message from the server. `result`, `params`, and `id_raw` hold raw JSON.
+@derive(Eq)
+priv enum LspIncoming {
+    Response { id: u64, result: str, error: Option<str> },
+    Request { id_raw: str, method: str, params: str },
+    Notification { method: str, params: str },
+    /// Valid JSON that is not a usable message (for example a response with a string id).
+    Ignored,
+}
+
+priv fn lsp_raw(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+/// Classifies one message body.
+priv fn lsp_classify(body: str) -> LspIncoming fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let method: Option<str> = c.opt_str("method")?
+    let id: Option<std.json.Cursor> = c.get_field("id")?
+    let params: str = match c.get_field("params")? {
+        .Some(p) => lsp_raw(p)?,
+        .None => "null",
+    }
+    if method is .Some(m) {
+        if id is .Some(i) {
+            return LspIncoming.Request { id_raw: lsp_raw(i)?, method: m, params }
+        }
+        return LspIncoming.Notification { method: m, params }
+    }
+    let .Some(i) = id else { return LspIncoming.Ignored }
+    if i.kind()? != std.json.Kind.Number { return LspIncoming.Ignored }
+    let id_num: u64 = i.as_u64()?
+    if c.opt_field("error")? is .Some(e) {
+        // A malformed error object still answers the request (else it would stay pending).
+        let msg: str = (try e.str_or("message", "request failed")).ok() ?? "request failed"
+        return LspIncoming.Response { id: id_num, result: "null", error: .Some(msg) }
+    }
+    let result: str = match c.get_field("result")? {
+        .Some(r) => lsp_raw(r)?,
+        .None => "null",
+    }
+    LspIncoming.Response { id: id_num, result, error: .None }
+}
+
+priv fn lsp_parse_pos(c: std.json.Cursor) -> LspPos fails { std.json.Bad } {
+    LspPos { line: c.u64_or("line", 0)?, col: c.u64_or("character", 0)? }
+}
+
+priv fn lsp_parse_range(c: std.json.Cursor) -> LspRange fails { std.json.Bad } {
+    LspRange { start: lsp_parse_pos(c.field("start")?)?, end: lsp_parse_pos(c.field("end")?)? }
+}
+
+/// A string scalar as text, any other value as its raw JSON (`"E0308"` -> `E0308`, `42` -> `42`).
+priv fn lsp_scalar_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Str { c.as_str()? } else { lsp_raw(c)? }
+}
+
+/// `string | MarkupContent | MarkedString | MarkedString[]` flattened to markdown text.
+priv fn lsp_markup_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?,
+        .Array => {
+            let parts: Vec<str> = []
+            let it: std.json.Cursor = c
+            while it.next_elem()? is .Some(el) {
+                let t: str = lsp_markup_text(el)?
+                if !t.is_empty() { parts.push(t) }
+            }
+            std.text.join(parts, "\n\n")
+        },
+        .Object => {
+            let value: str = c.str_or("value", "")?
+            if c.opt_str("language")? is .Some(lang) {
+                "```$lang\n$value\n```"
+            } else {
+                value
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn lsp_parse_text_edit(c: std.json.Cursor) -> LspTextEdit fails { std.json.Bad } {
+    // `InsertReplaceEdit` has `insert`/`replace` instead of `range`; use the insert range.
+    let range: LspRange = match c.opt_field("range")? {
+        .Some(r) => lsp_parse_range(r)?,
+        .None => lsp_parse_range(c.field("insert")?)?,
+    }
+    LspTextEdit { range, new_text: c.str_or("newText", "")? }
+}
+
+/// `TextEdit[] | null`.
+priv fn lsp_parse_text_edits(raw: str) -> Vec<LspTextEdit> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    lsp_text_edit_list(c)?
+}
+
+priv fn lsp_text_edit_list(c: std.json.Cursor) -> Vec<LspTextEdit> fails { std.json.Bad } {
+    let out: Vec<LspTextEdit> = []
+    if c.kind()? != std.json.Kind.Array { return out }
+    let it: std.json.Cursor = c
+    while it.next_elem()? is .Some(el) {
+        out.push(lsp_parse_text_edit(el)?)
+    }
+    out
+}
+
+priv fn lsp_parse_diagnostic(c: std.json.Cursor) -> LspDiagnostic fails { std.json.Bad } {
+    let code: str = match c.opt_field("code")? {
+        .Some(k) => lsp_scalar_text(k)?,
+        .None => "",
+    }
+    LspDiagnostic {
+        range: lsp_parse_range(c.field("range")?)?,
+        severity: c.opt_u64("severity")? ?? 0,
+        message: c.str_or("message", "")?,
+        source: c.opt_str("source")? ?? "",
+        code,
+        raw: lsp_raw(c)?,
+    }
+}
+
+/// `PublishDiagnosticsParams` -> (uri, diagnostics).
+priv fn lsp_parse_publish_diagnostics(params: str) -> (str, Vec<LspDiagnostic>) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(params)
+    let uri: str = c.field("uri")?.as_str()?
+    let items: Vec<LspDiagnostic> = []
+    if c.opt_field("diagnostics")? is .Some(list) {
+        let it: std.json.Cursor = list
+        while it.next_elem()? is .Some(el) {
+            items.push(lsp_parse_diagnostic(el)?)
+        }
+    }
+    (uri, items)
+}
+
+priv fn lsp_parse_completion_item(c: std.json.Cursor) -> LspCompletionItem fails { std.json.Bad } {
+    let label: str = c.str_or("label", "")?
+    let detail: str = c.opt_str("detail")? ?? ""
+    if detail.is_empty() && c.opt_field("labelDetails")? is .Some(ld) {
+        let d: str = ld.opt_str("detail")? ?? ""
+        let desc: str = ld.opt_str("description")? ?? ""
+        detail = if desc.is_empty() { d.trim() } else if d.is_empty() { desc } else { "${d.trim()} $desc" }
+    }
+    let documentation: str = match c.opt_field("documentation")? {
+        .Some(d) => lsp_markup_text(d)?,
+        .None => "",
+    }
+    let edit: Option<LspTextEdit> = match c.opt_field("textEdit")? {
+        .Some(e) => .Some(lsp_parse_text_edit(e)?),
+        .None => .None,
+    }
+    let additional_edits: Vec<LspTextEdit> = match c.opt_field("additionalTextEdits")? {
+        .Some(list) => lsp_text_edit_list(list)?,
+        .None => [],
+    }
+    LspCompletionItem {
+        insert_text: c.opt_str("insertText")? ?? label.clone(),
+        filter_text: c.opt_str("filterText")? ?? label.clone(),
+        sort_text: c.opt_str("sortText")? ?? label.clone(),
+        label,
+        kind: c.opt_u64("kind")? ?? 0,
+        detail,
+        documentation,
+        is_snippet: c.opt_u64("insertTextFormat")? == .Some(2),
+        edit,
+        additional_edits,
+    }
+}
+
+/// `CompletionItem[] | CompletionList | null` -> (items, is_incomplete).
+priv fn lsp_parse_completion(raw: str) -> (Vec<LspCompletionItem>, bool) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let items: Vec<LspCompletionItem> = []
+    let kind: std.json.Kind = c.kind()?
+    let incomplete: bool = false
+    let it: std.json.Cursor = c
+    if kind == std.json.Kind.Object {
+        let .Some(l) = c.opt_field("items")? else { return (items, false) }
+        it = l
+        incomplete = c.opt_bool("isIncomplete")? ?? false
+    } else if kind != std.json.Kind.Array {
+        return (items, false)
+    }
+    while it.next_elem()? is .Some(el) {
+        items.push(lsp_parse_completion_item(el)?)
+    }
+    (items, incomplete)
+}
+
+/// `Hover | null` -> markdown text (empty for null).
+priv fn lsp_parse_hover(raw: str) -> str fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    if c.kind()? != std.json.Kind.Object { return "" }
+    match c.opt_field("contents")? {
+        .Some(contents) => lsp_markup_text(contents)?,
+        .None => "",
+    }
+}
+
+/// One `Location` or `LocationLink` (preferring its `targetSelectionRange`).
+priv fn lsp_parse_location(c: std.json.Cursor) -> LspLocation fails { std.json.Bad } {
+    if c.opt_str("targetUri")? is .Some(uri) {
+        let range: LspRange = match c.opt_field("targetSelectionRange")? {
+            .Some(r) => lsp_parse_range(r)?,
+            .None => lsp_parse_range(c.field("targetRange")?)?,
+        }
+        return LspLocation { uri, range }
+    }
+    LspLocation { uri: c.field("uri")?.as_str()?, range: lsp_parse_range(c.field("range")?)? }
+}
+
+/// `Location | Location[] | LocationLink[] | null`.
+priv fn lsp_parse_locations(raw: str) -> Vec<LspLocation> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let out: Vec<LspLocation> = []
+    match c.kind()? {
+        .Object => out.push(lsp_parse_location(c)?),
+        .Array => {
+            let it: std.json.Cursor = c
+            while it.next_elem()? is .Some(el) {
+                out.push(lsp_parse_location(el)?)
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// `WorkspaceEdit` (`documentChanges` preferred over `changes`).
+priv fn lsp_workspace_edit_at(c: std.json.Cursor) -> LspWorkspaceEdit fails { std.json.Bad } {
+    let changes: Vec<LspFileEdit> = []
+    if c.kind()? != std.json.Kind.Object { return LspWorkspaceEdit { changes } }
+    if c.opt_field("documentChanges")? is .Some(list) {
+        let it: std.json.Cursor = list
+        while it.next_elem()? is .Some(el) {
+            // Resource operations carry `kind` (create/rename/delete) and are dropped.
+            if el.opt_field("kind")?.is_some() { continue }
+            let .Some(doc) = el.opt_field("textDocument")? else { continue }
+            let edits: Vec<LspTextEdit> = match el.opt_field("edits")? {
+                .Some(e) => lsp_text_edit_list(e)?,
+                .None => [],
+            }
+            changes.push(LspFileEdit { uri: doc.field("uri")?.as_str()?, edits })
+        }
+        return LspWorkspaceEdit { changes }
+    }
+    if c.opt_field("changes")? is .Some(map) {
+        let it: std.json.Cursor = map
+        while it.next_field()? is .Some(f) {
+            changes.push(LspFileEdit { uri: f.key_str()?, edits: lsp_text_edit_list(f.value)? })
+        }
+    }
+    LspWorkspaceEdit { changes }
+}
+
+/// Whether `a` comes before `b` (line, then column).
+priv fn lsp_pos_lt(a: LspPos, b: LspPos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+/// Sorts one document's edits by start position into the ascending, non-overlapping order a
+/// batch edit applies. Inserts sharing a position keep the server's order (LSP: they apply in
+/// array order); an insert sharing its position with a replacement goes first. Returns why the
+/// list is unusable instead: an inverted range or two overlapping ranges.
+pub fn lsp_sort_edits(mut edits: Vec<LspTextEdit>) -> Option<str> {
+    for e in edits {
+        if lsp_pos_lt(e.range.end, e.range.start) { return .Some("edit range ends before it starts") }
+    }
+    edits.sort_by { a, b =>
+        if lsp_pos_lt(a.range.start, b.range.start) {
+            Ordering.Less
+        } else if lsp_pos_lt(b.range.start, a.range.start) {
+            Ordering.Greater
+        } else {
+            let a_insert: bool = a.range.start == a.range.end
+            let b_insert: bool = b.range.start == b.range.end
+            if a_insert && !b_insert { Ordering.Less } else if b_insert && !a_insert { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    for i in 1..edits.len() {
+        if lsp_pos_lt(edits[i].range.start, edits[i - 1].range.end) { return .Some("edits overlap") }
+    }
+    .None
+}
+
+/// Sorts every document's edits (see `lsp_sort_edits`); the first problem found, if any.
+pub fn LspWorkspaceEdit.sort_edits(mut we: LspWorkspaceEdit) -> Option<str> {
+    for fe in mut we.changes {
+        if lsp_sort_edits(mut fe.edits) is .Some(why) { return .Some("${fe.uri}: $why") }
+    }
+    .None
+}
+
+priv fn lsp_parse_workspace_edit(raw: str) -> LspWorkspaceEdit fails { std.json.Bad } {
+    lsp_workspace_edit_at(std.json.Cursor.new(raw))?
+}
+
+priv fn lsp_parse_command(c: std.json.Cursor) -> LspCommand fails { std.json.Bad } {
+    let arguments: str = match c.opt_field("arguments")? {
+        .Some(a) => lsp_raw(a)?,
+        .None => "[]",
+    }
+    LspCommand { title: c.str_or("title", "")?, command: c.str_or("command", "")?, arguments }
+}
+
+/// `(Command | CodeAction)[] | null`; disabled actions are dropped.
+priv fn lsp_parse_code_actions(raw: str) -> Vec<LspCodeAction> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let out: Vec<LspCodeAction> = []
+    if c.kind()? != std.json.Kind.Array { return out }
+    let it: std.json.Cursor = c
+    while it.next_elem()? is .Some(el) {
+        let cmd_field: Option<std.json.Cursor> = el.opt_field("command")?
+        if cmd_field is .Some(k) && k.kind()? == std.json.Kind.Str {
+            let cmd: LspCommand = lsp_parse_command(el)?
+            out.push(LspCodeAction { title: cmd.title.clone(), kind: "", is_preferred: false, edit: .None, command: .Some(cmd) })
+            continue
+        }
+        if el.opt_field("disabled")?.is_some() { continue }
+        let edit: Option<LspWorkspaceEdit> = match el.opt_field("edit")? {
+            .Some(e) => .Some(lsp_workspace_edit_at(e)?),
+            .None => .None,
+        }
+        let command: Option<LspCommand> = match cmd_field {
+            .Some(k) => .Some(lsp_parse_command(k)?),
+            .None => .None,
+        }
+        out.push(LspCodeAction {
+            title: el.str_or("title", "")?,
+            kind: el.opt_str("kind")? ?? "",
+            is_preferred: el.opt_bool("isPreferred")? ?? false,
+            edit,
+            command,
+        })
+    }
+    out
+}
+
+/// `InlayHint[] | null`; label parts are concatenated.
+priv fn lsp_parse_inlay_hints(raw: str) -> Vec<LspInlayHint> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let out: Vec<LspInlayHint> = []
+    if c.kind()? != std.json.Kind.Array { return out }
+    let it: std.json.Cursor = c
+    while it.next_elem()? is .Some(el) {
+        let label_c: std.json.Cursor = el.field("label")?
+        let label: str = if label_c.kind()? == std.json.Kind.Str {
+            label_c.as_str()?
+        } else {
+            let s: str = ""
+            let parts: std.json.Cursor = label_c
+            while parts.next_elem()? is .Some(p) {
+                s.push(p.str_or("value", "")?)
+            }
+            s
+        }
+        out.push(LspInlayHint {
+            pos: lsp_parse_pos(el.field("position")?)?,
+            label,
+            kind: el.opt_u64("kind")? ?? 0,
+            padding_left: el.opt_bool("paddingLeft")? ?? false,
+            padding_right: el.opt_bool("paddingRight")? ?? false,
+        })
+    }
+    out
+}
+
+/// `$/progress` params -> (token, title, message, percentage, done).
+priv fn lsp_parse_progress(params: str) -> (str, str, str, Option<u64>, bool) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(params)
+    let token: str = lsp_scalar_text(c.field("token")?)?
+    let .Some(v) = c.opt_field("value")? else { return (token, "", "", .None, false) }
+    if v.kind()? != std.json.Kind.Object { return (token, "", "", .None, false) }
+    let kind: str = v.str_or("kind", "")?
+    (token, v.opt_str("title")? ?? "", v.opt_str("message")? ?? "", v.opt_u64("percentage")?, kind == "end")
+}
+
+/// Number of `items` in a `workspace/configuration` request.
+priv fn lsp_configuration_item_count(params: str) -> u64 fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(params)
+    let .Some(items) = c.opt_field("items")? else { return 0 }
+    let n: u64 = 0
+    let it: std.json.Cursor = items
+    while it.next_elem()? is .Some(_) { n += 1 }
+    n
+}

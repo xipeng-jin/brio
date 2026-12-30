@@ -1,0 +1,473 @@
+/// All 16 built-in Winc 0.4.0 color palettes (8 dark, 8 light), rainbow bracket colors,
+/// and WCAG 2.1 luminance, contrast, and readability helpers.
+namespace brio
+
+priv const DARK_BADGES: [u32; 10] = [
+    0x9FB4F7, 0x9AD3A2, 0xF2949F, 0xC4A8F2, 0x7DD3CB,
+    0xF5B07E, 0xEBA0D2, 0x86C5EE, 0xEBCB72, 0xB6BFCC,
+]
+
+priv const LIGHT_BADGES: [u32; 10] = [
+    0x4767DB, 0x3E9C58, 0xD9475D, 0x8454D4, 0x1F948C,
+    0xDE7333, 0xC14596, 0x2E86C7, 0xB98618, 0x637189,
+]
+
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]` for linear sRGB `ui.Color`.
+pub fn wcag_luminance(c: ui.Color) -> f32 {
+    color.Rgb.new(c.r, c.g, c.b).relative_luminance().to_f32()
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]` between two linear sRGB colors.
+pub fn wcag_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    color.contrast_ratio(color.Rgb.new(a.r, a.g, a.b), color.Rgb.new(b.r, b.g, b.b)).to_f32()
+}
+
+/// Adjusts `fg` toward white or black until its contrast against `bg` is at least `min_ratio`.
+///
+/// Moves along `fg`'s existing side of `bg` (lighter toward white, darker toward black) to
+/// preserve hue; flips to pure black or pure white only when that side cannot reach `min_ratio`
+/// and the opposite extreme has higher contrast. Returns `fg` unchanged when `min_ratio <= 1.0`,
+/// `fg == bg`, or `fg` already satisfies `min_ratio`.
+pub fn wcag_readable(fg: ui.Color, bg: ui.Color, min_ratio: f32) -> ui.Color {
+    if min_ratio <= 1.0 || fg == bg || wcag_contrast(fg, bg) >= min_ratio {
+        return fg
+    }
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    let black = ui.Color.from_rgb(0x000000, 1.0)
+    let bg_lum = wcag_luminance(bg)
+    let lighter = wcag_luminance(fg) > bg_lum
+    let near = if lighter { white } else { black }
+    let far = if lighter { black } else { white }
+    let near_c = wcag_contrast(near, bg)
+    let far_c = wcag_contrast(far, bg)
+    let toward = if near_c >= min_ratio || near_c >= far_c { near } else { far }
+    if toward == far {
+        return far
+    }
+    let toward_white = toward == white
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..12 {
+        let mid: f32 = (lo + hi) * 0.5
+        let cand = ui.Color.over_srgb(fg, toward, mid)
+        let past = (wcag_luminance(cand) > bg_lum) == toward_white
+        if past && wcag_contrast(cand, bg) >= min_ratio {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    ui.Color.over_srgb(fg, toward, hi)
+}
+
+/// Rainbow bracket color for nesting `depth` (cycles 6 distinct WCAG-readable theme colors,
+/// matching Winc's bracket pair palette).
+pub fn rainbow_bracket_color(theme: Theme, depth: u64) -> ui.Color {
+    let c0 = theme.warning
+    let c1 = theme.tone(.Number).color
+    let c2 = theme.tone(.Function).color
+    let raw_type = theme.tone(.Type).color
+    let kw = theme.tone(.Keyword).color
+    let c3 = if raw_type == c0 || raw_type == c1 || raw_type == c2 { kw } else { raw_type }
+    let c4 = theme.tone(.StringLit).color
+    let raw_prop = theme.tone(.Property).color
+    let c5 = if raw_prop == c0 || raw_prop == c1 || raw_prop == c2 || raw_prop == c3 || raw_prop == c4 {
+        if kw != c0 && kw != c1 && kw != c2 && kw != c3 && kw != c4 { kw } else { theme.accent }
+    } else {
+        raw_prop
+    }
+    let raw = match depth % 6 {
+        0 => c0
+        1 => c1
+        2 => c2
+        3 => c3
+        4 => c4
+        _ => c5
+    }
+    wcag_readable(raw, theme.editor_background, 4.5)
+}
+
+/// Color used to highlight an unmatched bracket (matches Winc's error color, WCAG-readable).
+pub fn rainbow_bracket_unmatched(theme: Theme) -> ui.Color {
+    wcag_readable(theme.error, theme.editor_background, 4.5)
+}
+
+/// Caret color matching Winc's `Palette::build`: 40% white mixed over text on dark, black on light.
+priv fn palette_caret(dark: bool, text: u32) -> u32 {
+    if !dark { return 0x000000 }
+    let r = ((text >> 16) & 0xFF).to_f32()
+    let g = ((text >> 8) & 0xFF).to_f32()
+    let b = (text & 0xFF).to_f32()
+    let mr = (r + (255.0 - r) * 0.4 + 0.5).to_u32()
+    let mg = (g + (255.0 - g) * 0.4 + 0.5).to_u32()
+    let mb = (b + (255.0 - b) * 0.4 + 0.5).to_u32()
+    (mr << 16) | (mg << 8) | mb
+}
+
+priv fn palette_file(id: str, tinted_tab: bool, b: ThemeBase) -> ThemeFile {
+    let t = theme_build(b)
+    if !tinted_tab {
+        let ink = if t.dark { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(0, 0, 0, 1.0) }
+        t.tab_fill = ui.Color.over_srgb(t.editor_background, ink, if t.dark { 0.085 } else { 0.04 })
+        t.tab_active_background = t.tab_fill
+    }
+    ThemeFile { name: t.name.clone(), path: "builtin:$id", theme: t }
+}
+
+priv fn palette_winc_night() -> ThemeFile {
+    palette_file("night", true, ThemeBase {
+        name: "Night", dark: true,
+        frame: 0x15171C, card: 0x1B1E24, popup: 0x23272E,
+        text: 0xD4D8DF, muted: 0x959CA8, dim: 0x656C78,
+        accent: 0x78AEF2, accent_fill: 0x3D6FC4, selection: 0x2C4468,
+        error: 0xF07F7F, warning: 0xE2BA6A, caret: palette_caret(true, 0xD4D8DF),
+        gutter: 0x4E5562, gutter_current: 0xA9B0BC,
+        git: [0x72A7EC, 0x5FBFA0, 0xEB7F6C, 0xD898E0, 0xEB91A7],
+        syntax: [0xD4D8DF, 0xD7915C, 0x6DDAD6, 0x75B18B, 0xC28EC4, 0x7F8796, 0x6FB7F0, 0xE4CF7A, 0xF9AEB9, 0x78AEF2],
+        ansi: [
+            0x2A2E36, 0xEC7A7A, 0x8EC48A, 0xDDBB6E, 0x6FA6EE, 0xC890D0, 0x5FC6C2, 0xC9CED6,
+            0x6B7280, 0xF59A98, 0xA6D6A0, 0xEBCD88, 0x91BCF5, 0xDAAAE0, 0x80DAD6, 0xEEF0F4,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_winc_slate() -> ThemeFile {
+    palette_file("slate", true, ThemeBase {
+        name: "Slate", dark: true,
+        frame: 0x1E2127, card: 0x252930, popup: 0x2C3038,
+        text: 0xCED3DB, muted: 0x99A0AC, dim: 0x6C7380,
+        accent: 0x7DB2F2, accent_fill: 0x4472C2, selection: 0x35496B,
+        error: 0xF08585, warning: 0xE2BD70, caret: palette_caret(true, 0xCED3DB),
+        gutter: 0x575E6B, gutter_current: 0xADB4BF,
+        git: [0x78ABEC, 0x66C2A5, 0xEC8573, 0xDA9DE2, 0xEF98AB],
+        syntax: [0xCED3DB, 0xDB9763, 0x72DCD8, 0x7DB892, 0xC895CA, 0x8A92A0, 0x76BCF2, 0xE6D282, 0xF9B3BE, 0x9ECBFF],
+        ansi: [
+            0x343943, 0xEE8080, 0x93C88F, 0xDFBF74, 0x76ABEE, 0xCC96D4, 0x66CAC6, 0xCED3DB,
+            0x767D8A, 0xF6A09E, 0xABD9A5, 0xECD08E, 0x97C0F5, 0xDCAFE2, 0x86DCD8, 0xF0F2F5,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_ink() -> ThemeFile {
+    palette_file("ink", true, ThemeBase {
+        name: "Ink", dark: true,
+        frame: 0x101114, card: 0x181A1E, popup: 0x212328,
+        text: 0xDFE1E5, muted: 0x8C9098, dim: 0x5F636B,
+        accent: 0x548AF7, accent_fill: 0x3574F0, selection: 0x214283,
+        error: 0xF75464, warning: 0xF2C55C, caret: palette_caret(true, 0xDFE1E5),
+        gutter: 0x4B5059, gutter_current: 0xA1A3AB,
+        git: [0x6C9FE8, 0x73BD79, 0x868A91, 0xE06C75, 0x73BD79],
+        syntax: [0xBCBEC4, 0xCF8E6D, 0xC77DBB, 0x6AAB73, 0x2AACB8, 0x7A7E85, 0x56A8F5, 0xB3AE60, 0xC77DBB, 0x548AF7],
+        ansi: [
+            0x2B2D30, 0xF75464, 0x5FB865, 0xD6AE58, 0x548AF7, 0xC77DBB, 0x2AACB8, 0xDFE1E5,
+            0x6F737A, 0xFF7A86, 0x73BD79, 0xF2C55C, 0x6BA0FF, 0xD896CB, 0x4CC3CE, 0xFFFFFF,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_ember() -> ThemeFile {
+    let f = palette_file("ember", true, ThemeBase {
+        name: "Ember", dark: true,
+        frame: 0x313335, card: 0x2B2B2B, popup: 0x3C3F41,
+        text: 0xBBBBBB, muted: 0x8C8C8C, dim: 0x666666,
+        accent: 0x589DF6, accent_fill: 0x365880, selection: 0x214283,
+        error: 0xFF6B68, warning: 0xBBB529, caret: palette_caret(true, 0xBBBBBB),
+        gutter: 0x606366, gutter_current: 0xA4A3A3,
+        git: [0x6897BB, 0x629755, 0x6C6C6C, 0xD5756C, 0x629755],
+        syntax: [0xA9B7C6, 0xCC7832, 0x9876AA, 0x6A8759, 0x6897BB, 0x808080, 0xFFC66D, 0xBBB529, 0x9876AA, 0x589DF6],
+        ansi: [
+            0x3C3F41, 0xFF6B68, 0xA8C023, 0xD6BF55, 0x5394EC, 0xAE8ABE, 0x299999, 0xBBBBBB,
+            0x787878, 0xFF8785, 0xB8D433, 0xE8D06B, 0x7EAEF1, 0xC69DD6, 0x6CDADA, 0xFFFFFF,
+        ],
+        badges: DARK_BADGES,
+    })
+    f.theme.bracket_match = ui.Color.from_rgb(0x3B514D, 1.0)
+    f.theme.occurrence = ui.Color.from_rgb(0x344134, 1.0)
+    f
+}
+
+priv fn palette_midnight() -> ThemeFile {
+    palette_file("midnight", false, ThemeBase {
+        name: "Midnight", dark: true,
+        frame: 0x181A1C, card: 0x121514, popup: 0x1E2022,
+        text: 0xC0C2C1, muted: 0x8C8E90, dim: 0x5E6163,
+        accent: 0x3FA2CC, accent_fill: 0x2A7BA3, selection: 0x264F78,
+        error: 0xF48771, warning: 0xCCA700, caret: palette_caret(true, 0xC0C2C1),
+        gutter: 0x6E7681, gutter_current: 0xCCCCCC,
+        git: [0x4F9FD6, 0x73C991, 0xE5534B, 0xE4676B, 0x73C991],
+        syntax: [0xCCCCCC, 0x569CD6, 0x4EC9B0, 0xCE9178, 0xB5CEA8, 0x6A9955, 0xDCDCAA, 0xC586C0, 0x9CDCFE, 0x3FA2CC],
+        ansi: [
+            0x000000, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xE5E5E5,
+            0x666666, 0xF14C4C, 0x23D18B, 0xF5F543, 0x3B8EEA, 0xD670D6, 0x29B8DB, 0xFFFFFF,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_dusk() -> ThemeFile {
+    palette_file("dusk", false, ThemeBase {
+        name: "Dusk", dark: true,
+        frame: 0x1E2227, card: 0x282C34, popup: 0x2F343E,
+        text: 0xABB2BF, muted: 0x929BAB, dim: 0x737D8F,
+        accent: 0x61AFEF, accent_fill: 0x4D78CC, selection: 0x3E4451,
+        error: 0xE06C75, warning: 0xE5C07B, caret: palette_caret(true, 0xABB2BF),
+        gutter: 0x5C6370, gutter_current: 0xABB2BF,
+        git: [0x61AFEF, 0x98C379, 0xE06C75, 0xD19A66, 0x98C379],
+        syntax: [0xABB2BF, 0xC678DD, 0xE5C07B, 0x98C379, 0xD19A66, 0x8993A5, 0x61AFEF, 0x56B6C2, 0xE06C75, 0x61AFEF],
+        ansi: [
+            0x3F4451, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xABB2BF,
+            0x838C9D, 0xEF7B84, 0xA9D18D, 0xF0CD8E, 0x7ABEF5, 0xD394E5, 0x6CC5D0, 0xD7DAE0,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_veil_night() -> ThemeFile {
+    palette_file("veil-night", true, ThemeBase {
+        name: "Veil Night", dark: true,
+        frame: 0x0A0B0D, card: 0x101114, popup: 0x1C1E23,
+        text: 0xF4F5F8, muted: 0xA8AFBC, dim: 0x828995,
+        accent: 0x8DBBFF, accent_fill: 0x3A6FCC, selection: 0x2B4A78,
+        error: 0xFFBFBF, warning: 0xF1C97B, caret: palette_caret(true, 0xF4F5F8),
+        gutter: 0x848992, gutter_current: 0xC9CFD7,
+        git: [0x90BCF6, 0x66D0A8, 0xF7A494, 0xE4A2EA, 0x66D0A8],
+        syntax: [0xF4F5F8, 0xF5C5A1, 0x7FE3DE, 0xA3DBB3, 0xE3C4E8, 0xA2A9B6, 0xA3D3FF, 0xF0D987, 0xFFBDC8, 0x8DBBFF],
+        ansi: [
+            0x2A2E36, 0xF7A494, 0xA3DBB3, 0xF0D987, 0x90BCF6, 0xE3C4E8, 0x7FE3DE, 0xD5DAE2,
+            0x808794, 0xFFBFBF, 0xB9E8C6, 0xF7E6A6, 0xB4D4FF, 0xEED6F2, 0xA6F0EC, 0xF4F5F8,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_veil_umber() -> ThemeFile {
+    palette_file("veil-umber", true, ThemeBase {
+        name: "Veil Umber", dark: true,
+        frame: 0x0D0B09, card: 0x14110E, popup: 0x221D18,
+        text: 0xF8F5EF, muted: 0xB8AD9E, dim: 0x91877A,
+        accent: 0xF0B463, accent_fill: 0x9A5E14, selection: 0x4A3A22,
+        error: 0xFFBFB7, warning: 0xF2C96D, caret: palette_caret(true, 0xF8F5EF),
+        gutter: 0x8F887D, gutter_current: 0xD7CDBE,
+        git: [0x92BDEF, 0x8FCB8A, 0xF5A691, 0xE2A6DA, 0x8FCB8A],
+        syntax: [0xF8F5EF, 0xF6C4A6, 0x9FDACB, 0xC1D79D, 0xEAC4DA, 0xB0A89C, 0xF2CE7A, 0xB7D1F2, 0xF7C3B6, 0xF0B463],
+        ansi: [
+            0x2E2924, 0xF5A691, 0xC1D79D, 0xF2CE7A, 0x92BDEF, 0xEAC4DA, 0x9FDACB, 0xDDD4C6,
+            0x8F887D, 0xFFBFB7, 0xD3E4B5, 0xF7DC9A, 0xB7D1F2, 0xF2D6E6, 0xB8E6DA, 0xF8F5EF,
+        ],
+        badges: DARK_BADGES,
+    })
+}
+
+priv fn palette_winc_day() -> ThemeFile {
+    palette_file("day", true, ThemeBase {
+        name: "Day", dark: false,
+        frame: 0xE9EBEF, card: 0xFBFBFC, popup: 0xFFFFFF,
+        text: 0x24272E, muted: 0x5C6370, dim: 0x9AA0AB,
+        accent: 0x2B66D2, accent_fill: 0x2B66D2, selection: 0xC9DCFA,
+        error: 0xC2373A, warning: 0x9A6200, caret: 0x000000,
+        gutter: 0xA4AAB5, gutter_current: 0x5A606B,
+        git: [0x2B66D2, 0x16805F, 0xC4432F, 0xA43F98, 0xB33959],
+        syntax: [0x24272E, 0xA43E3A, 0x156686, 0x1D691A, 0x58309D, 0x6B717D, 0x0A59CA, 0x574504, 0x7E2166, 0x0A59CA],
+        ansi: [
+            0x24272E, 0xC23B3B, 0x2E7D32, 0x8A6400, 0x2563C9, 0x8E3FB0, 0x0F7480, 0x6B7280,
+            0x575E6A, 0xD14B4B, 0x3C8F3F, 0x9E7400, 0x3577E0, 0xA052C4, 0x1A8794, 0xB4B9C2,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_winc_paper() -> ThemeFile {
+    palette_file("rice-paper", true, ThemeBase {
+        name: "Rice Paper", dark: false,
+        frame: 0xEAE6DE, card: 0xF7F4EE, popup: 0xFCFAF6,
+        text: 0x2A2824, muted: 0x5F5A52, dim: 0x9C968C,
+        accent: 0x2A62C8, accent_fill: 0x2A62C8, selection: 0xD6E0EE,
+        error: 0xBB3434, warning: 0x935C00, caret: 0x000000,
+        gutter: 0xA9A398, gutter_current: 0x5F5A52,
+        git: [0x2A62C8, 0x157A5A, 0xBC402C, 0x9D3B92, 0xAD3655],
+        syntax: [0x2A2824, 0x9C3934, 0x12607E, 0x1B6318, 0x542D96, 0x6A665E, 0x0954C0, 0x524000, 0x781E5F, 0x0954C0],
+        ansi: [
+            0x2A2824, 0xBA3737, 0x2C772F, 0x846000, 0x245EC0, 0x8A3CA9, 0x0E6E7A, 0x67625A,
+            0x55504A, 0xC94646, 0x388839, 0x966E00, 0x3370D6, 0x9A4FBC, 0x18818D, 0xB3ADA2,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_sky() -> ThemeFile {
+    let f = palette_file("sky", true, ThemeBase {
+        name: "Sky", dark: false,
+        frame: 0xEBECF0, card: 0xFFFFFF, popup: 0xFFFFFF,
+        text: 0x1E1F22, muted: 0x6C707E, dim: 0xA8ADBD,
+        accent: 0x3574F0, accent_fill: 0x3574F0, selection: 0xA6D2FF,
+        error: 0xE55765, warning: 0xC27D04, caret: 0x000000,
+        gutter: 0xAEB3C2, gutter_current: 0x767A8A,
+        git: [0x3A6FD8, 0x3E8F48, 0x8C8F99, 0xD5441B, 0x3E8F48],
+        syntax: [0x080808, 0x0033B3, 0x871094, 0x057414, 0x1750EB, 0x767676, 0x00627A, 0x736207, 0x871094, 0x0033B3],
+        ansi: [
+            0x000000, 0xC7222D, 0x067D17, 0x9E7B0A, 0x1750EB, 0x871094, 0x00627A, 0x6C707E,
+            0x5E6066, 0xE55765, 0x3E8F48, 0xC27D04, 0x3574F0, 0xA33EB5, 0x0E8C9E, 0xA8ADBD,
+        ],
+        badges: LIGHT_BADGES,
+    })
+    f.theme.current_line = ui.Color.from_rgb(0xF5F8FE, 1.0)
+    f.theme.occurrence = ui.Color.from_rgb(0xEDEBFC, 1.0)
+    f
+}
+
+priv fn palette_paper() -> ThemeFile {
+    palette_file("paper", false, ThemeBase {
+        name: "Paper", dark: false,
+        frame: 0xF0F0F0, card: 0xFFFFFF, popup: 0xFFFFFF,
+        text: 0x3B3B3B, muted: 0x6E6E6E, dim: 0xA0A0A0,
+        accent: 0x005FB8, accent_fill: 0x005FB8, selection: 0xADD6FF,
+        error: 0xC72E0F, warning: 0xBF8803, caret: 0x000000,
+        gutter: 0x6E7681, gutter_current: 0x171184,
+        git: [0x1F7ACC, 0x388A34, 0xD1402E, 0xAD0707, 0x388A34],
+        syntax: [0x1F1F1F, 0x0000FF, 0x1F6B82, 0xA31515, 0x06724A, 0x008000, 0x795E26, 0xA500CE, 0x001080, 0x005FB8],
+        ansi: [
+            0x000000, 0xCD3131, 0x1A7F1A, 0x856A00, 0x0451A5, 0xBC05BC, 0x0598BC, 0x555555,
+            0x666666, 0xCD3131, 0x14A314, 0xB08600, 0x0451A5, 0xBC05BC, 0x0598BC, 0xA5A5A5,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_vermilion() -> ThemeFile {
+    palette_file("vermilion", false, ThemeBase {
+        name: "Vermilion", dark: false,
+        frame: 0xEFF2F5, card: 0xFFFFFF, popup: 0xFFFFFF,
+        text: 0x1F2328, muted: 0x656D76, dim: 0x8C959F,
+        accent: 0x0969DA, accent_fill: 0x1F883D, selection: 0xB6DCFF,
+        error: 0xCF222E, warning: 0x9A6700, caret: 0x000000,
+        gutter: 0x8C959F, gutter_current: 0x1F2328,
+        git: [0x0969DA, 0x1A7F37, 0xCF222E, 0xBC4C00, 0x1A7F37],
+        syntax: [0x1F2328, 0xC11F2A, 0x953800, 0x0A3069, 0x0550AE, 0x6E7781, 0x7547C9, 0x116329, 0x0550AE, 0x0A3069],
+        ansi: [
+            0x24292F, 0xCF222E, 0x116329, 0x4D2D00, 0x0969DA, 0x8250DF, 0x1B7C83, 0x6E7781,
+            0x57606A, 0xA40E26, 0x1A7F37, 0x633C01, 0x218BFF, 0xA475F9, 0x3192AA, 0x8C959F,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_mist() -> ThemeFile {
+    palette_file("mist", false, ThemeBase {
+        name: "Mist", dark: false,
+        frame: 0xE8E8E9, card: 0xFAFAFA, popup: 0xFFFFFF,
+        text: 0x383A42, muted: 0x696C77, dim: 0xA0A1A7,
+        accent: 0x4078F2, accent_fill: 0x4078F2, selection: 0xE5E5E6,
+        error: 0xE45649, warning: 0xC18401, caret: 0x000000,
+        gutter: 0x9D9D9F, gutter_current: 0x383A42,
+        git: [0x4078F2, 0x50A14F, 0xE45649, 0xC18401, 0x50A14F],
+        syntax: [0x383A42, 0xA325A1, 0x825800, 0x336C33, 0x9A4900, 0x737378, 0x2F5BBB, 0x016693, 0xA73D33, 0x2F5BBB],
+        ansi: [
+            0x383A42, 0xE45649, 0x50A14F, 0xC18401, 0x4078F2, 0xA626A4, 0x0184BC, 0x696C77,
+            0x80838C, 0xCA1243, 0x3E953A, 0x986801, 0x2F5BBB, 0x8B2A8A, 0x016693, 0xC8C8CA,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_veil_snow() -> ThemeFile {
+    palette_file("veil-snow", true, ThemeBase {
+        name: "Veil Snow", dark: false,
+        frame: 0xEDEFF2, card: 0xFCFCFD, popup: 0xFFFFFF,
+        text: 0x14171C, muted: 0x4C5462, dim: 0x717986,
+        accent: 0x194DA8, accent_fill: 0x194DA8, selection: 0xC4D8F7,
+        error: 0x831C16, warning: 0x5E3D00, caret: 0x000000,
+        gutter: 0x737883, gutter_current: 0x2C323C,
+        git: [0x194DA8, 0x0F5D3E, 0x942D19, 0x84288F, 0x0F5D3E],
+        syntax: [0x14171C, 0x70310A, 0x064B4E, 0x164D2A, 0x602E76, 0x565E6B, 0x14408A, 0x574000, 0x792441, 0x14408A],
+        ansi: [
+            0x14171C, 0x942D19, 0x164D2A, 0x574000, 0x14408A, 0x602E76, 0x064B4E, 0x565E6B,
+            0x4C5462, 0xB3261E, 0x1E6B3A, 0x7A5A00, 0x1A56B8, 0x7A3A96, 0x08676B, 0xB4B9C2,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+priv fn palette_veil_linen() -> ThemeFile {
+    palette_file("veil-linen", true, ThemeBase {
+        name: "Veil Linen", dark: false,
+        frame: 0xF0ECE4, card: 0xFDFBF7, popup: 0xFFFFFF,
+        text: 0x1C1814, muted: 0x574E42, dim: 0x7D7365,
+        accent: 0x7C4307, accent_fill: 0x7C4307, selection: 0xF0DDBF,
+        error: 0x801F16, warning: 0x5E3D00, caret: 0x000000,
+        gutter: 0x80786B, gutter_current: 0x362F27,
+        git: [0x225097, 0x305C26, 0x90321C, 0x82317C, 0x305C26],
+        syntax: [0x1C1814, 0x742D0B, 0x164B48, 0x334A13, 0x6A2D5C, 0x655C4F, 0x5C3E00, 0x1F437B, 0x7B2435, 0x5C3E00],
+        ansi: [
+            0x1C1814, 0x90321C, 0x334A13, 0x5C3E00, 0x1F437B, 0x6A2D5C, 0x164B48, 0x655C4F,
+            0x574E42, 0xB02A1E, 0x4A6B1C, 0x7A5200, 0x2A5CA8, 0x8A3A78, 0x1F6A66, 0xBDB5A8,
+        ],
+        badges: LIGHT_BADGES,
+    })
+}
+
+/// All 16 built-in themes: 8 dark followed by 8 light.
+pub fn builtin_themes() -> Vec<ThemeFile> {
+    [
+        palette_winc_night(),
+        palette_winc_slate(),
+        palette_ink(),
+        palette_ember(),
+        palette_midnight(),
+        palette_dusk(),
+        palette_veil_night(),
+        palette_veil_umber(),
+        palette_winc_day(),
+        palette_winc_paper(),
+        palette_sky(),
+        palette_paper(),
+        palette_vermilion(),
+        palette_mist(),
+        palette_veil_snow(),
+        palette_veil_linen(),
+    ]
+}
+
+/// Normalizes a theme name or ID: trims whitespace, lowercases ASCII, maps `' '` and `'_'` to `'-'`.
+priv fn palette_normalize_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else if b == ' ' || b == '_' {
+            buf.push_byte('-')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? trimmed
+}
+
+/// Looks up a built-in theme by display name (`"Night"`, `"Rice Paper"`) or kebab-case ID / alias
+/// (`"winc-night"`, `"veil-snow"`), case-insensitively.
+pub fn builtin_theme_by_name(name: str) -> Option<Theme> {
+    let key = palette_normalize_key(name)
+    match key {
+        "winc-night" | "night" | "dark" | "winc-night-flight" => .Some(palette_winc_night().theme)
+        "winc-slate" | "slate" | "winc-distant-hills" => .Some(palette_winc_slate().theme)
+        "ink" | "ink-blue" => .Some(palette_ink().theme)
+        "ember" => .Some(palette_ember().theme)
+        "midnight" => .Some(palette_midnight().theme)
+        "dusk" => .Some(palette_dusk().theme)
+        "veil-night" | "night-veil" => .Some(palette_veil_night().theme)
+        "veil-umber" | "umber-veil" => .Some(palette_veil_umber().theme)
+        "winc-day" | "day" | "light" | "winc-daylight" => .Some(palette_winc_day().theme)
+        "rice-paper" | "winc-paper" | "winc-rice-paper" => .Some(palette_winc_paper().theme)
+        "sky" | "clear-sky" => .Some(palette_sky().theme)
+        "paper" | "plain-paper" => .Some(palette_paper().theme)
+        "vermilion" => .Some(palette_vermilion().theme)
+        "mist" | "morning-mist" => .Some(palette_mist().theme)
+        "veil-snow" | "snow-veil" => .Some(palette_veil_snow().theme)
+        "veil-linen" | "linen-veil" => .Some(palette_veil_linen().theme)
+        _ => .None
+    }
+}

@@ -1,0 +1,716 @@
+/// End-to-end tests: whole user flows through `on` (the same update the window runs), each in a
+/// throwaway project with `XDG_CONFIG_HOME`/`XDG_DATA_HOME` pointed at a temp folder, rendering a
+/// headless frame (`ui.Scene` + `ui.FakeShell`) after the interesting steps so every state the
+/// flow passes through also draws.
+namespace brio
+
+/// An environment for the app under test: temp config/data homes plus the real `PATH`/`HOME`
+/// (git needs them; language servers are not on the temp PATH-less lookups unless installed).
+priv fn e2e_env(base: str) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let home = std.sys.Env.var("HOME") ?? base.clone()
+    std.sys.EnvMap.from([
+        ("XDG_CONFIG_HOME", std.path.join(base, "cfg")),
+        ("XDG_DATA_HOME", std.path.join(base, "data")),
+        ("PATH", path),
+        ("HOME", home),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ])?
+}
+
+/// A project folder `base/proj` with a few files.
+priv fn e2e_project(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(base, "proj")
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    std.sys.write_text(std.path.join(root, "src/main.rs"), "fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}\n")?
+    std.sys.write_text(std.path.join(root, "notes.md"), "# Notes\n\nalpha beta\nalpha gamma\n")?
+    std.sys.write_text(std.path.join(root, "a.blood"), "namespace demo\n\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")?
+    root
+}
+
+priv fn e2e_ev(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 40.0, y: 10.0, rect: ui.Rect.new(300.0, 50.0, 900.0, 700.0), mods, time_ns: 0 }
+}
+
+/// Types `text` into the editor of pane 0 as one `Text` event.
+priv fn e2e_type(mut app: App, text: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    on(mut app, Msg.EditorInput { pane: app.active_pane, ev: e2e_ev(.Text { text: text.clone() }, ui.Mods {}) }, mut cmds)
+}
+
+priv fn e2e_key(mut app: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    on(mut app, Msg.EditorInput { pane: app.active_pane, ev: e2e_ev(.Key { key, repeat: false }, mods) }, mut cmds)
+}
+
+/// Renders one frame of the whole window.
+priv fn e2e_frame(app: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.invalidate()
+}
+
+/// The index of the first menu row labelled `label`.
+priv fn e2e_menu_row(app: App, label: str) -> Option<u64> {
+    let .Some(m) = app.menu else { return .None }
+    for i in 0..m.items.len() {
+        if m.items[i].label == label { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the dialog button labelled `label`.
+priv fn e2e_dialog_button(app: App, label: str) -> Option<u64> {
+    let .Some(d) = app.dialog else { return .None }
+    for i in 0..d.buttons.len() {
+        if d.buttons[i].label == label { return .Some(i) }
+    }
+    .None
+}
+
+test "editing flow: open, type, save, and closing a dirty tab asks before dropping changes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            e2e_frame(app, mut w, mut sh)
+            let path = std.path.join(root, "src/main.rs")
+            on(mut app, Msg.OpenPath(path.clone()), mut cmds)
+            assert app.active_buf() is .Some(_)
+            e2e_frame(app, mut w, mut sh)
+            e2e_type(mut app, "// hi\n", mut cmds)
+            let .Some(bi) = app.active_buf() else { assert false; return }
+            assert app.bufs[bi].doc.is_dirty()
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.Save), mut cmds)
+            assert !app.bufs[bi].doc.is_dirty()
+            assert (std.sys.Fs.read_text(path) ?? "").starts_with("// hi\n")
+            assert app.recent_files.len() > 0 && app.recent_files[0] == "src/main.rs"
+            // Unsaved edit, then close: a dialog asks; Don't Save drops the edit only.
+            e2e_type(mut app, "zzz", mut cmds)
+            on(mut app, Msg.Wb(.CloseTab { pane: 0, tab: 0 }), mut cmds)
+            assert app.dialog is .Some(_)
+            assert app.panes[0].tabs.len() == 1
+            e2e_frame(app, mut w, mut sh)
+            let .Some(dont) = e2e_dialog_button(app, "Don't Save") else { assert false; return }
+            on(mut app, Msg.Wb(.DialogPick(dont)), mut cmds)
+            assert app.dialog is .None
+            assert app.panes[0].tabs.len() == 0 && app.bufs.len() == 0
+            assert !(std.sys.Fs.read_text(path) ?? "").contains("zzz")
+            e2e_frame(app, mut w, mut sh)
+        }
+    }
+}
+
+test "quitting with unsaved changes offers Save All, which saves and records the session" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let notes = std.path.join(root, "notes.md")
+            on(mut app, Msg.OpenPath(notes.clone()), mut cmds)
+            e2e_type(mut app, "edited ", mut cmds)
+            on(mut app, Msg.Wb(.RequestQuit), mut cmds)
+            assert app.dialog is .Some(_) && !app.quitting
+            let .Some(save) = e2e_dialog_button(app, "Save All") else { assert false; return }
+            on(mut app, Msg.Wb(.DialogPick(save)), mut cmds)
+            assert app.quitting
+            assert (std.sys.Fs.read_text(notes) ?? "").starts_with("edited ")
+            let .Some(s) = app.state.session(root) else { assert false; return }
+            assert s.files.len() == 1 && s.active == notes
+        }
+    }
+}
+
+test "explorer menus create, rename, duplicate and trash files inside the project" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            // Right click the src folder: the menu has New File..., and it opens a prompt.
+            let .Some(src) = app.tree.find(std.path.join(root, "src")) else { assert false; return }
+            on(mut app, Msg.Wb(.MenuOpen { target: .Tree(src.index()), x: 120.0, y: 200.0 }), mut cmds)
+            assert app.tree_sel == .Some(src.index())
+            e2e_frame(app, mut w, mut sh)
+            let .Some(new_row) = e2e_menu_row(app, "New File...") else { assert false; return }
+            on(mut app, Msg.Wb(.MenuPick(new_row)), mut cmds)
+            assert app.menu is .None && app.prompt is .Some(_)
+            on(mut app, Msg.Wb(.PromptText("../evil.txt")), mut cmds)
+            assert app.prompt is .Some(p) && !p.error.is_empty()
+            on(mut app, Msg.Wb(.PromptText("lib.rs")), mut cmds)
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Wb(.PromptSubmit), mut cmds)
+            let lib = std.path.join(root, "src/lib.rs")
+            assert std.sys.Fs.exists(lib) ?? false
+            assert app.active_buf() is .Some(bi) && app.bufs[bi].path == lib
+            // Rename through the prompt; the open buffer follows the file.
+            on(mut app, Msg.Wb(.Tree(.Rename { path: lib.clone() })), mut cmds)
+            on(mut app, Msg.Wb(.PromptText("core.rs")), mut cmds)
+            on(mut app, Msg.Wb(.PromptSubmit), mut cmds)
+            let core = std.path.join(root, "src/core.rs")
+            assert (std.sys.Fs.exists(core) ?? false) && !(std.sys.Fs.exists(lib) ?? true)
+            assert app.bufs.any { b => b.path == core }
+            // Duplicate, then trash the copy (confirmed by a dialog).
+            on(mut app, Msg.Wb(.Tree(.Duplicate { path: core.clone() })), mut cmds)
+            let copy = std.path.join(root, "src/core copy.rs")
+            assert std.sys.Fs.exists(copy) ?? false
+            on(mut app, Msg.Wb(.Tree(.Trash { path: copy.clone() })), mut cmds)
+            assert app.dialog is .Some(_)
+            e2e_frame(app, mut w, mut sh)
+            let .Some(go) = e2e_dialog_button(app, "Move to Trash") else { assert false; return }
+            on(mut app, Msg.Wb(.DialogPick(go)), mut cmds)
+            assert !(std.sys.Fs.exists(copy) ?? true)
+            assert std.sys.Fs.exists(std.path.join(base, "data/Trash/files/core copy.rs")) ?? false
+            // Copy Relative Path from the menu lands on the clipboard queue.
+            let .Some(core_id) = app.tree.find(core) else { assert false; return }
+            on(mut app, Msg.Wb(.MenuOpen { target: .Tree(core_id.index()), x: 100.0, y: 100.0 }), mut cmds)
+            let .Some(rel_row) = e2e_menu_row(app, "Copy Relative Path") else { assert false; return }
+            on(mut app, Msg.Wb(.MenuPick(rel_row)), mut cmds)
+            assert app.host.clipboard_write == .Some("src/core.rs")
+            e2e_frame(app, mut w, mut sh)
+        }
+    }
+}
+
+test "find in a selection replaces only inside it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.OpenPath(std.path.join(root, "notes.md")), mut cmds)
+            let .Some((vi, bi)) = app.active_editor() else { assert false; return }
+            // Select the last line ("alpha gamma") and turn on find-in-selection.
+            let d = app.bufs[bi].doc
+            let l3 = d.line_start(3)
+            app.views[vi].set_sel(DocSel { anchor: l3, head: d.line_end(3) })
+            on(mut app, Msg.Run(.Replace), mut cmds)
+            on(mut app, Msg.FindText("alpha"), mut cmds)
+            assert app.find.matches.len() == 2
+            on(mut app, Msg.FindToggle(.InSelection), mut cmds)
+            assert app.find.matches.len() == 1
+            // Navigating keeps the scope (it used to collapse to the current match).
+            on(mut app, Msg.FindNav(1), mut cmds)
+            assert app.find.matches.len() == 1
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.ReplaceText("omega"), mut cmds)
+            on(mut app, Msg.ReplaceAll, mut cmds)
+            assert app.bufs[bi].doc.to_text() == "# Notes\n\nalpha beta\nomega gamma\n"
+        }
+    }
+}
+
+test "project search runs in the background and replace all asks first" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.Run(.FindInFiles), mut cmds)
+            assert app.side == SideView.Search && app.side_open
+            on(mut app, Msg.SearchText("alpha"), mut cmds)
+            for _ in 0..50u64 {
+                if app.search.job is .None { break }
+                on(mut app, Msg.Tick, mut cmds)
+            }
+            assert app.search.job is .None
+            let .Some(res) = app.search.result else { assert false; return }
+            assert res.hits.len() == 2 && res.files.len() == 1
+            assert app.search.tree_rows.len() > 0
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.SearchToggle(.Tree), mut cmds)
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.SearchReplaceText("delta"), mut cmds)
+            on(mut app, Msg.SearchReplaceAll, mut cmds)
+            assert app.dialog is .Some(_)
+            let notes = std.path.join(root, "notes.md")
+            assert (std.sys.Fs.read_text(notes) ?? "").contains("alpha")
+            let .Some(ok) = e2e_dialog_button(app, "Replace All") else { assert false; return }
+            on(mut app, Msg.Wb(.DialogPick(ok)), mut cmds)
+            let text = std.sys.Fs.read_text(notes) ?? ""
+            assert text == "# Notes\n\ndelta beta\ndelta gamma\n"
+            // A bad regex reports an error instead of searching.
+            on(mut app, Msg.SearchToggle(.Regex), mut cmds)
+            on(mut app, Msg.SearchText("(unclosed"), mut cmds)
+            assert !app.search.error.is_empty()
+            e2e_frame(app, mut w, mut sh)
+        }
+    }
+}
+
+test "quick open jumps to path:line and the palette runs commands" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.Run(.QuickOpen), mut cmds)
+            assert app.overlay is .QuickOpen { .. }
+            on(mut app, Msg.PaletteText("main.rs:3"), mut cmds)
+            assert app.quick_hits.len() == 1
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.PalettePick(0), mut cmds)
+            assert app.overlay is .Hidden
+            let .Some((vi, bi)) = app.active_editor() else { assert false; return }
+            assert app.bufs[bi].doc.line_of(app.views[vi].caret()) == 2
+            // Go back returns to where the jump started (no previous file: stays put, no trap).
+            on(mut app, Msg.Run(.NavBack), mut cmds)
+            // The palette filters, highlights, and runs the picked command.
+            on(mut app, Msg.Run(.CommandPalette), mut cmds)
+            on(mut app, Msg.PaletteText("toggle sidebar"), mut cmds)
+            assert app.palette_hits.len() >= 1
+            e2e_frame(app, mut w, mut sh)
+            let was = app.side_open
+            on(mut app, Msg.PalettePick(0), mut cmds)
+            assert app.side_open != was
+            // Go to line through its own picker.
+            on(mut app, Msg.Run(.GotoLine), mut cmds)
+            on(mut app, Msg.PaletteText("1:5"), mut cmds)
+            on(mut app, Msg.PalettePick(0), mut cmds)
+            let .Some((vi2, bi2)) = app.active_editor() else { assert false; return }
+            assert app.views[vi2].caret() == app.bufs[bi2].doc.line_start(0) + 4
+        }
+    }
+}
+
+test "closing tabs and groups keeps the active tab and group" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.OpenPath(std.path.join(root, "src/main.rs")), mut cmds)
+            on(mut app, Msg.OpenPath(std.path.join(root, "notes.md")), mut cmds)
+            on(mut app, Msg.OpenPath(std.path.join(root, "a.blood")), mut cmds)
+            on(mut app, Msg.SelectTab { pane: 0, tab: 1 }, mut cmds)
+            let active_id = app.panes[0].tabs[1].id
+            // Closing a tab to the left keeps the same tab active.
+            on(mut app, Msg.Wb(.CloseTab { pane: 0, tab: 0 }), mut cmds)
+            assert app.panes[0].tabs[app.panes[0].active].id == active_id
+            // Split right, split again; closing the first group keeps focus on the same group.
+            on(mut app, Msg.Run(.SplitRight), mut cmds)
+            on(mut app, Msg.Run(.SplitRight), mut cmds)
+            assert app.panes.len() == 3 && app.active_pane == 2
+            e2e_frame(app, mut w, mut sh)
+            let last_tab = app.panes[2].tabs[0].id
+            let n0 = app.panes[0].tabs.len()
+            for _ in 0..n0 { on(mut app, Msg.Wb(.CloseTab { pane: 0, tab: 0 }), mut cmds) }
+            assert app.panes.len() == 2
+            assert app.panes[app.active_pane].tabs[0].id == last_tab
+            // The tab menu closes others.
+            on(mut app, Msg.Wb(.MenuOpen { target: .Tab { pane: app.active_pane, tab: 0 }, x: 400.0, y: 30.0 }), mut cmds)
+            e2e_frame(app, mut w, mut sh)
+            assert e2e_menu_row(app, "Close Others") is .Some(_)
+            on(mut app, Msg.Wb(.MenuClose), mut cmds)
+            e2e_frame(app, mut w, mut sh)
+        }
+    }
+}
+
+test "theme switches persist in the user settings and survive a reload" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            assert app.theme.dark
+            on(mut app, Msg.Run(.ThemeLight), mut cmds)
+            assert !app.theme.dark
+            assert app.toasts.is_empty()
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.ReloadSettings), mut cmds)
+            assert !app.theme.dark
+            let user = std.sys.Fs.read_text(std.path.join(base, "cfg/brio/settings.json")) ?? ""
+            assert user.contains("light")
+            on(mut app, Msg.Run(.ThemeDark), mut cmds)
+            on(mut app, Msg.Run(.ReloadSettings), mut cmds)
+            assert app.theme.dark
+        }
+    }
+}
+
+test "files changed on disk reload when clean and warn when dirty" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let notes = std.path.join(root, "notes.md")
+            on(mut app, Msg.OpenPath(notes.clone()), mut cmds)
+            let .Some(bi) = app.active_buf() else { assert false; return }
+            std.sys.write_text(notes, "# Changed elsewhere\n")?
+            app.disk_check_ns = 0
+            on(mut app, Msg.Tick, mut cmds)
+            assert app.bufs[bi].doc.to_text() == "# Changed elsewhere\n" && !app.bufs[bi].doc.is_dirty()
+            e2e_type(mut app, "x", mut cmds)
+            std.sys.write_text(notes, "# Changed again, longer\n")?
+            app.disk_check_ns = 0
+            on(mut app, Msg.Tick, mut cmds)
+            assert app.bufs[bi].doc.is_dirty()
+            assert app.toasts.any { t => t.kind == ToastKind.Warning }
+        }
+    }
+}
+
+test "workspace trust gates a project's run configurations until granted" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".brio"))?
+        std.sys.write_text(std.path.join(root, ".brio/run.json"), "{\"configurations\": [{\"name\": \"hello\", \"command\": \"echo hi\"}]}")?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            assert app.trust_gated.len() > 0
+            assert app.run_configs.is_empty()
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Wb(.TrustGrant), mut cmds)
+            assert app.trust_gated.is_empty()
+            assert app.run_configs.len() == 1
+            assert app.toasts.any { t => t.kind == ToastKind.Done }
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.RevokeTrust), mut cmds)
+            assert app.trust_gated.len() > 0
+            assert app.run_configs.is_empty()
+        }
+    }
+}
+
+test "every overlay, layer and panel draws headlessly in both themes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.OpenPath(std.path.join(root, "src/main.rs")), mut cmds)
+            for dark in [true, false] {
+                app.theme = if dark { Theme.dark() } else { Theme.light() }
+                let steps: [Command; 12] = [.CommandPalette, .QuickOpen, .GotoLine, .GotoSymbol, .SelectTheme, .RunConfig, .Find, .SearchDialog, .OpenSettingsUi, .ShowReleaseNotes, .ColorPicker, .ShowOutline]
+                for c in steps {
+                    on(mut app, Msg.Run(c), mut cmds)
+                    e2e_frame(app, mut w, mut sh)
+                    on(mut app, Msg.Dismiss, mut cmds)
+                    on(mut app, Msg.Dismiss, mut cmds)
+                    on(mut app, Msg.Settings(.Close), mut cmds)
+                    on(mut app, Msg.Update(.Dismiss), mut cmds)
+                    on(mut app, Msg.SearchDialogClose, mut cmds)
+                }
+                // Completion and hover popups anchored at the caret.
+                app.overlay = .Completion { items: [e2e_item("println", "macro"), e2e_item("print", "")], sel: 1, start: 0 }
+                e2e_frame(app, mut w, mut sh)
+                app.overlay = .Hover { text: "```rust\nfn main()\n```\n---\nThe entry point." }
+                e2e_frame(app, mut w, mut sh)
+                app.overlay = .Hidden
+                // Menus, dialogs, prompts and notifications.
+                on(mut app, Msg.EditorInput { pane: 0, ev: e2e_ev(.Down { button: .Right, clicks: 1 }, ui.Mods {}) }, mut cmds)
+                assert app.menu is .Some(_)
+                e2e_frame(app, mut w, mut sh)
+                on(mut app, Msg.Dismiss, mut cmds)
+                assert app.menu is .None
+                app.notify(.Error, "Something failed")
+                app.notify(.Done, "Saved")
+                on(mut app, Msg.Wb(.Tree(.NewFolder { dir: root.clone() })), mut cmds)
+                e2e_frame(app, mut w, mut sh)
+                on(mut app, Msg.Dismiss, mut cmds)
+                on(mut app, Msg.Wb(.RequestQuit), mut cmds)
+                e2e_frame(app, mut w, mut sh)
+                on(mut app, Msg.Dismiss, mut cmds)
+                app.toasts.clear()
+                // Panel views and sidebar views.
+                for p in [PanelView.Problems, PanelView.Output] {
+                    on(mut app, Msg.Panel(p), mut cmds)
+                    e2e_frame(app, mut w, mut sh)
+                }
+                app.panel_open = false
+                for s in [SideView.Explorer, SideView.Search, SideView.Git, SideView.Outline, SideView.Plugins] {
+                    on(mut app, Msg.Side(s), mut cmds)
+                    e2e_frame(app, mut w, mut sh)
+                }
+                // Splitters clamp the sidebar and panel sizes.
+                on(mut app, Msg.Wb(.SideDrag { kind: .Start, dx: 0.0 }), mut cmds)
+                on(mut app, Msg.Wb(.SideDrag { kind: .Move, dx: -5000.0 }), mut cmds)
+                assert app.side_w == CHROME_SIDE_MIN
+                on(mut app, Msg.Wb(.PanelDrag { kind: .Start, dy: 0.0 }), mut cmds)
+                on(mut app, Msg.Wb(.PanelDrag { kind: .Move, dy: 5000.0 }), mut cmds)
+                assert app.panel_h == CHROME_PANEL_MIN
+                e2e_frame(app, mut w, mut sh)
+            }
+        }
+    }
+}
+
+test "default chords avoid keys the desktop takes and never collide" {
+    let seen: Vec<(u32, bool, bool, bool)> = []
+    for s in COMMANDS {
+        if s.key == 0 { continue }
+        // Ctrl+Q and Alt+letter (typed text on Linux) are never default chords.
+        assert !(s.key == 'q' && s.ctrl)
+        assert !(s.alt && !s.ctrl && s.key >= 'a' && s.key <= 'z')
+        let k = (s.key, s.ctrl, s.shift, s.alt)
+        assert !seen.contains(k)
+        seen.push(k)
+    }
+}
+
+test "the editor yields chords it does not own to window shortcuts" {
+    let ctrl = ui.Mods { cmd: true }
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
+    assert editor_owns_key(.Char { ch: 'v' }, ctrl)
+    assert !editor_owns_key(.Char { ch: 'v' }, ctrl_shift)
+    assert !editor_owns_key(.Char { ch: 'x' }, ctrl_shift)
+    assert editor_owns_key(.Char { ch: 'z' }, ctrl_shift)
+    assert !editor_owns_key(.Space, ctrl)
+    assert editor_owns_key(.Space, ui.Mods {})
+    assert !editor_owns_key(.Char { ch: 'f' }, ui.Mods { opt: true, shift: true })
+    assert editor_owns_key(.Up, ui.Mods {}) && !editor_owns_key(.Up, ui.Mods { opt: true })
+}
+
+test "typing Alt+letter as text is a chord, not an edit" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut app, Msg.OpenPath(std.path.join(root, "notes.md")), mut cmds)
+            let .Some(bi) = app.active_buf() else { assert false; return }
+            on(mut app, Msg.EditorInput { pane: 0, ev: e2e_ev(.Text { text: "F" }, ui.Mods { opt: true, shift: true }) }, mut cmds)
+            assert !app.bufs[bi].doc.is_dirty()
+            e2e_key(mut app, .End, ui.Mods { cmd: true }, mut cmds)
+            e2e_type(mut app, "é", mut cmds)
+            assert app.bufs[bi].doc.is_dirty()
+        }
+    }
+}
+
+priv fn e2e_item(label: str, detail: str) -> LspCompletionItem {
+    LspCompletionItem { label: label.clone(), kind: 3, detail: detail.clone(), documentation: "", insert_text: "", filter_text: "", sort_text: "", is_snippet: false, edit: .None, additional_edits: [] }
+}
+
+test "Winc parity e2e: editor visuals, folding, transforms, bookmarks, EOL and Vim mode" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e_winc1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        let code_p = std.path.join(root, "sample.blood")
+        std.sys.write_text(code_p, "fn alpha() {\n    let x = 1\n    let y = 2\n}\nfn beta() {\n    let z = 3\n}\n")?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            app.win_w = 1400.0
+            app.win_h = 900.0
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            on(mut app, Msg.OpenPath(code_p.clone()), mut cmds)
+            let .Some(bi) = app.active_buf() else { assert false; return }
+
+            // Toggle Winc display modes & render headless frames.
+            on(mut app, Msg.Run(.ToggleWordWrap), mut cmds)
+            assert app.settings.word_wrap
+            on(mut app, Msg.Run(.ToggleRelativeLines), mut cmds)
+            assert app.settings.relative_line_numbers
+            on(mut app, Msg.Run(.ToggleFocusMode), mut cmds)
+            assert app.focus_mode
+            on(mut app, Msg.Run(.ToggleBookmark), mut cmds)
+            assert app.bookmarks.has(app.bufs[bi].path, 0)
+            on(mut app, Msg.Run(.FoldAtCursor), mut cmds)
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.UnfoldAll), mut cmds)
+            on(mut app, Msg.Run(.ToggleFocusMode), mut cmds)
+
+            // EOL conversion LF -> CRLF -> CR -> LF.
+            on(mut app, Msg.Run(.ConvertEolCrlf), mut cmds)
+            assert app.bufs[bi].doc.eol == DocEol.CrLf
+            on(mut app, Msg.Run(.ConvertEolCr), mut cmds)
+            assert app.bufs[bi].doc.eol == DocEol.Cr
+            on(mut app, Msg.Run(.ConvertEolLf), mut cmds)
+            assert app.bufs[bi].doc.eol == DocEol.Lf
+
+            // Transforms: sort, dedupe, case, JSON pretty/minify.
+            let json_p = std.path.join(root, "data.json")
+            std.sys.write_text(json_p, "{\"b\":2,\"a\":1}")?
+            on(mut app, Msg.OpenPath(json_p), mut cmds)
+            let .Some(jbi) = app.active_buf() else { assert false; return }
+            on(mut app, Msg.Run(.JsonPretty), mut cmds)
+            assert app.bufs[jbi].doc.to_text().contains("\n")
+            on(mut app, Msg.Run(.JsonMinify), mut cmds)
+            assert !app.bufs[jbi].doc.to_text().contains("\n")
+
+            // Vim mode: Normal dd deletes line, status badge draws.
+            on(mut app, Msg.OpenPath(code_p), mut cmds)
+            on(mut app, Msg.Run(.ToggleVimMode), mut cmds)
+            assert app.vim.enabled && app.vim.mode == VimMode.Normal
+            let before_lines = app.bufs[bi].doc.line_count()
+            on(mut app, Msg.EditorInput { pane: 0, ev: e2e_ev(.Text { text: "d" }, ui.Mods {}) }, mut cmds)
+            on(mut app, Msg.EditorInput { pane: 0, ev: e2e_ev(.Text { text: "d" }, ui.Mods {}) }, mut cmds)
+            assert app.bufs[bi].doc.line_count() < before_lines
+            e2e_frame(app, mut w, mut sh)
+        }
+    }
+}
+
+test "Winc parity e2e: nested PaneTree splits, CSV table, Hex view, merge conflicts and explorer nav" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_e2e_winc2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let env = e2e_env(base)?
+        let root = e2e_project(base)?
+        let csv_p = std.path.join(root, "metrics.csv")
+        std.sys.write_text(csv_p, "name,score\nalpha,10\nbeta,42\n")?
+        let bin_p = std.path.join(root, "blob.bin")
+        let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write(bin_p, bin_bytes)?
+        let merge_p = std.path.join(root, "conflict.txt")
+        std.sys.write_text(merge_p, "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\nbottom\n")?
+        provide { std.sys.Env.Fixed(move env) } {
+            let app = App.open(root)
+            app.win_w = 1400.0
+            app.win_h = 900.0
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+
+            // CSV opens as filterable/sortable Table tab.
+            on(mut app, Msg.OpenPath(csv_p), mut cmds)
+            assert app.panes[0].tabs[0].kind is .Table { .. }
+            on(mut app, Msg.TableFilter { pane: 0, tab: 0, query: "beta" }, mut cmds)
+            on(mut app, Msg.TableSort { pane: 0, tab: 0, col: 1 }, mut cmds)
+            e2e_frame(app, mut w, mut sh)
+
+            // Binary file opens automatically as Hex tab.
+            on(mut app, Msg.OpenPath(bin_p), mut cmds)
+            assert app.panes[0].tabs[app.panes[0].active].kind is .Hex(_)
+            e2e_frame(app, mut w, mut sh)
+
+            // Nested mixed-axis PaneTree splits + maximize/restore + tab pinning.
+            on(mut app, Msg.OpenPath(merge_p), mut cmds)
+            on(mut app, Msg.Run(.SplitRight), mut cmds)
+            on(mut app, Msg.Run(.SplitDown), mut cmds)
+            assert app.panes.len() == 3
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.ToggleExpandPane), mut cmds)
+            assert app.pane_tree.expanded.is_some()
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.ToggleExpandPane), mut cmds)
+            assert app.pane_tree.expanded.is_none()
+            on(mut app, Msg.Run(.PinTab), mut cmds)
+            assert app.panes[app.active_pane].tabs[app.panes[app.active_pane].active].pinned
+
+            // 3-way Git merge conflict resolution via Command.
+            let .Some(mbi) = app.active_buf() else { assert false; return }
+            assert merge_has_conflicts(app.bufs[mbi].doc.to_text())
+            on(mut app, Msg.Run(.GitResolveCurrent), mut cmds)
+            assert !merge_has_conflicts(app.bufs[mbi].doc.to_text())
+            assert app.bufs[mbi].doc.to_text().contains("ours")
+
+            // Unified picker prefix switching: QuickOpen -> '>' Palette & '@' Symbols, plus negative GotoLine.
+            on(mut app, Msg.Run(.QuickOpen), mut cmds)
+            on(mut app, Msg.PaletteText(">Toggle Vim"), mut cmds)
+            assert app.overlay is .Palette { .. }
+            on(mut app, Msg.Dismiss, mut cmds)
+
+            // Explorer inline filter, wheel scroll & keyboard nav + dual dock + panel maximize.
+            on(mut app, Msg.ExplorerFilter("metrics"), mut cmds)
+            on(mut app, Msg.ExplorerWheel(24.0), mut cmds)
+            on(mut app, Msg.ExplorerKey(.Down), mut cmds)
+            on(mut app, Msg.Run(.TogglePanelDock), mut cmds)
+            assert app.panel_right && app.panel_open
+            e2e_frame(app, mut w, mut sh)
+            on(mut app, Msg.Run(.TogglePanelMaximize), mut cmds)
+            assert app.panel_maximized
+            e2e_frame(app, mut w, mut sh)
+
+            // All 16 built-in Winc themes are loaded and switchable cleanly.
+            assert app.themes.len() >= 16
+            for theme_name in ["Winc Night", "Winc Day", "Winc Slate", "Veil Snow", "Midnight", "Paper"] {
+                if builtin_theme_by_name(theme_name) is .Some(th) {
+                    app.theme = th
+                    e2e_frame(app, mut w, mut sh)
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}

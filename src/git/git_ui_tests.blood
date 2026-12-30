@@ -1,0 +1,356 @@
+/// Tests for the source control UI: pure helpers, then the panel's message flow against a real
+/// throwaway repository (isolated from global git config), plus a headless draw of every git view.
+namespace brio
+
+test "diff model expands tabs, preserves real line numbers, and computes word marks in columns" {
+    let langs = LangTable.builtin()
+    let m = diff_model_build(langs, "demo.rs", .Some("\tx = 1\n"), .Some("\tx = 22\ny\n"), 4, false, false, false)
+    assert m.hunks.len() == 1
+    assert m.old_lines.len() == 1 && m.old_lines[0].line_no == 1 && m.old_lines[0].text == "    x = 1"
+    assert m.new_lines.len() == 2 && m.new_lines[0].line_no == 1 && m.new_lines[0].text == "    x = 22"
+    assert m.new_lines[0].cols == 10
+    assert m.new_lines[0].marks.len() > 0 && m.new_lines[0].marks[0].start == 8 && m.new_lines[0].marks[0].end == 10
+    assert !m.one_side_empty()
+    let added = diff_model_build(langs, "new.rs", .None, .Some("new\n"), 4, false, false, false)
+    assert added.one_side_empty() && added.new_lines.len() == 1
+}
+
+test "the all-changes file notes and section heights handle binary and folded files" {
+    let f_big = GitFileDiff { old_path: "big", new_path: "big", binary: true, skipped: true }
+    assert git_ui_file_note(f_big) == "Not loaded (too large). Open the file to see it."
+    let f_bin = GitFileDiff { old_path: "a.png", new_path: "a.png", binary: true }
+    assert git_ui_file_note(f_bin) == "Binary file"
+    let f_dir = GitFileDiff { old_path: "sub/", new_path: "sub/" }
+    assert git_ui_file_note(f_dir).starts_with("Untracked folder")
+}
+
+test "relative times use the largest whole unit" {
+    assert git_ui_relative_time(1000, 990) == "just now"
+    assert git_ui_relative_time(7205, 5) == "2 hours ago"
+    assert git_ui_relative_time(86400, 0) == "1 day ago"
+    assert git_ui_relative_time(86400 * 400, 0) == "1 year ago"
+}
+
+test "the lane column fits the lanes used, up to ten" {
+    assert git_ui_lane_width(1) == 20.0
+    assert git_ui_lane_width(3) == 44.0
+    assert git_ui_lane_width(40) == git_ui_lane_width(10)
+}
+
+test "gutter marks come back on 0-based lines" {
+    let marks = git_ui_marks("a\nb\nc\n", "a\nB\nc\nd\n")
+    assert marks == [GitLineMark { line: 1, kind: .Modified }, GitLineMark { line: 3, kind: .Added }]
+}
+
+test "status text shows ahead and behind counts" {
+    let st = GitStatus { branch: .Some("main"), ahead: 1, behind: 2 }
+    assert git_ui_ahead_behind(st.ahead, st.behind) == "^1 v2"
+    assert git_ui_ahead_behind(0, 0) == ""
+}
+
+test "the sync button pulls when behind, pushes or publishes when ahead, else fetches" {
+    assert git_ui_sync_op(GitStatus { branch: .Some("main"), upstream: .Some("origin/main"), behind: 1, ahead: 1 }) == GitUiRemote.Pull
+    assert git_ui_sync_op(GitStatus { branch: .Some("main"), upstream: .Some("origin/main"), ahead: 2 }) == GitUiRemote.Push
+    assert git_ui_sync_op(GitStatus { branch: .Some("feat") }) == GitUiRemote.Push
+    assert git_ui_sync_op(GitStatus { branch: .Some("main"), upstream: .Some("origin/main") }) == GitUiRemote.Fetch
+    assert git_ui_needs_publish(GitStatus { branch: .Some("main"), upstream: .Some("origin/main"), upstream_gone: true })
+    assert !git_ui_needs_publish(GitStatus {})
+}
+
+test "the commit button names its scope and never stages untracked files silently" {
+    let tracked = GitFileStatus { path: "a", worktree_state: .Modified }
+    let staged = GitFileStatus { path: "s", index_state: .Added }
+    let fresh = GitFileStatus { path: "n", untracked: true }
+    let g = GitUi { status: GitStatus { branch: .Some("main"), oid: .Some("1"), entries: [tracked.clone(), fresh.clone()] }, message: "m" }
+    let s1 = git_ui_commit_scope(g)
+    assert s1.kind == GitUiCommitKind.Tracked && s1.label == "Commit Tracked" && s1.untracked == 1 && s1.ready
+    g.checked = ["a", "n"]
+    assert git_ui_commit_scope(g).label == "Commit 2 Files"
+    g.checked = []
+    g.status.entries = [staged, tracked.clone()]
+    assert git_ui_commit_scope(g).label == "Commit Staged"
+    g.status.entries = [fresh.clone()]
+    assert git_ui_commit_scope(g).kind == GitUiCommitKind.Untracked
+    g.message = " "
+    assert !git_ui_commit_scope(g).ready
+    g.status.entries = [GitFileStatus { path: "c", conflicted: true }]
+    assert git_ui_commit_scope(g).kind == GitUiCommitKind.Nothing
+}
+
+test "scrolling moves whole rows, carries fractions, and clamps to the last page" {
+    assert git_ui_scrolled(0, 0.0, 2.5, 100, 10) == (2, 0.5)
+    let (top, frac) = git_ui_scrolled(2, 0.5, 0.6, 100, 10)
+    assert top == 3
+    assert frac > 0.09 && frac < 0.11
+    assert git_ui_scrolled(5, 0.0, -9.0, 100, 10).0 == 0
+    assert git_ui_scrolled(85, 0.0, 30.0, 100, 10).0 == 90
+    assert git_ui_scrolled(0, 0.0, 3.0, 5, 10).0 == 0
+}
+
+priv fn git_ui_test_branches() -> Vec<GitBranch> {
+    [
+        GitBranch { name: "feat/x", full_ref: "refs/heads/feat/x", hash: "1" },
+        GitBranch { name: "main", full_ref: "refs/heads/main", hash: "2", current: true },
+        GitBranch { name: "origin/main", full_ref: "refs/remotes/origin/main", hash: "2", remote: true },
+    ]
+}
+
+test "the branch tree hides folded folders" {
+    let nodes = git_branch_tree(git_ui_test_branches())
+    let rows = git_ui_tree_rows(nodes.view_of(), ["R:"], 100)
+    assert rows.len() == 5
+    assert rows[0].key == "L:"
+    assert rows[1].key == "L:feat" && rows[1].folder
+    assert rows[2].depth == 2 && !rows[2].folder
+    assert rows[4].key == "R:" && !rows[4].open
+    let folded = git_ui_tree_rows(nodes.view_of(), ["R:", "L:feat"], 100)
+    assert folded.len() == 4
+    let open_all = git_ui_tree_rows(nodes.view_of(), [], 100)
+    assert open_all.len() == 7
+}
+
+test "remote branches check out under their local name" {
+    assert git_ui_strip_remote("origin/main") == "main"
+    assert git_ui_strip_remote("origin/feat/x") == "feat/x"
+    let items = git_ui_branch_items("origin/feat/x", true, false)
+    assert items[0].label == "Check Out as feat/x"
+    assert !(items.any { it => it.danger })
+    assert git_ui_branch_items("old", false, false).any { it => it.danger }
+}
+
+test "the panel stages a hunk, commits, commits checked files, and graphs history" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 2, 18))?
+        std.sys.write_text(std.path.join(repo.root, "b.txt"), "new\n")?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        assert app.git.repos.len() == 1
+        assert git_ui_status_text(app) == "main"
+        assert app.git.status.group(.Changes).len() == 1
+        assert app.git.status.group(.Untracked).len() == 1
+        assert app.git.branches.len() == 1
+
+        git_ui_on(mut app, GitMsg.OpenDiff { path: "a.txt", target: .Unstaged }, mut cmds)
+        assert app.git.diffs.len() == 1
+        let id = app.git.diffs[0].id
+        assert git_ui_find_tab(app, .Diff(id)).is_some()
+        assert git_ui_tab_title(app, .Diff(id)) == "a.txt · Diff"
+        assert app.git.diffs[0].model.hunks.len() == 2
+        assert app.git.diffs[0].adds == 2 && app.git.diffs[0].dels == 2
+        git_ui_on(mut app, GitMsg.JumpChange { id, dir: 1 }, mut cmds)
+        assert app.git.diffs[0].pulse.focus == .Some(1)
+
+        git_ui_on(mut app, GitMsg.Hunk { src: .Tab(id), hunk: 0, mode: .Stage }, mut cmds)
+        assert app.git.status.group(.Staged).len() == 1
+        assert app.git.status.group(.Changes).len() == 1
+        assert app.git.diffs[0].model.hunks.len() == 1
+        assert git_ui_commit_scope(app.git).label == "Commit Staged"
+
+        git_ui_on(mut app, GitMsg.CommitText("second"), mut cmds)
+        git_ui_on(mut app, GitMsg.Commit, mut cmds)
+        assert app.git.message == ""
+        assert git_log(repo, 10)?.len() == 2
+
+        git_ui_on(mut app, GitMsg.Check("b.txt"), mut cmds)
+        assert app.git.checked == ["b.txt"]
+        git_ui_on(mut app, GitMsg.CommitText("third"), mut cmds)
+        git_ui_on(mut app, GitMsg.Commit, mut cmds)
+        let log = git_log(repo, 10)?
+        assert log.len() == 3
+        assert log[0].subject == "third"
+        assert app.git.checked.is_empty()
+        assert app.git.status.group(.Changes).len() == 1
+        assert app.git.status.group(.Untracked).len() == 0
+
+        git_ui_on(mut app, GitMsg.ShowGraph, mut cmds)
+        assert app.git.graph.commits.len() == 3
+        assert app.git.graph.infos.len() == 3
+        assert app.git.graph.lanes == 1
+        assert git_ui_find_tab(app, .Graph).is_some()
+        git_ui_on(mut app, GitMsg.GraphSelect(0), mut cmds)
+        assert app.git.graph.files.len() == 1
+        assert app.git.graph.files[0].path == "b.txt"
+        git_ui_on(mut app, GitMsg.GraphCompare(true), mut cmds)
+        git_ui_on(mut app, GitMsg.GraphSelect(2), mut cmds)
+        assert app.git.graph.files.len() == 2
+        git_ui_on(mut app, GitMsg.GraphOpen("a.txt"), mut cmds)
+        assert app.git.diffs.len() == 2
+
+        git_ui_on(mut app, GitMsg.ShowChanges, mut cmds)
+        assert app.git.changes.files.len() == 1
+        assert app.git.changes.files[0].target == GitUiTarget.Unstaged
+        assert app.git.changes.files[0].model.hunks.len() == 1
+    }
+}
+
+test "commit all stages tracked changes only and asks before committing untracked files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 3, 0))?
+        std.sys.write_text(std.path.join(repo.root, "n.txt"), "new\n")?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        git_ui_on(mut app, GitMsg.CommitText("tracked"), mut cmds)
+        git_ui_on(mut app, GitMsg.Commit, mut cmds)
+        assert git_log(repo, 10)?.len() == 2
+        assert app.git.status.group(.Untracked).len() == 1
+
+        git_ui_on(mut app, GitMsg.CommitText("untracked"), mut cmds)
+        git_ui_on(mut app, GitMsg.Commit, mut cmds)
+        assert app.dialog.is_some()
+        assert git_log(repo, 10)?.len() == 2
+        app.dialog = .None
+        git_ui_on(mut app, GitMsg.CommitAllUntracked, mut cmds)
+        assert git_log(repo, 10)?.len() == 3
+        assert app.git.status.entries.is_empty()
+    }
+}
+
+test "discard asks first, then reloads the clean open buffer from disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let path = std.path.join(repo.root, "a.txt")
+        std.sys.write_text(path, git_test_lines(20, 0, 18))?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        let .Some(bi) = app_open_path(mut app, path) else {
+            assert false
+            return
+        }
+        assert app.bufs[bi].git_base.is_some()
+        assert app.bufs[bi].git_marks == [GitLineMark { line: 17, kind: .Modified }]
+
+        git_ui_command(mut app, .GitToggleBlame, mut cmds)
+        let blamed = if app.bufs[bi].blame is .Some(b) { b.lines.len() } else { 0 }
+        assert blamed == 20
+        git_ui_command(mut app, .GitToggleBlame, mut cmds)
+        assert app.bufs[bi].blame.is_none()
+
+        git_ui_on(mut app, GitMsg.Discard { path: "a.txt", untracked: false }, mut cmds)
+        assert app.dialog.is_some()
+        assert app.git.status.entries.len() == 1
+        app.dialog = .None
+        git_ui_on(mut app, GitMsg.DiscardConfirmed { repo: repo.root.clone(), paths: ["a.txt"], untracked: false }, mut cmds)
+        assert app.git.status.entries.len() == 0
+        assert app.bufs[bi].doc.to_text() == git_test_lines(20, 0, 0)
+        assert app.bufs[bi].git_marks.is_empty()
+    }
+}
+
+test "remote operations run as one background job at a time and report when done" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        git_ui_on(mut app, GitMsg.Remote(.Fetch), mut cmds)
+        assert app.job_ops.len() == 1
+        assert git_ui_busy(app) == .Some(GitUiRemote.Fetch)
+        git_ui_on(mut app, GitMsg.Sync, mut cmds)
+        assert app.job_ops.len() == 1
+        let id = app.git.jobs[0].0
+        git_ui_job_done(mut app, HostJobDone { id, kind: "git.fetch", end: .Exited, code: 0, stdout: std.bytes.Bytes.new(), stderr: "" }, mut cmds)
+        assert git_ui_busy(app).is_none()
+        assert app.toasts.len() == 1 && app.toasts[0].kind == ToastKind.Done
+        git_ui_on(mut app, GitMsg.Remote(.Push), mut cmds)
+        assert app.toasts.len() == 2 && app.toasts[1].kind == ToastKind.Error
+        assert app.job_ops.len() == 1
+    }
+}
+
+test "stash, undo commit, and new branch round-trip through the panel" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 5, 0))?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        git_ui_on(mut app, GitMsg.StashPush { untracked: false }, mut cmds)
+        assert app.git.stashes.len() == 1
+        assert app.git.status.entries.is_empty()
+        let h = app.git.stashes[0].hash.clone()
+        git_ui_on(mut app, GitMsg.StashPop(h), mut cmds)
+        assert app.git.stashes.is_empty()
+        assert app.git.status.entries.len() == 1
+
+        git_ui_on(mut app, GitMsg.CommitText("second"), mut cmds)
+        git_ui_on(mut app, GitMsg.Commit, mut cmds)
+        assert app.git.status.head_unpushed()
+        git_ui_on(mut app, GitMsg.UndoCommit, mut cmds)
+        assert app.git.message == "second"
+        assert app.git.status.group(.Staged).len() == 1
+
+        git_ui_on(mut app, GitMsg.NewBranchText("bad name"), mut cmds)
+        assert !app.git.new_branch_error.is_empty()
+        git_ui_on(mut app, GitMsg.NewBranchText("feat/x"), mut cmds)
+        assert app.git.new_branch_error.is_empty()
+        git_ui_on(mut app, GitMsg.NewBranchCreate, mut cmds)
+        assert app.git.status.branch == .Some("feat/x")
+        git_ui_on(mut app, GitMsg.Switch("main"), mut cmds)
+        assert app.dialog.is_some()
+        assert app.git.status.branch == .Some("feat/x")
+        git_ui_on(mut app, GitMsg.SwitchConfirmed("main"), mut cmds)
+        assert app.git.status.branch == .Some("main")
+    }
+}
+
+test "every git view draws headlessly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-git-ui")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        std.sys.write_text(std.path.join(repo.root, "a.txt"), git_test_lines(20, 3, 0))?
+        std.sys.write_text(std.path.join(repo.root, "c.txt"), "x\n")?
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        app.side = .Git
+        app.side_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        git_ui_on(mut app, GitMsg.ToggleWorktrees, mut cmds)
+        git_ui_on(mut app, GitMsg.ToggleBranches, mut cmds)
+        git_ui_on(mut app, GitMsg.NewBranch, mut cmds)
+        git_ui_on(mut app, GitMsg.OpenDiff { path: "a.txt", target: .Unstaged }, mut cmds)
+        git_ui_on(mut app, GitMsg.OpenDiff { path: "c.txt", target: .Untracked }, mut cmds)
+        git_ui_on(mut app, GitMsg.ShowChanges, mut cmds)
+        git_ui_on(mut app, GitMsg.Scroll { view: .Changes, dy: 40.0, precise: true }, mut cmds)
+        git_ui_on(mut app, GitMsg.ShowGraph, mut cmds)
+        git_ui_on(mut app, GitMsg.GraphSelect(0), mut cmds)
+        git_ui_on(mut app, GitMsg.RowMenu { path: "a.txt", group: .Changes, x: 10.0, y: 10.0 }, mut cmds)
+        let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        let n = app.panes[0].tabs.len()
+        assert n == 4
+        for ti in 0..n {
+            app.panes[0].active = ti
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+        }
+        assert git_ui_tab_title(app, .Graph) == "Git Graph"
+    }
+}

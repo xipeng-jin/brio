@@ -1,0 +1,259 @@
+namespace brio
+
+test "utf16 columns count astral characters as two units" {
+    // a (1 byte), é (2 bytes), 😀 (4 bytes), b (1 byte)
+    let line: str = "aé😀b"
+    assert lsp_byte_to_utf16(line, 0) == 0
+    assert lsp_byte_to_utf16(line, 1) == 1
+    assert lsp_byte_to_utf16(line, 3) == 2
+    assert lsp_byte_to_utf16(line, 7) == 4
+    assert lsp_byte_to_utf16(line, 8) == 5
+    assert lsp_byte_to_utf16(line, 100) == 5
+}
+
+test "utf16 to byte maps back and clamps inside surrogate pairs and past the end" {
+    let line: str = "aé😀b"
+    assert lsp_utf16_to_byte(line, 0) == 0
+    assert lsp_utf16_to_byte(line, 2) == 3
+    assert lsp_utf16_to_byte(line, 3) == 3
+    assert lsp_utf16_to_byte(line, 4) == 7
+    assert lsp_utf16_to_byte(line, 5) == 8
+    assert lsp_utf16_to_byte(line, 99) == 8
+}
+
+test "utf16 conversion round-trips every character boundary of mixed text" {
+    let line: str = "日本語 text — ok 🦀!"
+    let mismatched: Vec<u64> = []
+    let boundaries: u64 = 0
+    for b in 0..line.len() + 1 {
+        if line.is_char_boundary(b) {
+            boundaries += 1
+            if lsp_utf16_to_byte(line, lsp_byte_to_utf16(line, b)) != b { mismatched.push(b) }
+        }
+    }
+    assert boundaries == 17
+    assert mismatched.is_empty()
+}
+
+test "doc text converts columns per line and ignores crlf terminators" {
+    let d: LspDocText = LspDocText.from_text("fn é() {}\r\n    let 😀 = 1;\nlast")
+    assert d.starts == [0, 12, 30]
+    assert d.line_bounds(0) == .Some((0, 10))
+    assert d.line_bounds(2) == .Some((30, 34))
+    assert d.line_bounds(3).is_none()
+    // `(` after é is byte 5, UTF-16 column 4
+    assert d.byte_to_col(0, 5, .Utf16) == 4
+    assert d.col_to_byte(0, 4, .Utf16) == 5
+    // `=` on line 1: byte 13, UTF-16 column 11
+    assert d.byte_to_col(1, 13, .Utf16) == 11
+    assert d.col_to_byte(1, 11, .Utf16) == 13
+    assert d.col_to_byte(1, 11, .Utf8) == 11
+    assert d.col_to_byte(9, 7, .Utf16) == 7
+}
+
+test "path to uri percent-encodes spaces and non-ascii bytes" {
+    assert lsp_path_to_uri("/home/me/a b/é.rs") == "file:///home/me/a%20b/%C3%A9.rs"
+    assert lsp_path_to_uri("/x/c++/#1.go") == "file:///x/c%2B%2B/%231.go"
+    assert lsp_path_to_uri("C:\\src\\main.rs") == "file:///C:/src/main.rs"
+}
+
+test "uri to path decodes escapes and round-trips" {
+    assert lsp_uri_to_path("file:///home/me/a%20b/%C3%A9.rs") == .Some("/home/me/a b/é.rs")
+    assert lsp_uri_to_path("file://localhost/etc/hosts") == .Some("/etc/hosts")
+    assert lsp_uri_to_path("file:///c%3A/src/x.rs") == .Some("c:/src/x.rs")
+    assert lsp_uri_to_path("file:///tmp/100%") == .Some("/tmp/100%")
+    assert lsp_uri_to_path("untitled:Untitled-1").is_none()
+    for p in ["/a/b c/d.rs", "/üñí/çødé 😀/x#y?.txt", "/plain/path.go"] {
+        assert lsp_uri_to_path(lsp_path_to_uri(p)) == .Some(p.clone())
+    }
+}
+
+test "framer returns a message split across many reads" {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"héllo\"}"
+    let wire: str = lsp_frame(body)
+    let bytes: Vec<u8> = std.bytes.of_str(wire)
+    let f: LspFramer = LspFramer.new()
+    for i in 0..bytes.len() - 1 {
+        f.push(bytes[i..i + 1])
+        assert f.next().is_none()
+    }
+    f.push(bytes[bytes.len() - 1..])
+    assert f.next() == .Some(body)
+    assert f.next().is_none()
+}
+
+test "framer returns several messages from one read and keeps a partial tail" {
+    let a: str = "{\"id\":1}"
+    let b: str = "{\"id\":2,\"x\":\"😀\"}"
+    let c: str = "{\"id\":3}"
+    let wire: str = lsp_frame(a)
+    wire.push(lsp_frame(b))
+    let third: str = lsp_frame(c)
+    wire.push(third[..10])
+    let f: LspFramer = LspFramer.new()
+    f.push(std.bytes.of_str(wire))
+    assert f.next() == .Some(a)
+    assert f.next() == .Some(b)
+    assert f.next().is_none()
+    f.push(std.bytes.of_str(third[10..]))
+    assert f.next() == .Some(c)
+}
+
+test "framer accepts extra headers in any case and skips a header block without a length" {
+    let f: LspFramer = LspFramer.new()
+    f.push(std.bytes.of_str("X-Junk: 1\r\n\r\n"))
+    f.push(std.bytes.of_str("content-type: application/vscode-jsonrpc; charset=utf-8\r\nCONTENT-LENGTH:  2\r\n\r\n{}"))
+    assert f.next() == .Some("{}")
+}
+
+test "request and notification json carry method id and params" {
+    let req: str = lsp_request_json(7, "textDocument/hover", "{\"a\":1}")
+    assert req == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"a\":1}}"
+    assert lsp_notification_json("exit", "") == "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    assert lsp_request_json(3, "shutdown", "") == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"
+    assert lsp_response_json("\"abc\"", "null") == "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":null}"
+    let err: std.json.Cursor = std.json.Cursor.new(lsp_error_response_json("4", -32601, "no \"such\" method"))
+    assert err.field("error")?.field("code")?.as_i64()? == -32601
+    assert err.field("error")?.field("message")?.as_str()? == "no \"such\" method"
+}
+
+test "frame prefixes the byte length of the body" {
+    assert lsp_frame("{\"x\":\"é\"}") == "Content-Length: 10\r\n\r\n{\"x\":\"é\"}"
+}
+
+test "initialize params advertise utf-8 and utf-16 and the workspace folder" {
+    let params: str = lsp_initialize_params("/home/me/my proj")
+    let c: std.json.Cursor = std.json.Cursor.new(params)
+    assert c.field("rootUri")?.as_str()? == "file:///home/me/my%20proj"
+    let folder: std.json.Cursor = c.field("workspaceFolders")?.index(0)?
+    assert folder.field("name")?.as_str()? == "my proj"
+    let caps: std.json.Cursor = c.field("capabilities")?
+    let encs: std.json.Cursor = caps.field("general")?.field("positionEncodings")?
+    assert encs.index(0)?.as_str()? == "utf-8"
+    assert encs.index(1)?.as_str()? == "utf-16"
+    let td: std.json.Cursor = caps.field("textDocument")?
+    assert !td.field("completion")?.field("completionItem")?.field("snippetSupport")?.as_bool()?
+    assert td.field("hover")?.field("contentFormat")?.index(0)?.as_str()? == "markdown"
+    assert td.field("codeAction")?.field("codeActionLiteralSupport")?.field("codeActionKind")?.field("valueSet")?.index(1)?.as_str()? == "quickfix"
+    assert td.field("definition")?.field("linkSupport")?.as_bool()?
+    assert td.get_field("inlayHint")?.is_some() && td.get_field("rename")?.is_some() && td.get_field("publishDiagnostics")?.is_some()
+    assert caps.field("workspace")?.field("configuration")?.as_bool()?
+
+}
+
+test "did open params escape the document text" {
+    let text: str = "fn main() {\n    println!(\"hi\\t\");\n}\n"
+    let c: std.json.Cursor = std.json.Cursor.new(lsp_did_open_params("file:///a.rs", "rust", 3, text))
+    let doc: std.json.Cursor = c.field("textDocument")?
+    assert doc.field("text")?.as_str()? == text
+    assert doc.field("languageId")?.as_str()? == "rust"
+    assert doc.field("version")?.as_i64()? == 3
+}
+
+test "did change params send the full text as one change" {
+    let c: std.json.Cursor = std.json.Cursor.new(lsp_did_change_params("file:///a.rs", 9, "x"))
+    assert c.field("textDocument")?.field("version")?.as_i64()? == 9
+    assert c.field("contentChanges")?.index(0)?.field("text")?.as_str()? == "x"
+}
+
+test "position params embed the extra members" {
+    let p: str = lsp_position_params("file:///a.rs", LspPos { line: 2, col: 5 }, ",\"context\":{\"includeDeclaration\":true}")
+    let c: std.json.Cursor = std.json.Cursor.new(p)
+    assert c.field("position")?.field("line")?.as_u64()? == 2
+    assert c.field("position")?.field("character")?.as_u64()? == 5
+    assert c.field("context")?.field("includeDeclaration")?.as_bool()?
+    assert c.field("textDocument")?.field("uri")?.as_str()? == "file:///a.rs"
+}
+
+test "code action params echo raw diagnostics" {
+    let diag: str = "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":2}},\"message\":\"m\",\"data\":{\"k\":1}}"
+    let r: LspRange = LspRange { start: LspPos { line: 0, col: 0 }, end: LspPos { line: 1, col: 0 } }
+    let c: std.json.Cursor = std.json.Cursor.new(lsp_code_action_params("file:///a.rs", r, [diag]))
+    let d0: std.json.Cursor = c.field("context")?.field("diagnostics")?.index(0)?
+    assert d0.field("data")?.field("k")?.as_u64()? == 1
+    assert c.field("range")?.field("end")?.field("line")?.as_u64()? == 1
+}
+
+test "inlay formatting and execute command params have the expected shape" {
+    let ih: std.json.Cursor = std.json.Cursor.new(lsp_inlay_hint_params("file:///a.rs", 10, 20))
+    assert ih.field("range")?.field("start")?.field("line")?.as_u64()? == 10
+    assert ih.field("range")?.field("end")?.field("line")?.as_u64()? == 21
+    let fm: std.json.Cursor = std.json.Cursor.new(lsp_formatting_params("file:///a.rs", 4, true))
+    assert fm.field("options")?.field("tabSize")?.as_u64()? == 4
+    assert fm.field("options")?.field("insertSpaces")?.as_bool()?
+    let ex: std.json.Cursor = std.json.Cursor.new(lsp_execute_command_params("rust-analyzer.run", ""))
+    assert ex.field("command")?.as_str()? == "rust-analyzer.run"
+    assert ex.field("arguments")?.kind()? == std.json.Kind.Array
+    let ex2: std.json.Cursor = std.json.Cursor.new(lsp_execute_command_params("x", "[1,{\"a\":2}]"))
+    assert ex2.field("arguments")?.index(1)?.field("a")?.as_u64()? == 2
+}
+
+test "framer drops an oversized body streamed in pieces and keeps the next message" {
+    let f: LspFramer = LspFramer.new()
+    let huge: u64 = LSP_MAX_MESSAGE + 10
+    f.push(std.bytes.of_str("Content-Length: ${huge}\r\n\r\n"))
+    let chunk: Vec<u8> = Vec.filled(1_048_576, 'x')
+    let sent: u64 = 0
+    while sent + chunk.len() <= huge {
+        f.push(chunk)
+        sent += chunk.len()
+        assert f.next().is_none()
+    }
+    assert f.buffered() < 1_048_576
+    let rest: Vec<u8> = Vec.filled(huge - sent, 'x')
+    let tail: Vec<u8> = rest.clone()
+    for b in std.bytes.of_str(lsp_frame("{\"id\":7}")) { tail.push(b) }
+    f.push(tail)
+    assert f.next() == .Some("{\"id\":7}")
+    assert f.dropped() == 1
+}
+
+test "framer drops a header run without a blank line and resynchronizes" {
+    let f: LspFramer = LspFramer.new()
+    let junk: str = ""
+    for _ in 0..2000 { junk.push("log line from a server printing to stdout\n") }
+    f.push(std.bytes.of_str(junk))
+    assert f.next().is_none()
+    assert f.buffered() <= 64
+    assert f.dropped() == 1
+    f.push(std.bytes.of_str("oops Content-Length: 2\r\n\r\n{}"))
+    assert f.next() == .Some("{}")
+}
+
+test "framer finds a content length after stray text on the same header line" {
+    let f: LspFramer = LspFramer.new()
+    f.push(std.bytes.of_str("{\"half\":\"message\"}Content-Length: 8\r\n\r\n{\"id\":1}"))
+    assert f.next() == .Some("{\"id\":1}")
+}
+
+test "framer skips a header block with a non-numeric length" {
+    let f: LspFramer = LspFramer.new()
+    f.push(std.bytes.of_str("Content-Length: lots\r\n\r\nContent-Length: 2\r\n\r\n[]"))
+    assert f.next() == .Some("[]")
+    let g: LspFramer = LspFramer.new()
+    g.push(std.bytes.of_str("Content-Length: 99999999999999999999999\r\n\r\nContent-Length: 2\r\n\r\n[]"))
+    assert g.next() == .Some("[]")
+}
+
+test "utf16 column of a byte inside a multi-byte character counts from its start" {
+    let line: str = "a😀b"
+    assert lsp_byte_to_utf16(line, 2) == 1
+    assert lsp_byte_to_utf16(line, 5) == 3
+}
+
+test "uri with an encoded nul byte has no path" {
+    assert lsp_uri_to_path("file:///tmp/a%00b").is_none()
+}
+
+test "project path check folds dot segments and refuses git internals" {
+    assert lsp_path_in_project("/w/proj", "/w/proj/src/a.rs")
+    assert lsp_path_in_project("/w/proj/", "/w/proj/a.rs")
+    assert lsp_path_in_project("/w/proj", "/w/proj")
+    assert !lsp_path_in_project("/w/proj", "/w/proj/../other/a.rs")
+    assert !lsp_path_in_project("/w/proj", "/w/project2/a.rs")
+    assert !lsp_path_in_project("/w/proj", "/etc/passwd")
+    assert !lsp_path_in_project("/w/proj", "/w/proj/.git/hooks/pre-commit")
+    assert !lsp_path_in_project("/w/proj", "/w/proj/sub/.git/config")
+    assert !lsp_path_in_project("", "/w/proj/a.rs")
+    assert !lsp_path_in_project("/w/proj", "relative/a.rs")
+}

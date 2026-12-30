@@ -1,0 +1,2817 @@
+/// `on`: every message's effect on `App`. Domain modules (`git_ui`, `preview_ui`, `term_ui`)
+/// handle their own messages; this file owns files and tabs, editor input, find/replace, the
+/// pickers, project search, language servers, formatting, the color picker, and plugins.
+namespace brio
+
+/// Clock reading for undo merging and debounces (monotonic enough for both).
+priv fn app_clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// The main update.
+pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    app.now_ns = app_clock()
+    // Any action hides a tooltip.
+    if msg is .Run(_) || msg is .Side(_) || msg is .Panel(_) || msg is .SelectTab { .. } || msg is .OpenPath(_) || msg is .EditorInput { .. } { if app.tip.shown || !app.tip.key.is_empty() { app.tip = TipState {} } }
+    match move msg {
+        .Tick => app_tick(mut app, mut cmds)
+        .Resized { w, h } => {
+            app.win_w = w
+            app.win_h = h
+        }
+        .Run(c) => app_run_command(mut app, c, mut cmds)
+        .EditorInput { pane, ev } => app_editor_input(mut app, pane, move ev, mut cmds)
+        .GutterClick { pane, line } => {
+            if pane < app.panes.len() { app.active_pane = pane }
+            if app.active_editor() is .Some((vi, bi)) {
+                let d = app.bufs[bi].doc
+                app.views[vi].set_sel(DocSel { anchor: d.line_start(line), head: d.line_start(line + 1) })
+            }
+        }
+        .OpenPath(p) => {
+            let _ = app_open_path(mut app, p)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .OpenAt { path, line, col } => {
+            app_nav_push(mut app)
+            app_open_at(mut app, path, line, col)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .TreeToggle(ix) => {
+            app.tree_sel = .Some(ix)
+            app.tree.toggle(ProjectNodeId.from_index(ix))
+        }
+        .SelectTab { pane, tab } => {
+            if pane < app.panes.len() && tab < app.panes[pane].tabs.len() {
+                app.active_pane = pane
+                app.panes[pane].active = tab
+                app_focus_editor(mut app, mut cmds)
+            }
+        }
+        .CloseTabAt { pane, tab } => wb_on(mut app, .CloseTab { pane, tab }, mut cmds)
+        .FocusPane(p) => if p < app.panes.len() {
+            app.active_pane = p
+            app_focus_editor(mut app, mut cmds)
+        }
+        .Side(s) => {
+            app.side = s
+            app.side_open = true
+            if s == SideView.Search { cmds.focus(view_search_field_id()) }
+        }
+        .Panel(p) => {
+            app.panel = p
+            app.panel_open = true
+        }
+        .FindText(q) => {
+            app.find.query = q
+            app_find_refresh(mut app, true)
+        }
+        .ReplaceText(r) => app.find.replacement = r
+        .FindToggle(o) => {
+            match o {
+                .Regex => app.find.regex = !app.find.regex
+                .Case => app.find.case = !app.find.case
+                .Word => app.find.word = !app.find.word
+                .InSelection => {
+                    app.find.in_selection = !app.find.in_selection
+                    app.find.scope = .None
+                    if app.find.in_selection && app.active_editor() is .Some((vi, _)) {
+                        let p = app.views[vi].primary()
+                        if !p.is_empty() { app.find.scope = .Some((p.from(), p.to())) }
+                    }
+                }
+                .Replace => app.find.replace = !app.find.replace
+            }
+            app_find_refresh(mut app, true)
+        }
+        .FindNav(dir) => app_find_nav(mut app, dir)
+        .ReplaceOne => app_replace_one(mut app)
+        .ReplaceAll => app_replace_all(mut app)
+        .CloseFind => {
+            app.find.open = false
+            app_focus_editor(mut app, mut cmds)
+        }
+        .PaletteText(q) => app_palette_text(mut app, move q)
+        .PaletteMove(d) => app_palette_move(mut app, d)
+        .PalettePick(i) => app_palette_pick(mut app, i, mut cmds)
+        .SearchText(q) => {
+            let changed = q != app.search.query
+            app.search.query = q
+            if changed { app_search_run(mut app) }
+        }
+        .SearchReplaceText(r) => app.search.replacement = r
+        .SearchInclude(x) => {
+            app.search.include = x
+            app_search_run(mut app)
+        }
+        .SearchExclude(x) => {
+            app.search.exclude = x
+            app_search_run(mut app)
+        }
+        .SearchToggle(o) => {
+            match o {
+                .Regex => app.search.regex = !app.search.regex
+                .Case => app.search.case = !app.search.case
+                .Word => app.search.word = !app.search.word
+                .Tree => app.search.as_tree = !app.search.as_tree
+                .Expand => app.search.expanded = !app.search.expanded
+            }
+            if o != SearchOption.Tree && o != SearchOption.Expand { app_search_run(mut app) }
+        }
+        .SearchRun => app_search_run(mut app)
+        .SearchOpenHit(i) => {
+            if app.search.result is .Some(r) {
+                if i < r.hits.len() {
+                    let h = r.hits[i]
+                    let (p, l, c, e) = (h.path.clone(), h.line, h.col_start, h.col_end)
+                    app_nav_push(mut app)
+                    app_open_at(mut app, p, l, c)
+                    if app.active_editor() is .Some((vi, bi)) {
+                        let s = app.bufs[bi].doc.line_start(l)
+                        let n = app.bufs[bi].doc.len()
+                        app.views[vi].set_sel(DocSel { anchor: std.num.min(s + c, n), head: std.num.min(s + e, n) })
+                    }
+                    app_focus_editor(mut app, mut cmds)
+                }
+            }
+        }
+        .SearchReplaceAll => app_search_confirm_replace(mut app)
+        .SearchReplaceAllConfirmed => app_search_replace_all(mut app)
+        .SearchDialogClose => app.search.dialog = false
+        .ProblemOpen(k) => app_problem_open(mut app, k)
+        .PreviewJump { buf, line } => {
+            if app.buf_ix(buf) is .Some(bi) {
+                let p = app.bufs[bi].path.clone()
+                if !p.is_empty() {
+                    app_open_at(mut app, p, line, 0)
+                    app_focus_editor(mut app, mut cmds)
+                }
+            }
+        }
+        .ColorHsv { h, s, v, a } => {
+            if app.overlay is .ColorPicker { from, to, .. } {
+                app.overlay = .ColorPicker { from, to, hsv: ThemeHsv { h, s, v, a } }
+            }
+        }
+        .ColorApply => app_color_apply(mut app)
+        .PluginRun(k) => app_plugin_run(mut app, k)
+        .PluginToggle(i) => {
+            if i < app.plugins.manifests.len() {
+                let name = app.plugins.manifests[i].name.clone()
+                if app.disabled_plugins.contains(name) { app.disabled_plugins.retain { n => n != name } } else { app.disabled_plugins.push(name) }
+            }
+        }
+        .ThemePick(i) => app_theme_pick(mut app, i)
+        .RenameText(t) => {
+            if app.overlay is .Rename { at, .. } { app.overlay = .Rename { text: t, at } }
+        }
+        .Dismiss => {
+            app.snippet = .None
+            if app.menu is .Some(_) {
+                app.menu = .None
+            } else if app.dialog is .Some(_) {
+                app.dialog = .None
+            } else if app.prompt is .Some(_) {
+                app.prompt = .None
+                app_focus_editor(mut app, mut cmds)
+            } else if !(app.overlay is .Hidden) {
+                app.overlay = .Hidden
+                app_focus_editor(mut app, mut cmds)
+            } else if app.search.dialog {
+                app.search.dialog = false
+            } else if app.find.open {
+                app.find.open = false
+                app_focus_editor(mut app, mut cmds)
+            } else if app.active_editor() is .Some((vi, _)) {
+                if app.views[vi].sels.len() > 1 {
+                    let p = app.views[vi].primary()
+                    app.views[vi].set_sel(p)
+                }
+            }
+        }
+        .Paste(text) => if !term_ui_paste(mut app, text) { app_paste(mut app, text) }
+        .Wb(m) => wb_on(mut app, move m, mut cmds)
+        .JobDone(d) => wb_job_done(mut app, move d, mut cmds)
+        .Settings(m) => settings_ui_on(mut app, move m, mut cmds)
+        .Start(m) => start_ui_on(mut app, move m, mut cmds)
+        .Update(m) => updates_on(mut app, move m, mut cmds)
+        .LspEvents { slot, ready, utf8, items, .. } => {
+            if slot < app.lsps.len() { app.lsps[slot].utf8 = utf8 }
+            app_lsp_events(mut app, slot, ready, move items)
+        }
+        .LspFailed { slot, message } => {
+            if slot < app.lsps.len() {
+                app.lsps[slot].alive = false
+                app.lsp_failed.push(app.lsps[slot].lang.clone())
+            }
+            app.log("lsp: ${message}")
+        }
+        .Git(m) => git_ui_on(mut app, move m, mut cmds)
+        .Preview(m) => preview_ui_on(mut app, move m, mut cmds)
+        .Term(m) => term_ui_on(mut app, move m, mut cmds)
+        .ExplorerKey(key) => app_explorer_key(mut app, key, mut cmds)
+        .ExplorerFilter(q) => {
+            app.explorer_filter = q
+            app.tree_scroll = 0.0
+        }
+        .ExplorerWheel(dy) => {
+            app.tree_scroll = std.num.max(app.tree_scroll + dy, 0.0)
+        }
+        .ConflictReload(buf_id) => {
+            if app.buf_ix(buf_id) is .Some(bi) { app_reload_buffer(mut app, bi) }
+            if app.conflict_banner == .Some(buf_id) { app.conflict_banner = .None }
+        }
+        .ConflictKeep(buf_id) => {
+            if app.conflict_banner == .Some(buf_id) { app.conflict_banner = .None }
+        }
+        .StatusEolMenu { x, y } => {
+            app.menu = .Some(ContextMenu {
+                x, y
+                items: [
+                    MenuItem { label: "LF (\\n)", msg: .Some(Msg.Run(.ConvertEolLf)) },
+                    MenuItem { label: "CRLF (\\r\\n)", msg: .Some(Msg.Run(.ConvertEolCrlf)) },
+                    MenuItem { label: "CR (\\r)", msg: .Some(Msg.Run(.ConvertEolCr)) },
+                ]
+            })
+        }
+        .StatusIndentMenu { x, y } => {
+            app.menu = .Some(ContextMenu {
+                x, y
+                items: [
+                    MenuItem { label: "Detect Indentation from Content", msg: .Some(Msg.Run(.DetectIndentation)) },
+                    MenuItem { label: "Convert Indentation to Spaces", msg: .Some(Msg.Run(.ConvertIndentSpaces)) },
+                    MenuItem { label: "Convert Indentation to Tabs", msg: .Some(Msg.Run(.ConvertIndentTabs)) },
+                ]
+            })
+        }
+        .StatusLangMenu { x, y } => {
+            if app.active_buf() is .Some(bi) {
+                let buf_id = app.bufs[bi].id
+                let picks: [str; 12] = ["blood", "rust", "python", "typescript", "javascript", "go", "c", "cpp", "json", "markdown", "yaml", "plaintext"]
+                let items: Vec<MenuItem> = []
+                for lid in picks {
+                    if app.langs.by_id(lid) is .Some(id) {
+                        let sp = app.langs.spec(id)
+                        items.push(MenuItem { label: sp.name.clone(), msg: .Some(Msg.SetBufLang { buf: buf_id, lang: id }) })
+                    }
+                }
+                app.menu = .Some(ContextMenu { x, y, items })
+            }
+        }
+        .SetBufLang { buf, lang } => {
+            if app.buf_ix(buf) is .Some(bi) {
+                app.bufs[bi].lang = lang
+                app.bufs[bi].hl_valid = 0
+                app.flash("Language: ${app.langs.spec(lang).name}")
+            }
+        }
+        .TableFilter { pane, tab, query } => {
+            if pane < app.panes.len() && tab < app.panes[pane].tabs.len() {
+                if app.panes[pane].tabs[tab].kind is .Table { path, table } {
+                    let next = table.clone()
+                    next.filter = query
+                    app.panes[pane].tabs[tab].kind = .Table { path: path.clone(), table: next }
+                }
+            }
+        }
+        .TableSort { pane, tab, col } => {
+            if pane < app.panes.len() && tab < app.panes[pane].tabs.len() {
+                if app.panes[pane].tabs[tab].kind is .Table { path, table } {
+                    let next = table.clone()
+                    if next.sort_col == .Some(col) { next.sort_desc = !next.sort_desc } else { next.sort_col = .Some(col); next.sort_desc = false }
+                    app.panes[pane].tabs[tab].kind = .Table { path: path.clone(), table: next }
+                }
+            }
+        }
+    }
+    app_after_update(mut app)
+}
+
+/// Bookkeeping after every message: warm highlighting for visible editors, refresh find matches,
+/// and publish the IME caret rectangle.
+priv fn app_after_update(mut app: App) {
+    for vi in 0..app.views.len() {
+        if app.buf_ix(app.views[vi].buf) is .Some(bi) {
+            let through = app.views[vi].top_line + app.views[vi].rows + 2
+            app_warm_highlight(mut app, bi, through)
+        }
+    }
+    if app.find.open {
+        let small = if app.active_buf() is .Some(bi) { app.bufs[bi].doc.len() < 16_777_216 } else { true }
+        if small { app_find_refresh(mut app, false) }
+    }
+    if app.side_open && app.side == SideView.Outline { app_outline_refresh(mut app) }
+    app.host.ime_rect = .None
+    if app.active_editor() is .Some((vi, bi)) {
+        let d = app.bufs[bi].doc
+        let caret = app.views[vi].caret()
+        let line = d.line_of(caret)
+        let col = editor_col_of(d, caret, app.settings.tab_size)
+        let lh = app.line_height()
+        let r = app.views[vi].code_rect
+        if line >= app.views[vi].top_line && r.w > 0.0 {
+            let x = r.x + EDITOR_TEXT_PAD + col.to_f32() * app.cell_w - app.views[vi].scroll_x
+            let y = r.y + (line - app.views[vi].top_line).to_f32() * lh
+            app.host.ime_rect = .Some(ui.Rect.new(x, y, 2.0, lh))
+        }
+    }
+}
+
+/// True while a language server is starting or a buffer has edits it has not seen yet.
+pub fn app_lsp_pending(app: App) -> bool {
+    if (app.lsps.any { s => s.alive && !s.ready }) { return true }
+    app.bufs.any { b => b.lsp is .Some(_) && b.doc.rev != b.lsp_rev }
+}
+
+/// Records the active editor position for Go Back.
+pub fn app_nav_push(mut app: App) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    if app.bufs[bi].path.is_empty() { return }
+    let here = (app.bufs[bi].path.clone(), app.views[vi].caret())
+    if app.nav_back.len() > 0 && app.nav_back[app.nav_back.len() - 1].0 == here.0 && app.nav_back[app.nav_back.len() - 1].1 == here.1 { return }
+    app.nav_back.push(here)
+    if app.nav_back.len() > 100 { app.nav_back.drop_front(app.nav_back.len() - 100) }
+    app.nav_fwd.clear()
+}
+
+/// Moves through the navigation history (`back` or forward).
+priv fn app_nav_go(mut app: App, back: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let from = if back { std.mem.take(mut app.nav_back) } else { std.mem.take(mut app.nav_fwd) }
+    let to = from
+    let .Some(target) = (try to.pop()).ok() else {
+        if back { app.nav_back = to } else { app.nav_fwd = to }
+        return
+    }
+    if back { app.nav_back = to } else { app.nav_fwd = to }
+    if app.active_editor() is .Some((vi, bi)) {
+        let here = (app.bufs[bi].path.clone(), app.views[vi].caret())
+        if back { app.nav_fwd.push(here) } else { app.nav_back.push(here) }
+    }
+    let (path, off) = target
+    let _ = app_open_path(mut app, path)
+    if app.active_editor() is .Some((vi, bi)) {
+        let n = app.bufs[bi].doc.len()
+        app.views[vi].set_caret(std.num.min(off, n))
+        let l = app.bufs[bi].doc.line_of(std.num.min(off, n))
+        editor_center_line(mut app.views[vi], l)
+    }
+    app_focus_editor(mut app, mut cmds)
+}
+
+/// Rebuilds the outline when the active buffer or its revision changed.
+priv fn app_outline_refresh(mut app: App) {
+    let .Some(bi) = app.active_buf() else {
+        app.outline.clear()
+        app.outline_buf = 0
+        return
+    }
+    if app.outline_buf == app.bufs[bi].id && app.outline_rev == app.bufs[bi].doc.rev + 1 { return }
+    app.outline_buf = app.bufs[bi].id
+    app.outline_rev = app.bufs[bi].doc.rev + 1
+    app.outline = if app.bufs[bi].doc.len() > 4_194_304 { [] } else { app.langs.symbols(app.bufs[bi].lang, app.bufs[bi].doc.to_text()) }
+}
+
+/// Moves keyboard focus to the active editor's code area (or active diff/changes body).
+pub fn app_focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.active_editor() is .Some((vi, _)) {
+        cmds.focus(view_editor_code_id(app, app.active_pane, app.views[vi].id))
+        return
+    }
+    if app.active_tab() is .Some(tab) && tab.kind is .Git(g) {
+        if g is .Diff(_) || g is .Changes {
+            cmds.focus(view_git_diff_body_id(app, app.active_pane, g))
+        }
+    }
+}
+
+// ---- ticking -------------------------------------------------------------------------------------
+
+priv fn app_tick(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    app_lsp_sync(mut app)
+    term_ui_tick(mut app)
+    if app.settings.git_enabled { git_ui_tick(mut app) }
+    preview_ui_tick(mut app)
+    wb_tick(mut app)
+    app_search_step(mut app)
+    // Auto-save dirty named buffers after `auto_save_delay_ms` when `files.autoSave == "afterDelay"`.
+    if app.settings.auto_save == SettingsAutoSave.AfterDelay {
+        let delay_ns = app.settings.auto_save_delay_ms * 1_000_000
+        for bi in 0..app.bufs.len() {
+            if app.bufs[bi].doc.is_dirty() && !app.bufs[bi].path.is_empty() && !app.bufs[bi].doc.read_only && app.now_ns >= app.bufs[bi].edited_ns + delay_ns {
+                app_save(mut app, bi)
+            }
+        }
+    }
+    // Every few seconds: re-list folders that changed on disk and reload files other programs changed.
+    if app.now_ns > app.disk_check_ns + 2_500_000_000 {
+        app.disk_check_ns = app.now_ns
+        let _ = app.tree.refresh_stale()
+        app_check_disk_changes(mut app)
+    }
+}
+
+/// Reloads clean buffers whose files changed on disk; warns once about dirty ones.
+priv fn app_check_disk_changes(mut app: App) needs { std.sys.Fs } {
+    for bi in 0..app.bufs.len() {
+        let .Some(stamp) = app.bufs[bi].stamp else { continue }
+        let path = app.bufs[bi].path.clone()
+        if path.is_empty() || !project_file_changed(path, stamp) { continue }
+        app.bufs[bi].stamp = project_file_stamp(path)
+        if app.bufs[bi].stamp is .None { continue }
+        if app.bufs[bi].doc.is_dirty() {
+            app.conflict_banner = .Some(app.bufs[bi].id)
+            app.notify(.Warning, "${app.bufs[bi].name} changed on disk; use Reload or Keep Mine")
+            continue
+        }
+        app_reload_buffer(mut app, bi)
+    }
+}
+
+/// Replaces buffer `bi` with its file's contents, keeping each view's caret line.
+pub fn app_reload_buffer(mut app: App, bi: u64) needs { std.sys.Fs } {
+    let path = app.bufs[bi].path.clone()
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    let carets: Vec<(u64, u64)> = []
+    for vi in 0..app.views.len() {
+        if app.views[vi].buf == app.bufs[bi].id { carets.push((vi, app.bufs[bi].doc.line_of(app.views[vi].caret()))) }
+    }
+    let empty: Vec<DocSel> = [DocSel.caret(0)]
+    app.bufs[bi].doc.replace_all(bytes.view_of(), empty.view_of(), empty.view_of(), app.now_ns)
+    app.bufs[bi].doc.saved_rev = app.bufs[bi].doc.rev
+    for c in carets {
+        let d = app.bufs[bi].doc
+        let l = if c.1 >= d.line_count() { d.line_count() - 1 } else { c.1 }
+        app.views[c.0].set_caret(d.line_start(l))
+    }
+    app.bufs[bi].stamp = project_file_stamp(path)
+    app_buffer_edited(mut app, bi, 0)
+}
+
+// ---- files and tabs ----------------------------------------------------------------------------
+
+/// Opens `path` in the active pane (focusing an existing tab), returning the buffer index.
+pub fn app_open_path(mut app: App, path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let p = std.path.normalize(path)
+    if preview_ui_open_file(mut app, p) { return .None }
+    // CSV / TSV spreadsheet table preview tab (focus existing tab if already open).
+    if table_preview_is_table_path(p) {
+        if app.active_pane < app.panes.len() {
+            for ti in 0..app.panes[app.active_pane].tabs.len() {
+                if app.panes[app.active_pane].tabs[ti].kind is .Table { path: tp, .. } {
+                    if tp == p {
+                        app.panes[app.active_pane].active = ti
+                        return .None
+                    }
+                }
+            }
+        }
+        if (try std.sys.Fs.read_text(p)).ok() is .Some(raw) {
+            let delim: u8 = if std.text.lower(p).ends_with(".tsv") { '\t' } else { ',' }
+            let tbl = table_preview_parse(raw, delim)
+            app_add_tab(mut app, app.active_pane, .Table { path: p.clone(), table: tbl })
+            app_note_recent(mut app, p)
+            return .None
+        }
+    }
+    // Existing Editor or Hex tab in the active pane?
+    if app.active_pane < app.panes.len() {
+        for ti in 0..app.panes[app.active_pane].tabs.len() {
+            match app.panes[app.active_pane].tabs[ti].kind {
+                .Editor(vid) => {
+                    if app.view_ix(vid) is .Some(vi) {
+                        if app.buf_ix(app.views[vi].buf) is .Some(bi) {
+                            if app.bufs[bi].path == p {
+                                app.panes[app.active_pane].active = ti
+                                return .Some(bi)
+                            }
+                        }
+                    }
+                }
+                .Hex(bid) => {
+                    if app.buf_ix(bid) is .Some(bi) {
+                        if app.bufs[bi].path == p {
+                            app.panes[app.active_pane].active = ti
+                            return .Some(bi)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    let bi = match app_find_buffer(app, p) {
+        .Some(i) => i
+        .None => {
+            let doc = Doc.open(p) catch {
+                std.sys.IoError { kind, .. } => {
+                    app.set_status("Cannot open ${p}: ${kind}")
+                    return .None
+                }
+            }
+            let sniff_len = std.num.min(doc.len(), 8192)
+            let is_bin = if sniff_len > 0 { hex_is_binary(doc.text_range(0, sniff_len)) } else { false }
+            let first = if doc.len() > 0 && !is_bin { doc.line_text(0) } else { "" }
+            let lang = app.langs.detect(p, first)
+            let id = app.fresh_id()
+            app.bufs.push(Buffer { id, doc, path: p.clone(), name: chrome_base_name(p), lang, stamp: project_file_stamp(p) })
+            let bi = app.bufs.len() - 1
+            if is_bin {
+                app_add_tab(mut app, app.active_pane, .Hex(id))
+                app_note_recent(mut app, p)
+                return .Some(bi)
+            }
+            app_lsp_attach(mut app, bi)
+            if app.settings.git_enabled { git_ui_buffer_changed(mut app, bi) }
+            bi
+        }
+    }
+    app_add_editor_tab(mut app, bi)
+    app_note_recent(mut app, p)
+    .Some(bi)
+}
+
+/// Moves `path` to the front of the recent files (quick open ranks them first).
+priv fn app_note_recent(mut app: App, path: str) {
+    let rel = std.path.relative(app.root, path)
+    if rel.starts_with("..") { return }
+    app.recent_files.retain { r => r != rel }
+    let next: Vec<str> = [rel]
+    next.append_move(std.mem.take(mut app.recent_files))
+    app.recent_files = next
+    if app.recent_files.len() > 50 { app.recent_files.truncate(50) }
+}
+
+priv fn app_find_buffer(app: App, path: str) -> Option<u64> {
+    for i in 0..app.bufs.len() {
+        if app.bufs[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds an editor tab over buffer `bi` to the active pane.
+pub fn app_add_editor_tab(mut app: App, bi: u64) needs { std.sys.Fs } {
+    if app.panes.len() == 0 { app.panes.push(Pane {}) }
+    let vid = app.fresh_id()
+    let tid = app.fresh_id()
+    let ev = EditorView.new(app.bufs[bi].id)
+    ev.id = vid
+    app.views.push(ev)
+    if !app.bufs[bi].path.is_empty() { let _ = app.tree.reveal(app.bufs[bi].path) }
+    let p = app.active_pane
+    app.panes[p].tabs.push(Tab { id: tid, kind: .Editor(vid) })
+    app.panes[p].active = app.panes[p].tabs.len() - 1
+}
+
+/// Adds any tab to pane `pi` and activates it.
+pub fn app_add_tab(mut app: App, pi: u64, move kind: TabKind) {
+    let have = app.panes.len()
+    for k in have..pi + 1 {
+        app.panes.push(Pane {})
+        if k == 0 {
+            app.pane_tree = PaneTree.single(0)
+        } else {
+            let _ = pane_tree_split(mut app.pane_tree, k - 1, .Row, k)
+        }
+    }
+    let tid = app.fresh_id()
+    app.panes[pi].tabs.push(Tab { id: tid, kind })
+    app.panes[pi].active = app.panes[pi].tabs.len() - 1
+    app.active_pane = pi
+}
+
+/// Opens `path` and puts the caret at `(line, col)`, centered.
+pub fn app_open_at(mut app: App, path: str, line: u64, col: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = app_open_path(mut app, path)
+    if app.active_editor() is .Some((vi, bi)) {
+        let d = app.bufs[bi].doc
+        let l = if line >= d.line_count() { d.line_count() - 1 } else { line }
+        let s = d.line_start(l)
+        let e = d.line_end(l)
+        let at = if s + col > e { e } else { s + col }
+        app.views[vi].set_caret(at)
+        editor_center_line(mut app.views[vi], l)
+    }
+}
+
+/// Closes tab `ti` of pane `pi` without asking (callers check for unsaved changes first; see
+/// `WbMsg.CloseTab`). The active tab stays the same tab when a tab before it closes; an emptied
+/// pane is removed (unless it is the last), and focus returns to the active editor.
+pub fn app_close_tab(mut app: App, pi: u64, ti: u64, mut cmds: ui.Cmds<Msg>) {
+    if pi >= app.panes.len() || ti >= app.panes[pi].tabs.len() { return }
+    let tab = app.panes[pi].tabs.remove(ti) catch {
+        NotFound { .. } => return,
+    }
+    if tab.kind is .Editor(vid) {
+        if app.view_ix(vid) is .Some(vi) {
+            let buf = app.views[vi].buf
+            let _ = app.views.try_remove(vi)
+            app_release_buffer(mut app, buf)
+        }
+    }
+    let n = app.panes[pi].tabs.len()
+    if ti < app.panes[pi].active {
+        app.panes[pi].active -= 1
+    } else if app.panes[pi].active >= n && n > 0 {
+        app.panes[pi].active = n - 1
+    }
+    if n == 0 && app.panes.len() > 1 {
+        let _ = app.panes.try_remove(pi)
+        let _ = pane_tree_remove(mut app.pane_tree, pi)
+        // Reindex pane_tree leaf ids > pi so they match `app.panes` indices.
+        for ni in 0..app.pane_tree.nodes.len() {
+            if app.pane_tree.nodes[ni] is .Leaf { pane_id } {
+                if pane_id > pi { app.pane_tree.nodes[ni] = .Leaf { pane_id: pane_id - 1 } }
+            }
+        }
+        if app.pane_tree.expanded is .Some(ep) {
+            if ep == pi { app.pane_tree.expanded = .None } else if ep > pi { app.pane_tree.expanded = .Some(ep - 1) }
+        }
+        if app.active_pane > pi {
+            app.active_pane -= 1
+        } else if app.active_pane >= app.panes.len() {
+            app.active_pane = app.panes.len() - 1
+        }
+        if app.panes.len() == 1 {
+            app.layout = .Row
+            app.pane_tree = PaneTree.single(0)
+        }
+    }
+    app_focus_editor(mut app, mut cmds)
+}
+
+/// Closes a buffer when no view shows it anymore.
+priv fn app_release_buffer(mut app: App, buf: u64) {
+    for v in app.views {
+        if v.buf == buf { return }
+    }
+    let .Some(bi) = app.buf_ix(buf) else { return }
+    if app.bufs[bi].lsp is .Some(li) {
+        if app.bufs[bi].lsp_open { app.lsp_ops.push(LspOp.Close { slot: li, uri: lsp_path_to_uri(app.bufs[bi].path) }) }
+    }
+    let _ = app.bufs.try_remove(bi)
+}
+
+priv fn app_new_file(mut app: App) needs { std.sys.Fs } {
+    let id = app.fresh_id()
+    app.untitled_seq += 1
+    let n = app.untitled_seq
+    app.bufs.push(Buffer { id, doc: Doc.from_str(""), path: "", name: "Untitled-${n}", lang: LangId.plain() })
+    let bi = app.bufs.len() - 1
+    app_add_editor_tab(mut app, bi)
+}
+
+/// Saves buffer `bi` (formatting first when format-on-save is on).
+pub fn app_save(mut app: App, bi: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.bufs[bi].path.is_empty() {
+        wb_prompt_save_as(mut app, bi)
+        return
+    }
+    if app.settings.format_on_save { app_format_now(mut app, bi) }
+    let path = app.bufs[bi].path.clone()
+    // Writes through symlinks and keeps the file mode; encodes non-UTF-8 buffers via `doc_encode_bytes`.
+    let write_res = if app.bufs[bi].doc.encoding == DocEncoding.Utf8 {
+        let bytes = app.bufs[bi].doc.to_bytes()
+        try project_write_atomic(path, bytes.view_of())
+    } else {
+        let bytes = doc_encode_bytes(app.bufs[bi].doc.to_text(), app.bufs[bi].doc.encoding)
+        try project_write_atomic(path, bytes.view_of())
+    }
+    if write_res is .Err(std.sys.IoError { kind, .. }) {
+        app.notify(.Error, "Could not save ${app.bufs[bi].name}: ${kind}")
+        return
+    }
+    app.bufs[bi].doc.saved_rev = app.bufs[bi].doc.rev
+    app.bufs[bi].doc.seal_undo()
+    app.bufs[bi].stamp = project_file_stamp(path)
+    app.flash("Saved ${app.rel_path(path)}")
+    if app.bufs[bi].lsp is .Some(li) {
+        app_lsp_flush(mut app, bi)
+        app.lsp_ops.push(LspOp.Save { slot: li, uri: lsp_path_to_uri(path) })
+    }
+    if app.settings.git_enabled { git_ui_buffer_changed(mut app, bi) }
+    app.tree.refresh(path)
+    if app_is_config_path(app, path) { app_reload_settings(mut app) }
+}
+
+/// True for the settings, run-configuration and plugin files brio reads (not any file that
+/// happens to be named `settings.json`).
+priv fn app_is_config_path(app: App, path: str) -> bool needs { std.sys.Env } {
+    let project = std.path.join(app.root, ".brio")
+    if path == std.path.join(project, "settings.json") || path == run_config_path(app.root) { return true }
+    if path.starts_with("${project}/plugins/") && path.ends_with("/plugin.json") { return true }
+    if settings_user_path() is .Some(u) { if path == u { return true } }
+    if settings_config_dir() is .Some(dir) { if path.starts_with("${dir}/") && (path.ends_with(".json")) { return true } }
+    false
+}
+
+// ---- commands -----------------------------------------------------------------------------------
+
+/// Runs a command.
+pub fn app_run_command(mut app: App, c: Command, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let now = app.now_ns
+    match c {
+        .NewFile => app_new_file(mut app)
+        .Save => if app.active_buf() is .Some(bi) { app_save(mut app, bi) }
+        .SaveAll => {
+            for bi in 0..app.bufs.len() {
+                if app.bufs[bi].doc.is_dirty() { app_save(mut app, bi) }
+            }
+        }
+        .CloseTab => if app.active_pane < app.panes.len() && app.panes[app.active_pane].tabs.len() > 0 { wb_on(mut app, .CloseTab { pane: app.active_pane, tab: app.panes[app.active_pane].active }, mut cmds) }
+        .QuickOpen => {
+            app_ensure_files(mut app)
+            app.quick_hits = app.file_index.query_recent("", app.recent_files.view_of(), 100, mut app.quick_cache)
+            app.overlay = .QuickOpen { query: "", sel: 0 }
+            cmds.focus(view_pick_field_id())
+        }
+        .CommandPalette => {
+            app.palette_hits = palette_rows(app, "")
+            app.overlay = .Palette { query: "", sel: 0 }
+            cmds.focus(view_pick_field_id())
+        }
+        .GotoLine => {
+            app.overlay = .GotoLine { text: "" }
+            cmds.focus(view_pick_field_id())
+        }
+        .GotoSymbol => {
+            if app.active_buf() is .Some(bi) {
+                let items = if app.bufs[bi].doc.len() > 4_194_304 { [] } else { app.langs.symbols(app.bufs[bi].lang, app.bufs[bi].doc.to_text()) }
+                app.overlay = .GotoSymbol { query: "", sel: 0, items }
+                cmds.focus(view_pick_field_id())
+            }
+        }
+        .Find | .Replace => {
+            app.find.open = true
+            app.find.replace = c == Command.Replace
+            app.find.scope = .None
+            if app.active_editor() is .Some((vi, bi)) {
+                let p = app.views[vi].primary()
+                let d = app.bufs[bi].doc
+                if !p.is_empty() && d.line_of(p.from()) != d.line_of(p.to()) {
+                    // A multi-line selection becomes the search scope.
+                    app.find.in_selection = true
+                    app.find.scope = .Some((p.from(), p.to()))
+                } else if !p.is_empty() && p.to() - p.from() < 200 {
+                    app.find.query = d.text_range(p.from(), p.to())
+                    app.find.in_selection = false
+                }
+            }
+            app_find_refresh(mut app, true)
+            cmds.focus(view_find_field_id(app, app.active_pane))
+        }
+        .FindNext => app_find_nav(mut app, 1)
+        .FindPrev => app_find_nav(mut app, -1)
+        .FindInFiles => {
+            app.side = .Search
+            app.side_open = true
+            if app.active_editor() is .Some((vi, bi)) {
+                let p = app.views[vi].primary()
+                let d = app.bufs[bi].doc
+                if !p.is_empty() && d.line_of(p.from()) == d.line_of(p.to()) && p.to() - p.from() < 200 {
+                    app.search.query = d.text_range(p.from(), p.to())
+                    app_search_run(mut app)
+                }
+            }
+            cmds.focus(view_search_field_id())
+        }
+        .SearchDialog => app.search.dialog = true
+        .SplitRight | .SplitDown => {
+            let axis: SplitAxis = if c == Command.SplitRight { .Row } else { .Column }
+            let want: PaneLayout = if c == Command.SplitRight { .Row } else { .Column }
+            if app.panes.len() <= 1 { app.layout = want }
+            let buf: Option<u64> = if app.active_editor() is .Some((vi, _)) { .Some(app.views[vi].buf) } else { .None }
+            let old_pane = app.active_pane
+            let new_pane = app.panes.len()
+            app.panes.push(Pane {})
+            let _ = pane_tree_split(mut app.pane_tree, old_pane, axis, new_pane)
+            app.active_pane = new_pane
+            if buf is .Some(b) {
+                if app.buf_ix(b) is .Some(bi) { app_add_editor_tab(mut app, bi) }
+            }
+            app_focus_editor(mut app, mut cmds)
+        }
+        .FocusNextPane => if app.panes.len() > 0 {
+            app.active_pane = (app.active_pane + 1) % app.panes.len()
+            app_focus_editor(mut app, mut cmds)
+        }
+        .ToggleSidebar => app.side_open = !app.side_open
+        .ShowExplorer => { app.side = .Explorer; app.side_open = true }
+        .ShowSearch => {
+            app.side = .Search
+            app.side_open = true
+            cmds.focus(view_search_field_id())
+        }
+        .ShowGit => { app.side = .Git; app.side_open = true }
+        .ShowOutline => { app.side = .Outline; app.side_open = true }
+        .ShowPlugins => { app.side = .Plugins; app.side_open = true }
+        .TogglePanel => app.panel_open = !app.panel_open
+        .ToggleTerminal => {
+            if app.panel_open && app.panel == PanelView.Terminal { app.panel_open = false } else {
+                app.panel = .Terminal
+                app.panel_open = true
+                term_ui_command(mut app, c, mut cmds)
+            }
+        }
+        .NewTerminal | .SplitTerminal | .ToggleTerminalTheme | .RunFile => {
+            app.panel = .Terminal
+            app.panel_open = true
+            term_ui_command(mut app, c, mut cmds)
+        }
+        .RunConfig => {
+            app.overlay = .RunPicker { query: "", sel: 0 }
+            cmds.focus(view_pick_field_id())
+        }
+        .EditRunConfigs => {
+            let path = run_config_path(app.root)
+            if !(std.sys.Fs.exists(path) ?? false) {
+                let sample: Vec<RunConfig> = [RunConfig { name: "Example", command: "echo hello from $${workspace}", cwd: "", env: [], python: false }]
+                run_config_save(app.root, sample) catch {
+                    std.sys.IoError { .. } => app.notify(.Error, "Cannot create .brio/run.json"),
+                }
+            }
+            let _ = app_open_path(mut app, path)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .ShowProblems => { app.panel = .Problems; app.panel_open = true }
+        .ShowOutput => { app.panel = .Output; app.panel_open = true }
+        .FormatDocument => if app.active_buf() is .Some(bi) { app_format(mut app, bi) }
+        .GotoDefinition => app_goto_definition(mut app)
+        .FindReferences => app_lsp_request_at(mut app, .References)
+        .FindUsages => app_find_usages(mut app)
+        .Rename => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let d = app.bufs[bi].doc
+                let (a, z) = editor_word_bounds(d, app.views[vi].caret())
+                app.overlay = .Rename { text: d.text_range(a, z), at: app.views[vi].caret() }
+                cmds.focus(view_pick_field_id())
+            } else if app.side == SideView.Explorer && app.tree_sel is .Some(ix) {
+                if ix < app.tree.nodes.len() { wb_on(mut app, .Tree(.Rename { path: app.tree.nodes[ix].path.clone() }), mut cmds) }
+            }
+        }
+        .CodeActions => app_lsp_request_at(mut app, .CodeActions)
+        .Hover => app_lsp_request_at(mut app, .Hover)
+        .TriggerCompletion => app_lsp_request_at(mut app, .Completion)
+        .ToggleInlayHints => app.inlay_hints = !app.inlay_hints
+        .RestartLsp => app_lsp_restart(mut app)
+        .ToggleComment | .DuplicateLine | .MoveLineUp | .MoveLineDown | .DeleteLine | .SelectLine | .SelectAllOccurrences | .AddCursorAbove | .AddCursorBelow | .Indent | .Outdent => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let cfg = app.editor_config(bi)
+                let tab = app.settings.tab_size
+                let line0 = app.bufs[bi].doc.line_of(app.views[vi].primary().from())
+                match c {
+                    .ToggleComment => editor_toggle_comment(mut app.bufs[bi].doc, mut app.views[vi], cfg, now)
+                    .DuplicateLine => editor_duplicate_lines(mut app.bufs[bi].doc, mut app.views[vi], now)
+                    .MoveLineUp => editor_move_lines(mut app.bufs[bi].doc, mut app.views[vi], false, now)
+                    .MoveLineDown => editor_move_lines(mut app.bufs[bi].doc, mut app.views[vi], true, now)
+                    .DeleteLine => editor_delete_lines(mut app.bufs[bi].doc, mut app.views[vi], now)
+                    .SelectLine => editor_select_line(app.bufs[bi].doc, mut app.views[vi])
+                    .SelectAllOccurrences => editor_select_all_occurrences(app.bufs[bi].doc, mut app.views[vi])
+                    .AddCursorAbove => editor_add_caret_vertical(app.bufs[bi].doc, mut app.views[vi], false, tab)
+                    .AddCursorBelow => editor_add_caret_vertical(app.bufs[bi].doc, mut app.views[vi], true, tab)
+                    .Indent => editor_indent_lines(mut app.bufs[bi].doc, mut app.views[vi], false, cfg, now)
+                    .Outdent => editor_indent_lines(mut app.bufs[bi].doc, mut app.views[vi], true, cfg, now)
+                    _ => ()
+                }
+                app_buffer_edited(mut app, bi, if line0 > 0 { line0 - 1 } else { 0 })
+                editor_reveal(app.bufs[bi].doc, mut app.views[vi])
+            }
+        }
+        .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll => {
+            if c == Command.Paste {
+                // The pasted text arrives as `Msg.Paste`, which goes to a focused terminal first.
+                app.host.paste_request = true
+                return
+            }
+            let .Some((vi, bi)) = app.active_editor() else { return }
+            let line0 = app.bufs[bi].doc.line_of(app.views[vi].primary().from())
+            match c {
+                .Undo => editor_undo(mut app.bufs[bi].doc, mut app.views[vi])
+                .Redo => editor_redo(mut app.bufs[bi].doc, mut app.views[vi])
+                .Cut => app.host.clipboard_write = .Some(editor_cut(mut app.bufs[bi].doc, mut app.views[vi], now))
+                .Copy => app.host.clipboard_write = .Some(editor_copy_text(app.bufs[bi].doc, app.views[vi]))
+                .Paste => app.host.paste_request = true
+                _ => editor_select_all(app.bufs[bi].doc, mut app.views[vi])
+            }
+            app_buffer_edited(mut app, bi, if line0 > 0 { line0 - 1 } else { 0 })
+            app_focus_editor(mut app, mut cmds)
+        }
+        .NavBack => app_nav_go(mut app, true, mut cmds)
+        .NavForward => app_nav_go(mut app, false, mut cmds)
+        .NewFolder => {
+            let dir = app_selected_dir(app)
+            wb_on(mut app, .Tree(.NewFolder { dir }), mut cmds)
+            cmds.focus(wb_prompt_field_id())
+        }
+        .CopyPath | .CopyRelativePath => {
+            if app.active_buf() is .Some(bi) {
+                if !app.bufs[bi].path.is_empty() { wb_on(mut app, .Tree(.CopyPath { path: app.bufs[bi].path.clone(), relative: c == Command.CopyRelativePath }), mut cmds) }
+            }
+        }
+        .RevealInExplorer => {
+            if app.active_buf() is .Some(bi) {
+                if app.tree.reveal(app.bufs[bi].path) is .Some(id) { app.tree_sel = .Some(id.index()) }
+                app.side = .Explorer
+                app.side_open = true
+            }
+        }
+        .CollapseExplorer => wb_on(mut app, .Tree(.CollapseAll), mut cmds)
+        .CloseOtherTabs => if app.active_pane < app.panes.len() { wb_on(mut app, .CloseOthers { pane: app.active_pane, tab: app.panes[app.active_pane].active }, mut cmds) }
+        .CloseAllTabs => if app.active_pane < app.panes.len() { wb_on(mut app, .CloseAll { pane: app.active_pane }, mut cmds) }
+        .CloseSavedTabs => if app.active_pane < app.panes.len() { wb_on(mut app, .CloseSaved { pane: app.active_pane }, mut cmds) }
+        .TrustFolder => wb_trust(mut app, true)
+        .RevokeTrust => wb_trust(mut app, false)
+        .ShowWelcome => app_add_tab(mut app, app.active_pane, .Welcome)
+        .OpenSettingsUi => settings_ui_open(mut app, mut cmds)
+        .ShowReleaseNotes | .CheckForUpdates => updates_command(mut app, c, mut cmds)
+        .OpenPreview => if app.active_buf() is .Some(bi) { preview_ui_open_live(mut app, bi) }
+        .ColorPicker => app_color_open(mut app)
+        .GitRefresh | .GitCommit | .GitPush | .GitPull | .GitFetch | .GitShowGraph | .GitShowChanges | .GitToggleBlame | .GitStageFile | .GitOpenDiff => if app.settings.git_enabled { git_ui_command(mut app, c, mut cmds) }
+        .ThemeDark => app_set_theme(mut app, "dark")
+        .ThemeLight => app_set_theme(mut app, "light")
+        .SelectTheme => {
+            app.overlay = .ThemePicker { query: "", sel: 0 }
+            cmds.focus(view_pick_field_id())
+        }
+        .OpenSettings => {
+            // The project file when the project has one; otherwise the user file (created with a
+            // commented template on first use). Nothing is written into the project unasked.
+            let project = std.path.join(std.path.join(app.root, ".brio"), "settings.json")
+            let path = if std.sys.Fs.exists(project) ?? false { project } else { settings_user_path() ?? project }
+            if !(std.sys.Fs.exists(path) ?? false) {
+                if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => app.log("settings: cannot create ${dir}: ${kind}") } }
+                std.sys.write_text(path, BRIO_SETTINGS_TEMPLATE) catch { std.sys.IoError { kind, .. } => app.notify(.Error, "Cannot create ${path}: ${kind}") }
+            }
+            let _ = app_open_path(mut app, path)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .ReloadSettings => {
+            app_reload_settings(mut app)
+            app.flash("Settings reloaded")
+        }
+        .ReloadPlugins => {
+            let dirs = plugin_dirs(app.root)
+            app.plugins = plugin_discover(dirs.view_of())
+            app_apply_plugins(mut app)
+            app_load_themes(mut app)
+            app.set_status("Plugins reloaded (${app.plugins.manifests.len()})")
+        }
+        .ZoomIn => app.zoom = std.num.min(app.zoom + 1.0, 24.0)
+        .ZoomOut => app.zoom = std.num.max(app.zoom - 1.0, -6.0)
+        .ZoomReset => app.zoom = 0.0
+        .Quit => wb_on(mut app, .RequestQuit, mut cmds)
+        .ToggleWordWrap => {
+            app.settings.word_wrap = !app.settings.word_wrap
+            app.flash(if app.settings.word_wrap { "Word wrap: On" } else { "Word wrap: Off" })
+        }
+        .ToggleMinimap => {
+            app.settings.minimap = !app.settings.minimap
+            app.flash(if app.settings.minimap { "Minimap: On" } else { "Minimap: Off" })
+        }
+        .ToggleStickyScroll => {
+            app.settings.sticky_scroll = !app.settings.sticky_scroll
+            app.flash(if app.settings.sticky_scroll { "Sticky scroll: On" } else { "Sticky scroll: Off" })
+        }
+        .ToggleVimMode => {
+            app.settings.vim_mode = !app.settings.vim_mode
+            app.vim.enabled = app.settings.vim_mode
+            app.vim.mode = .Normal
+            app.flash(if app.vim.enabled { "Vim mode: On" } else { "Vim mode: Off" })
+        }
+        .ToggleRelativeLines => {
+            app.settings.relative_line_numbers = !app.settings.relative_line_numbers
+            app.vim.relative_numbers = app.settings.relative_line_numbers
+        }
+        .ToggleReadOnly => {
+            if app.active_buf() is .Some(bi) {
+                app.bufs[bi].doc.read_only = !app.bufs[bi].doc.read_only
+                app.flash(if app.bufs[bi].doc.read_only { "Read-Only" } else { "Writable" })
+            }
+        }
+        .ToggleFocusMode => {
+            app.focus_mode = !app.focus_mode
+            app.flash(if app.focus_mode { "Focus mode: On" } else { "Focus mode: Off" })
+        }
+        .FoldAtCursor | .FoldAll | .UnfoldAll => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let bid = app.bufs[bi].id
+                let ranges = fold_compute_ranges(app.bufs[bi].doc, 50_000)
+                let fs = app.folds.lookup(bid) ?? FoldState.new()
+                if c == Command.FoldAtCursor {
+                    let l = app.bufs[bi].doc.line_of(app.views[vi].caret())
+                    let _ = fold_toggle_at(mut fs, ranges.view_of(), l)
+                } else if c == Command.FoldAll {
+                    fold_all(mut fs, ranges.view_of())
+                } else {
+                    unfold_all(mut fs)
+                }
+                app.folds.insert(bid, move fs)
+            }
+        }
+        .ExpandSelection => if app.active_editor() is .Some((vi, bi)) { let _ = editor_expand_selection(app.bufs[bi].doc, mut app.views[vi]) }
+        .ShrinkSelection => if app.active_editor() is .Some((vi, _)) { let _ = editor_shrink_selection(mut app.views[vi]) }
+        .CursorUndo => if app.active_editor() is .Some((vi, bi)) { let _ = editor_cursor_undo(mut app.views[vi], app.bufs[bi].doc) }
+        .CursorRedo => if app.active_editor() is .Some((vi, bi)) { let _ = editor_cursor_redo(mut app.views[vi], app.bufs[bi].doc) }
+        .JumpToBracket => if app.active_editor() is .Some((vi, bi)) {
+            if editor_jump_matching_bracket(app.bufs[bi].doc, mut app.views[vi]) { editor_reveal(app.bufs[bi].doc, mut app.views[vi]) }
+        }
+        .InsertLineBelow | .InsertLineAbove | .CopyLineUp | .CopyLineDown | .JoinLines => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let cfg = app.editor_config(bi)
+                let line0 = app.bufs[bi].doc.line_of(app.views[vi].primary().from())
+                match c {
+                    .InsertLineBelow => editor_insert_line_below(mut app.bufs[bi].doc, mut app.views[vi], cfg)
+                    .InsertLineAbove => editor_insert_line_above(mut app.bufs[bi].doc, mut app.views[vi], cfg)
+                    .CopyLineUp => editor_copy_lines(mut app.bufs[bi].doc, mut app.views[vi], true)
+                    .CopyLineDown => editor_copy_lines(mut app.bufs[bi].doc, mut app.views[vi], false)
+                    _ => editor_join_lines(mut app.bufs[bi].doc, mut app.views[vi])
+                }
+                app_buffer_edited(mut app, bi, if line0 > 0 { line0 - 1 } else { 0 })
+                editor_reveal(app.bufs[bi].doc, mut app.views[vi])
+            }
+        }
+        .TransformUpper | .TransformLower | .TransformTitle | .TransformToggleCase | .TransformCamel | .TransformSnake | .TransformKebab => {
+            let kind: CaseKind = match c {
+                .TransformUpper => .Upper, .TransformLower => .Lower, .TransformTitle => .Title,
+                .TransformToggleCase => .Toggle, .TransformCamel => .Camel, .TransformSnake => .Snake, _ => .Kebab
+            }
+            app_transform_selection_or_doc(mut app) { s => transform_case(s, kind) }
+        }
+        .SortLinesAsc => app_transform_selection_or_doc(mut app) { s => transform_sort_lines(s, false) }
+        .SortLinesDesc => app_transform_selection_or_doc(mut app) { s => transform_sort_lines(s, true) }
+        .DedupeLines => app_transform_selection_or_doc(mut app) { s => transform_dedupe_lines(s) }
+        .RemoveBlankLines => app_transform_selection_or_doc(mut app) { s => transform_remove_blank_lines(s) }
+        .TrimTrailingWhitespace => app_transform_selection_or_doc(mut app) { s => transform_trim_trailing_ws(s) }
+        .JsonPretty => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let text = app_sel_or_all(app, vi, bi)
+                let pretty = transform_json_pretty(text) catch { std.json.Bad { .. } => { app.notify(.Error, "Invalid JSON"); return } }
+                app_replace_sel_or_all(mut app, vi, bi, pretty)
+            }
+        }
+        .JsonMinify => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let text = app_sel_or_all(app, vi, bi)
+                let mini = transform_json_minify(text) catch { std.json.Bad { .. } => { app.notify(.Error, "Invalid JSON"); return } }
+                app_replace_sel_or_all(mut app, vi, bi, mini)
+            }
+        }
+        .EscapeUnicode => app_transform_selection_or_doc(mut app) { s => transform_escape_unicode(s) }
+        .UnescapeUnicode => app_transform_selection_or_doc(mut app) { s => transform_unescape_unicode(s) }
+        .ToggleBookmark => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let p = app.bufs[bi].path.clone()
+                if !p.is_empty() {
+                    let l = app.bufs[bi].doc.line_of(app.views[vi].caret())
+                    let added = app.bookmarks.toggle(p, l, app.bufs[bi].doc.line_text(l).trim())
+                    app.flash(if added { "Bookmark added (line ${l + 1})" } else { "Bookmark removed" })
+                }
+            }
+        }
+        .NextBookmark | .PrevBookmark => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let p = app.bufs[bi].path.clone()
+                let cur = app.bufs[bi].doc.line_of(app.views[vi].caret())
+                let target = if c == Command.NextBookmark { app.bookmarks.next_in(p, cur) } else { app.bookmarks.prev_in(p, cur) }
+                if target is .Some(l) {
+                    app.views[vi].set_caret(app.bufs[bi].doc.line_start(l))
+                    editor_center_line(mut app.views[vi], l)
+                }
+            }
+        }
+        .ClearBookmarks => {
+            app.bookmarks.clear_all()
+            app.flash("Cleared all bookmarks")
+        }
+        .ToggleHexView => {
+            if app.active_buf() is .Some(bi) {
+                app_add_tab(mut app, app.active_pane, .Hex(app.bufs[bi].id))
+            }
+        }
+        .RunHttpRequest => app_run_http_at_cursor(mut app)
+        .ConvertEolLf | .ConvertEolCrlf | .ConvertEolCr => {
+            if app.active_buf() is .Some(bi) {
+                if app.bufs[bi].doc.read_only { app.flash("Buffer is read-only"); return }
+                let target: DocEol = if c == Command.ConvertEolCrlf { .CrLf } else if c == Command.ConvertEolCr { .Cr } else { .Lf }
+                let _ = app.bufs[bi].doc.convert_eol(target)
+                app_buffer_edited(mut app, bi, 0)
+                app.flash("Line endings: ${doc_eol_label(target)}")
+            }
+        }
+        .DetectIndentation => {
+            if app.active_buf() is .Some(bi) {
+                let (spaces, width) = editor_detect_indentation(app.bufs[bi].doc)
+                app.settings.insert_spaces = spaces
+                app.settings.tab_size = width
+                app.flash(if spaces { "Detected: Spaces (${width})" } else { "Detected: Tabs (${width})" })
+            }
+        }
+        .ConvertIndentSpaces | .ConvertIndentTabs => {
+            if app.active_buf() is .Some(bi) {
+                if app.bufs[bi].doc.read_only { app.flash("Buffer is read-only"); return }
+                let to_spaces = c == Command.ConvertIndentSpaces
+                let _ = editor_convert_indentation(mut app.bufs[bi].doc, to_spaces, app.settings.tab_size)
+                app.settings.insert_spaces = to_spaces
+                app_buffer_edited(mut app, bi, 0)
+                app.flash(if to_spaces { "Converted to Spaces" } else { "Converted to Tabs" })
+            }
+        }
+        .ToggleExpandPane => {
+            pane_tree_toggle_expand(mut app.pane_tree, app.active_pane)
+            app.flash(if app.pane_tree.expanded is .Some(_) { "Editor group maximized" } else { "Editor groups restored" })
+        }
+        .PinTab => {
+            if app.active_pane < app.panes.len() {
+                let act = app.panes[app.active_pane].active
+                if act < app.panes[app.active_pane].tabs.len() {
+                    app.panes[app.active_pane].tabs[act].pinned = !app.panes[app.active_pane].tabs[act].pinned
+                }
+            }
+        }
+        .CloseTabsLeft => {
+            if app.active_pane < app.panes.len() {
+                let pi = app.active_pane
+                let act = app.panes[pi].active
+                let kept_dirty = false
+                let ti = act
+                while ti > 0 {
+                    ti -= 1
+                    if app.panes[pi].tabs[ti].pinned { continue }
+                    if wb_close_loses_changes(app, pi, ti) {
+                        kept_dirty = true
+                        continue
+                    }
+                    app_close_tab(mut app, pi, ti, mut cmds)
+                }
+                if kept_dirty { app.flash("Tabs with unsaved changes were kept open") }
+            }
+        }
+        .MruNextTab => {
+            if app.active_pane < app.panes.len() && app.panes[app.active_pane].tabs.len() > 1 {
+                let n = app.panes[app.active_pane].tabs.len()
+                app.panes[app.active_pane].active = (app.panes[app.active_pane].active + 1) % n
+                app_focus_editor(mut app, mut cmds)
+            }
+        }
+        .TogglePanelDock => {
+            app.panel_right = !app.panel_right
+            app.panel_open = true
+        }
+        .TogglePanelMaximize => {
+            app.panel_maximized = !app.panel_maximized
+            app.panel_open = true
+        }
+        .GitFileHistory => {
+            if app.settings.git_enabled && app.active_buf() is .Some(bi) {
+                let p = app.bufs[bi].path.clone()
+                if !p.is_empty() && app.git.repos.len() > 0 {
+                    let repo = GitRepo { root: app.git.repos[app.git.repo_ix].clone(), restricted: false }
+                    let rel = std.path.relative(repo.root, p)
+                    let commits = git_file_log(repo, rel, 0, 50) catch { GitError { .. } => [] }
+                    app.log("File history for ${rel}: ${commits.len()} commits")
+                    for cm in commits {
+                        let sh = if cm.hash.len() > 7 { cm.hash[0..7].clone() } else { cm.hash.clone() }
+                        app.log("  ${sh} ${cm.author}: ${cm.subject}")
+                    }
+                    app.panel = .Output
+                    app.panel_open = true
+                }
+            }
+        }
+        .GitResolveCurrent | .GitResolveIncoming | .GitResolveBoth => {
+            if app.active_editor() is .Some((vi, bi)) {
+                let text = app.bufs[bi].doc.to_text()
+                if !merge_has_conflicts(text) {
+                    app.flash("No merge conflict markers in this file")
+                } else {
+                    let choice: MergeChoice = if c == Command.GitResolveCurrent { .Current } else if c == Command.GitResolveIncoming { .Incoming } else { .Both }
+                    let resolved = merge_resolve_all(text, choice)
+                    app_replace_sel_or_all(mut app, vi, bi, resolved)
+                    app.flash("Resolved merge conflicts")
+                }
+            }
+        }
+    }
+}
+
+/// The folder new files go in: the selected explorer folder (or the selected file's folder), else the root.
+priv fn app_selected_dir(app: App) -> str {
+    if app.tree_sel is .Some(ix) {
+        if ix < app.tree.nodes.len() {
+            let n = app.tree.nodes[ix]
+            return if n.is_dir { n.path.clone() } else { std.path.parent(n.path) ?? app.root.clone() }
+        }
+    }
+    app.root.clone()
+}
+
+/// Switches to a built-in or loaded theme and remembers it in the user settings (the same keys the
+/// settings page writes, so a later reload keeps it).
+priv fn app_set_theme(mut app: App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let failed = false
+    for w in settings_theme_writes(app.settings, app.themes.view_of(), name) {
+        settings_write_user(w.0, w.1) catch {
+            SettingsError { message } => {
+                app.notify(.Error, "Cannot save settings: ${message}")
+                failed = true
+            }
+        }
+    }
+    if failed {
+        // Still switch for this session.
+        app.settings.theme = name.clone()
+        app.settings.light_theme = ""
+        app.settings.dark_theme = ""
+        app_apply_theme_setting(mut app)
+        return
+    }
+    let status = app.status.clone()
+    app_reload_settings(mut app)
+    app.status = status
+}
+
+/// Lists the project's files for quick open and code navigation (once per reload).
+priv fn app_ensure_files(mut app: App) needs { std.sys.Fs } {
+    if app.files_loaded { return }
+    app.files = project_list_files(app.root, app.settings.files_exclude.view_of(), 200_000)
+    app.file_index = ProjectFileIndex.new(app.files.clone())
+    app.quick_cache = ProjectQuickCache.new()
+    app.files_loaded = true
+}
+
+priv const BRIO_SETTINGS_TEMPLATE: str = """
+    {
+      // Settings for brio (JSONC). User settings: ~/.config/brio/settings.json; a project can
+      // override them in <project>/.brio/settings.json. Ctrl+, opens the settings page.
+      "editor.fontSize": 13,
+      "editor.tabSize": 4,
+      "editor.insertSpaces": true,
+      "editor.formatOnSave": false,
+      "workbench.colorTheme": "dark",
+      "files.exclude": { "**/target": true },
+      "terminal.integrated.theme": "follow",
+      "brio.formatters": {},
+      "brio.languageServers": {}
+    }
+    """
+
+/// Reloads settings, themes and run configurations, and applies module switches: turning off
+/// language servers stops them; turning off the terminal closes finished and idle terminals.
+pub fn app_reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    let loaded = settings_load(app.root)
+    app.settings = loaded.settings
+    app.warnings = loaded.warnings
+    for k in loaded.gated { app.warnings.push("Project setting ${k} is ignored until the folder is trusted") }
+    app_load_themes(mut app)
+    app_apply_theme_setting(mut app)
+    app.locale = locale_from_code(app.settings.locale)
+    app.keymap = keymap_build(keymap_preset_from_str(app.settings.keymap_preset))
+    app.vim.enabled = app.settings.vim_mode
+    app.vim.relative_numbers = app.settings.relative_line_numbers
+    app.tree.set_excludes(app.settings.files_exclude.view_of())
+    if trust_is_trusted(app.root) {
+        let loaded_rc = run_config_load(app.root) ?? []
+        app.run_configs = if loaded_rc.len() > 0 { loaded_rc } else { run_config_detect_scripts(app.root) }
+    } else {
+        app.run_configs = []
+    }
+    app.files_loaded = false
+    if !app.settings.lsp_enabled && app.lsps.len() > 0 {
+        app.lsp_ops.push(LspOp.StopAll)
+        app.lsps.clear()
+        for bi in 0..app.bufs.len() {
+            app.bufs[bi].lsp = .None
+            app.bufs[bi].lsp_open = false
+            app.bufs[bi].diags.clear()
+            app.bufs[bi].inlay.clear()
+        }
+    }
+    if !app.settings.terminal_enabled && app.panel == PanelView.Terminal { app.panel_open = false }
+}
+
+priv fn app_theme_pick(mut app: App, i: u64) needs { std.sys.Fs, std.sys.Env } {
+    if i == 0 { app_set_theme(mut app, "dark") } else if i == 1 { app_set_theme(mut app, "light") } else if i - 2 < app.themes.len() {
+        app_set_theme(mut app, app.themes[i - 2].name.clone())
+    }
+}
+
+// ---- editor input ----------------------------------------------------------------------------------
+
+/// Marks buffer `bi` edited from `line` on (highlight cache, debounced LSP sync, gutter marks).
+pub fn app_buffer_edited(mut app: App, bi: u64, line: u64) {
+    // The document knows the lowest offset any edit, undo or redo touched (other carets,
+    // formatting); `line` is only the fallback.
+    let from = app.bufs[bi].doc.take_changed_from() ?? app.bufs[bi].doc.line_start(line)
+    let l = app.bufs[bi].doc.line_of(from)
+    app_invalidate_highlight(mut app, bi, if l > 0 { l - 1 } else { 0 })
+    app.bufs[bi].edited_ns = app.now_ns
+    let id = app.bufs[bi].id
+    if app.find.buf == id { app.find.rev = 0 }
+    // Other views of this buffer keep valid offsets.
+    let n = app.bufs[bi].doc.len()
+    for vi in 0..app.views.len() {
+        if app.views[vi].buf == id { app.views[vi].clamp(n) }
+    }
+}
+
+/// `(view index, buffer index)` of the editor shown in pane `pi`.
+priv fn app_pane_editor(app: App, pi: u64) -> Option<(u64, u64)> {
+    let .Some(p) = app.panes.get_view(pi) else { return .None }
+    let .Some(t) = p.tabs.get_view(p.active) else { return .None }
+    let .Editor(vid) = t.kind else { return .None }
+    let .Some(vi) = app.view_ix(vid) else { return .None }
+    let .Some(bi) = app.buf_ix(app.views[vi].buf) else { return .None }
+    .Some((vi, bi))
+}
+
+priv fn app_editor_input(mut app: App, pane: u64, move ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // Scrolling or focus changes in another split do not make it the active group; pressing,
+    // typing and keys do.
+    let activates = match ev.kind { .Down { .. } | .Key { .. } | .Text { .. } | .Composing { .. } => true, _ => false }
+    if activates && pane < app.panes.len() { app.active_pane = pane }
+    let .Some((vi, bi)) = app_pane_editor(app, pane) else { return }
+    app.views[vi].code_rect = ev.rect
+    // Right click: the editor menu (after moving the caret there when it is outside the selection).
+    if ev.kind is .Down { button: .Right, .. } {
+        let at = editor_hit(app, app.views[vi], app.bufs[bi].doc, ev.x, ev.y, app.cell_w)
+        let p = app.views[vi].primary()
+        if p.is_empty() || at < p.from() || at > p.to() { app.views[vi].set_caret(at) }
+        app.menu = .Some(ContextMenu { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, items: wb_menu_items(app, .Editor { pane }) })
+        return
+    }
+    if ev.kind is .Down { button: .Middle, .. } { return }
+    let lh = app.line_height()
+    let cw = app.cell_w
+    let now = app.now_ns
+    let tab = app.settings.tab_size
+    let rows_f = ev.rect.h / lh
+    if rows_f >= 1.0 { app.views[vi].rows = rows_f.to_u64() }
+    let cols_f = ev.rect.w / cw
+    if cols_f >= 1.0 { app.views[vi].cols = cols_f.to_u64() }
+    let cfg = app.editor_config(bi)
+    let mods = ev.mods
+    let line0 = app.bufs[bi].doc.line_of(app.views[vi].primary().from())
+    // Vim modal interception (Normal / Visual / CommandLine / Search modes, plus Insert Esc & macro/dot recording).
+    if app.vim.enabled {
+        let rev_before = app.bufs[bi].doc.rev
+        let vim_act: Option<VimAction> = match ev.kind {
+            .Key { key, .. } => .Some(vim_handle_key(mut app.vim, mut app.bufs[bi].doc, mut app.views[vi], cfg, key, mods, ""))
+            .Text { text } => .Some(vim_handle_key(mut app.vim, mut app.bufs[bi].doc, mut app.views[vi], cfg, .Char { ch: 0 }, mods, text))
+            _ => .None
+        }
+        if vim_act is .Some(va) {
+            match va {
+                .PassThrough => ()
+                .Handled => {
+                    if app.bufs[bi].doc.rev != rev_before {
+                        app_buffer_edited(mut app, bi, if line0 > 0 { line0 - 1 } else { 0 })
+                    }
+                    editor_reveal(app.bufs[bi].doc, mut app.views[vi])
+                    return
+                }
+                .Save => { app_save(mut app, bi); return }
+                .Quit => { wb_on(mut app, .RequestQuit, mut cmds); return }
+                .SaveQuit => { app_save(mut app, bi); wb_on(mut app, .RequestQuit, mut cmds); return }
+                .ForceQuit => { app.quitting = true; cmds.quit(); return }
+                .OpenFile { path } => { let _ = app_open_path(mut app, std.path.join(app.root, path)); return }
+                .GotoLine { line } => {
+                    let l = std.num.min(line, app.bufs[bi].doc.line_count() - 1)
+                    app.views[vi].set_caret(app.bufs[bi].doc.line_start(l))
+                    editor_center_line(mut app.views[vi], l)
+                    return
+                }
+                .Message { text } => { app.flash(text); return }
+                .SearchNext { pattern, backward } => {
+                    app.find.open = true
+                    app.find.query = pattern
+                    app_find_refresh(mut app, true)
+                    app_find_nav(mut app, if backward { -1 } else { 1 })
+                    return
+                }
+                .ClearHighlight => { app.find.open = false; return }
+                .SortLines => { app_run_command(mut app, .SortLinesAsc, mut cmds); return }
+            }
+        }
+    }
+    let edited = false
+    let reveal = true
+    // Completion popup navigation takes Up/Down/Enter/Tab while open.
+    if app.overlay is .Completion { .. } {
+        if ev.kind is .Key { key, .. } {
+            match key {
+                .Up => { app_palette_move(mut app, -1); return }
+                .Down => { app_palette_move(mut app, 1); return }
+                .Enter | .Tab => {
+                    let sel = match app.overlay { .Completion { sel, .. } => sel, _ => 0 }
+                    app_palette_pick(mut app, sel, mut cmds)
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    match ev.kind {
+        .Down { clicks, .. } => {
+            let at = editor_hit(app, app.views[vi], app.bufs[bi].doc, ev.x, ev.y, cw)
+            if ev.x > ev.rect.w - 12.0 {
+                // Scrollbar: jump proportionally.
+                let frac = (ev.y / ev.rect.h).max(0.0)
+                let lc = app.bufs[bi].doc.line_count()
+                app.views[vi].top_line = (frac * lc.to_f32()).to_u64()
+                if app.views[vi].top_line >= lc { app.views[vi].top_line = lc - 1 }
+                editor_settle_anchor(mut app.views[vi])
+                return
+            }
+            app.bufs[bi].doc.seal_undo()
+            editor_push_cursor_undo(mut app.views[vi])
+            if mods.shift && mods.opt {
+                // Shift+Alt+click: column/box selection from primary caret to click point.
+                let d = app.bufs[bi].doc
+                let p0 = app.views[vi].primary().anchor
+                let l0 = d.line_of(p0)
+                let c0 = p0 - d.line_start(l0)
+                let l1 = d.line_of(at)
+                let c1 = at - d.line_start(l1)
+                editor_column_select(d, mut app.views[vi], l0, c0, l1, c1)
+            } else if mods.opt {
+                // Alt+click (or Ctrl+Alt+click where the desktop takes Alt+drag) adds a caret.
+                app.views[vi].sels.push(DocSel.caret(at))
+                app.views[vi].normalize()
+            } else if mods.cmd {
+                // Ctrl+click: go to definition.
+                app_nav_push(mut app)
+                app.views[vi].set_caret(at)
+                app_goto_definition(mut app)
+                return
+            } else if mods.shift {
+                let p = app.views[vi].primary()
+                app.views[vi].set_sel(DocSel { anchor: p.anchor, head: at })
+            } else if clicks == 2 {
+                let (a, z) = editor_word_bounds(app.bufs[bi].doc, at)
+                app.views[vi].set_sel(DocSel { anchor: a, head: z })
+            } else if clicks >= 3 {
+                let d = app.bufs[bi].doc
+                let l = d.line_of(at)
+                app.views[vi].set_sel(DocSel { anchor: d.line_start(l), head: d.line_start(l + 1) })
+            } else {
+                app.views[vi].set_caret(at)
+            }
+            app.views[vi].dragging = true
+            if app.overlay is .Completion { .. } || app.overlay is .Hover { .. } { app.overlay = .Hidden }
+            reveal = false
+            // Color literal under the caret opens the picker on click with Alt+Shift.
+        }
+        .Move => {
+            if app.views[vi].dragging {
+                let at = editor_hit(app, app.views[vi], app.bufs[bi].doc, ev.x, ev.y, cw)
+                let p = app.views[vi].primary()
+                app.views[vi].set_sel(DocSel { anchor: p.anchor, head: at })
+                if ev.y < 0.0 { editor_scroll_by(app.bufs[bi].doc, mut app.views[vi], -1) }
+                if ev.y > ev.rect.h { editor_scroll_by(app.bufs[bi].doc, mut app.views[vi], 1) }
+            }
+            reveal = false
+        }
+        .Up { .. } | .Cancel => {
+            app.views[vi].dragging = false
+            reveal = false
+        }
+        .Wheel { dx, dy, precise } => {
+            if mods.shift || dx != 0.0 {
+                let dxx = if mods.shift { dy } else { dx }
+                app.views[vi].scroll_x = std.num.clamp(app.views[vi].scroll_x + dxx, 0.0, 16384.0 * cw)
+            } else {
+                // Precise (touchpad) deltas accumulate so small moves add up instead of each
+                // scrolling a whole line; a wheel notch scrolls three lines.
+                let lines = if precise { dy / lh } else { dy / lh * 3.0 }
+                let acc = app.views[vi].scroll_frac + lines
+                let step = if acc > 0.0 { acc.floor() } else { acc.ceil() }
+                app.views[vi].scroll_frac = acc - step
+                if step != 0.0 { editor_scroll_by(app.bufs[bi].doc, mut app.views[vi], step.to_i64()) }
+            }
+            reveal = false
+        }
+        .Text { text } => {
+            // On Linux, Alt+letter arrives as text with `opt` set: that is a chord, not typing
+            // (AltGr text has `opt` cleared by the host).
+            if mods.opt && !mods.cmd && text.len() == 1 && text.byte(0) < 128 {
+                reveal = false
+            } else if !mods.cmd || mods.opt {
+                editor_type(mut app.bufs[bi].doc, mut app.views[vi], text, cfg, now)
+                app.views[vi].preedit = ""
+                edited = true
+                app_maybe_complete(mut app, text)
+            }
+        }
+        .Composing { text, .. } => {
+            app.views[vi].preedit = text
+        }
+        .Key { key, .. } => {
+            match key { .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown => app.bufs[bi].doc.seal_undo(), _ => () }
+            let d = app.bufs[bi].doc
+            let ext = mods.shift
+            match key {
+                .Left => editor_move(app.bufs[bi].doc, mut app.views[vi], if mods.cmd { .WordLeft } else { .Left }, ext, tab)
+                .Right => editor_move(app.bufs[bi].doc, mut app.views[vi], if mods.cmd { .WordRight } else { .Right }, ext, tab)
+                .Up => if mods.cmd { editor_scroll_by(d, mut app.views[vi], -1); reveal = false } else { editor_move(app.bufs[bi].doc, mut app.views[vi], .Up, ext, tab) }
+                .Down => if mods.cmd { editor_scroll_by(d, mut app.views[vi], 1); reveal = false } else { editor_move(app.bufs[bi].doc, mut app.views[vi], .Down, ext, tab) }
+                .Home => editor_move(app.bufs[bi].doc, mut app.views[vi], if mods.cmd { .DocStart } else { .LineStart }, ext, tab)
+                .End => editor_move(app.bufs[bi].doc, mut app.views[vi], if mods.cmd { .DocEnd } else { .LineEnd }, ext, tab)
+                .PageUp => {
+                    editor_move(app.bufs[bi].doc, mut app.views[vi], .PageUp, ext, tab)
+                    let r = app.views[vi].rows.to_i64()
+                    editor_scroll_by(app.bufs[bi].doc, mut app.views[vi], -r)
+                }
+                .PageDown => {
+                    editor_move(app.bufs[bi].doc, mut app.views[vi], .PageDown, ext, tab)
+                    let r = app.views[vi].rows.to_i64()
+                    editor_scroll_by(app.bufs[bi].doc, mut app.views[vi], r)
+                }
+                .Backspace => { editor_backspace(mut app.bufs[bi].doc, mut app.views[vi], mods.cmd, cfg, now); edited = true }
+                .Delete => { editor_delete_forward(mut app.bufs[bi].doc, mut app.views[vi], mods.cmd, now); edited = true }
+                .Enter => { editor_newline(mut app.bufs[bi].doc, mut app.views[vi], cfg, now); edited = true }
+                .Tab => {
+                    if app.snippet is .Some(sess) {
+                        let s2 = sess.clone()
+                        let jumped = if ext { s2.prev_stop() } else { s2.next_stop() }
+                        if jumped is .Some(st) {
+                            let n = app.bufs[bi].doc.len()
+                            app.views[vi].set_sel(DocSel { anchor: std.num.min(st.start, n), head: std.num.min(st.end, n) })
+                            app.snippet = .Some(s2)
+                            editor_reveal(app.bufs[bi].doc, mut app.views[vi])
+                            return
+                        } else {
+                            app.snippet = .None
+                        }
+                    }
+                    let p = app.views[vi].primary()
+                    let multi_line = !p.is_empty() && d.line_of(p.from()) != d.line_of(p.to())
+                    if ext || multi_line {
+                        editor_indent_lines(mut app.bufs[bi].doc, mut app.views[vi], ext, cfg, now)
+                    } else if cfg.insert_spaces {
+                        let col = editor_col_of(d, p.head, tab)
+                        let n = tab - col % tab
+                        editor_type(mut app.bufs[bi].doc, mut app.views[vi], std.text.repeat(" ", n), cfg, now)
+                    } else {
+                        editor_type(mut app.bufs[bi].doc, mut app.views[vi], "\t", cfg, now)
+                    }
+                    edited = true
+                }
+                .Space => { editor_type(mut app.bufs[bi].doc, mut app.views[vi], " ", cfg, now); edited = true }
+                .Char { ch } => {
+                    if mods.cmd {
+                        let c = ch.to_u8()
+                        if c == 'a' { editor_select_all(d, mut app.views[vi]); reveal = false }
+                        else if c == 'c' { app.host.clipboard_write = .Some(editor_copy_text(d, app.views[vi])); reveal = false }
+                        else if c == 'x' { app.host.clipboard_write = .Some(editor_cut(mut app.bufs[bi].doc, mut app.views[vi], now)); edited = true }
+                        else if c == 'v' && !mods.shift { app.host.paste_request = true; reveal = false }
+                        else if c == 'z' && !mods.shift { editor_undo(mut app.bufs[bi].doc, mut app.views[vi]); edited = true }
+                        else if (c == 'z' && mods.shift) || (c == 'y' && !mods.shift) { editor_redo(mut app.bufs[bi].doc, mut app.views[vi]); edited = true }
+                        else if c == 'd' && !mods.shift { editor_add_next_occurrence(d, mut app.views[vi]) }
+                    } else if !mods.ctrl {
+                        // Characters normally arrive as `Text`; this covers hosts that only send keys.
+                        if ch >= 32 && ch < 127 {
+                            let s = ""
+                            std.text.push_byte(mut s, ch.to_u8())
+                            editor_type(mut app.bufs[bi].doc, mut app.views[vi], s, cfg, now)
+                            edited = true
+                        }
+                    }
+                }
+                _ => ()
+            }
+            if !edited && app.overlay is .Completion { .. } { app.overlay = .Hidden }
+        }
+        .Blur => {
+            reveal = false
+            if app.settings.auto_save == SettingsAutoSave.OnFocusChange && app.bufs[bi].doc.is_dirty() && !app.bufs[bi].path.is_empty() && !app.bufs[bi].doc.read_only {
+                app_save(mut app, bi)
+            }
+        }
+        .Focus | .Leave | .Mods | .KeyUp { .. } => { reveal = false }
+    }
+    if edited {
+        app_buffer_edited(mut app, bi, if line0 > 0 { line0 - 1 } else { 0 })
+        if app.overlay is .Completion { .. } { app_lsp_request_at(mut app, .Completion) }
+    }
+    if reveal { editor_reveal(app.bufs[bi].doc, mut app.views[vi]) }
+}
+
+/// Requests completion after identifier characters and trigger characters.
+priv fn app_maybe_complete(mut app: App, text: str) {
+    if text.len() != 1 { return }
+    let c = text.byte(0)
+    if c == '.' || c == ':' || c == '>' {
+        app_lsp_request_at(mut app, .Completion)
+    }
+}
+
+priv fn app_paste(mut app: App, text: str) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let was_empty = app.bufs[bi].doc.len() == 0 && app.bufs[bi].path.is_empty() && app.bufs[bi].lang == LangId.plain()
+    let line0 = app.bufs[bi].doc.line_of(app.views[vi].primary().from())
+    editor_paste(mut app.bufs[bi].doc, mut app.views[vi], text, app.now_ns)
+    if was_empty && text.len() > 4 {
+        let detected = lang_detect_from_paste(app.langs, text)
+        if detected != LangId.plain() { app.bufs[bi].lang = detected }
+    }
+    app_buffer_edited(mut app, bi, line0)
+    editor_reveal(app.bufs[bi].doc, mut app.views[vi])
+}
+
+// ---- find / replace ------------------------------------------------------------------------------
+
+/// Recomputes find matches for the active buffer (when stale or `force`).
+pub fn app_find_refresh(mut app: App, force: bool) {
+    let .Some((vi, bi)) = app.active_editor() else {
+        app.find.matches.clear()
+        return
+    }
+    let b = app.bufs[bi]
+    if !force && app.find.buf == b.id && app.find.rev == b.doc.rev + 1 { return }
+    app.find.buf = b.id
+    app.find.rev = b.doc.rev + 1
+    app.find.matches.clear()
+    app.find.error = ""
+    if app.find.query.is_empty() { return }
+    if !app.find.regex && b.doc.len() > 8_388_608 {
+        // Streaming zero-whole-copy search for giant buffers (> 8 MiB).
+        let hits = b.doc.find_all_streaming(app.find.query, DocFindOptions { case_sensitive: app.find.case, whole_word: app.find.word }, 100_000)
+        let scope: Option<(u64, u64)> = if app.find.in_selection { app.find.scope } else { .None }
+        for sp in hits {
+            if scope is .Some(sc) && (sp.0 < sc.0 || sp.1 > sc.1) { continue }
+            app.find.matches.push(sp)
+        }
+    } else {
+        let q = ProjectSearchQuery { pattern: app.find.query.clone(), regex: app.find.regex, case_sensitive: app.find.case, whole_word: app.find.word, include_glob: "", exclude_glob: "" }
+        let finder = project_finder(q) catch {
+            regex.Refused { .. } => {
+                app.find.error = "Invalid regex"
+                return
+            }
+        }
+        let bytes = b.doc.to_bytes()
+        let spans: Vec<(u64, u64)> = []
+        project_find_spans(finder, bytes.view_of(), mut spans)
+        let scope: Option<(u64, u64)> = if app.find.in_selection { app.find.scope } else { .None }
+        for sp in spans {
+            if scope is .Some(sc) && (sp.0 < sc.0 || sp.1 > sc.1) { continue }
+            app.find.matches.push(sp)
+            if app.find.matches.len() >= 100_000 { break }
+        }
+    }
+    let sel = app.views[vi].primary()
+    // Current match: first at or after the caret.
+    let caret = sel.from()
+    app.find.current = 0
+    for i in 0..app.find.matches.len() {
+        if app.find.matches[i].0 >= caret {
+            app.find.current = i
+            break
+        }
+    }
+}
+
+priv fn app_find_nav(mut app: App, dir: i64) {
+    app_find_refresh(mut app, false)
+    let n = app.find.matches.len()
+    if n == 0 { return }
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let caret = app.views[vi].caret()
+    let cur = app.find.matches[app.find.current]
+    let at_current = app.views[vi].primary().from() == cur.0 && app.views[vi].primary().to() == cur.1
+    if at_current || cur.0 < caret || dir < 0 {
+        app.find.current = if dir > 0 { (app.find.current + 1) % n } else if app.find.current == 0 { n - 1 } else { app.find.current - 1 }
+    }
+    let m = app.find.matches[app.find.current]
+    app.views[vi].set_sel(DocSel { anchor: m.0, head: m.1 })
+    let l = app.bufs[bi].doc.line_of(m.0)
+    if l < app.views[vi].top_line || l >= app.views[vi].top_line + app.views[vi].rows { editor_center_line(mut app.views[vi], l) }
+}
+
+priv fn app_replace_one(mut app: App) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    app_find_refresh(mut app, false)
+    if app.find.matches.len() == 0 { return }
+    let m = app.find.matches[app.find.current]
+    let p = app.views[vi].primary()
+    if p.from() != m.0 || p.to() != m.1 {
+        app_find_nav(mut app, 1)
+        return
+    }
+    let one: Vec<str> = [app_find_replacement_for(app, bi, m)]
+    editor_replace_selections(mut app.bufs[bi].doc, mut app.views[vi], one.view_of(), .Other, app.now_ns)
+    let l = app.bufs[bi].doc.line_of(m.0)
+    app_buffer_edited(mut app, bi, l)
+    app_find_refresh(mut app, true)
+    app_find_nav(mut app, 1)
+}
+
+priv fn app_find_replacement_for(app: App, bi: u64, m: (u64, u64)) -> str {
+    if !app.find.regex { return app.find.replacement.clone() }
+    let text = app.bufs[bi].doc.text_range(m.0, m.1)
+    let q = ProjectSearchQuery { pattern: app.find.query.clone(), regex: true, case_sensitive: app.find.case, whole_word: app.find.word, include_glob: "", exclude_glob: "" }
+    let (out, _) = project_replace_in_file(text, q, app.find.replacement) catch {
+        regex.Refused { .. } => (app.find.replacement.clone(), 0u64),
+    }
+    out
+}
+
+priv fn app_replace_all(mut app: App) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    app_find_refresh(mut app, true)
+    let n = app.find.matches.len()
+    if n == 0 { return }
+    let changes: Vec<DocChange> = []
+    for m in app.find.matches {
+        let t: Vec<u8> = []
+        t.push_str(app_find_replacement_for(app, bi, m))
+        changes.push(DocChange { from: m.0, to: m.1, text: t })
+    }
+    let caret = app.views[vi].caret()
+    let after: Vec<DocSel> = [DocSel.caret(if caret > app.bufs[bi].doc.len() { 0 } else { caret })]
+    editor_apply_changes(mut app.bufs[bi].doc, mut app.views[vi], move changes, move after, .Other, app.now_ns)
+    app_buffer_edited(mut app, bi, 0)
+    app.set_status("Replaced ${n} occurrences")
+    app_find_refresh(mut app, true)
+}
+
+// ---- pickers -------------------------------------------------------------------------------------
+
+priv fn app_palette_text(mut app: App, move q: str) {
+    match app.overlay {
+        .Palette { query, sel } => {
+            if q == query { return }
+            app.palette_hits = palette_rows(app, q)
+            app.overlay = .Palette { query: q, sel: 0 }
+        }
+        .QuickOpen { query, .. } => {
+            if q == query { return }
+            // Unified picker prefixes (Winc parity): `>` switches to Command Palette, `@` to Go to Symbol, `:` to Go to Line.
+            if q.starts_with(">") {
+                let sub = q[1..].trim()
+                app.palette_hits = palette_rows(app, sub)
+                app.overlay = .Palette { query: sub, sel: 0 }
+                return
+            }
+            if q.starts_with("@") {
+                if app.active_buf() is .Some(bi) {
+                    let items = if app.bufs[bi].doc.len() > 4_194_304 { [] } else { app.langs.symbols(app.bufs[bi].lang, app.bufs[bi].doc.to_text()) }
+                    app.overlay = .GotoSymbol { query: q[1..].trim(), sel: 0, items }
+                    return
+                }
+            }
+            let g = project_parse_goto(q)
+            app.quick_hits = app.file_index.query_recent(g.query, app.recent_files.view_of(), 100, mut app.quick_cache)
+            app.overlay = .QuickOpen { query: q, sel: 0 }
+        }
+        .GotoLine { .. } => app.overlay = .GotoLine { text: q }
+        .GotoSymbol { items, .. } => app.overlay = .GotoSymbol { query: q, sel: 0, items: items.clone() }
+        .RunPicker { .. } => app.overlay = .RunPicker { query: q, sel: 0 }
+        .ThemePicker { .. } => app.overlay = .ThemePicker { query: q, sel: 0 }
+        _ => ()
+    }
+}
+
+priv fn app_overlay_len(app: App) -> u64 {
+    match app.overlay {
+        .Palette { .. } => app.palette_hits.len()
+        .QuickOpen { .. } => app.quick_hits.len()
+        .GotoSymbol { query, items, .. } => items.count { s => chrome_match(s.name, query) is .Some(_) }
+        .RunPicker { query, .. } => run_picker_rows(app, query).len() + 1
+        .ThemePicker { query, .. } => theme_picker_rows(app, query).len()
+        .Locations { items, .. } => items.len()
+        .CodeActions { items, .. } => items.len()
+        .Completion { items, .. } => items.len()
+        _ => 0
+    }
+}
+
+priv fn app_bump(s: u64, d: i64, n: u64) -> u64 { ((s.to_i64() + d + n.to_i64()) % n.to_i64()).to_u64() }
+
+priv fn app_palette_move(mut app: App, d: i64) {
+    let n = app_overlay_len(app)
+    if n == 0 { return }
+    match app.overlay {
+        .Palette { query, sel } => app.overlay = .Palette { query: query.clone(), sel: app_bump(sel, d, n) }
+        .QuickOpen { query, sel } => app.overlay = .QuickOpen { query: query.clone(), sel: app_bump(sel, d, n) }
+        .GotoSymbol { query, sel, items } => app.overlay = .GotoSymbol { query: query.clone(), sel: app_bump(sel, d, n), items: items.clone() }
+        .RunPicker { query, sel } => app.overlay = .RunPicker { query: query.clone(), sel: app_bump(sel, d, n) }
+        .ThemePicker { query, sel } => app.overlay = .ThemePicker { query: query.clone(), sel: app_bump(sel, d, n) }
+        .Locations { title, items, sel } => app.overlay = .Locations { title: title.clone(), items: items.clone(), sel: app_bump(sel, d, n) }
+        .CodeActions { items, sel } => app.overlay = .CodeActions { items: items.clone(), sel: app_bump(sel, d, n) }
+        .Completion { items, sel, start } => app.overlay = .Completion { items: items.clone(), sel: app_bump(sel, d, n), start }
+        _ => ()
+    }
+}
+
+priv fn app_palette_pick(mut app: App, i: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let ov = std.mem.replace(mut app.overlay, .Hidden)
+    // Commands that open another overlay or move focus themselves keep their focus.
+    let refocus = true
+    match move ov {
+        .Palette { .. } => {
+            let rows = std.mem.take(mut app.palette_hits)
+            if i < rows.len() {
+                match rows[i].1 {
+                    .Cmd(c) => {
+                        app_focus_editor(mut app, mut cmds)
+                        app_run_command(mut app, c, mut cmds)
+                        refocus = false
+                    }
+                    .Plugin(k) => app_plugin_run(mut app, k)
+                }
+            }
+        }
+        .QuickOpen { query, .. } => {
+            let g = project_parse_goto(query)
+            if g.query.is_empty() && g.line is .Some(l) {
+                if app.active_editor() is .Some((vi, bi)) {
+                    let d = app.bufs[bi].doc
+                    let line = if l == 0 { 0 } else { std.num.min(l - 1, d.line_count() - 1) }
+                    app_nav_push(mut app)
+                    app.views[vi].set_caret(editor_offset_at(d, line, (g.col ?? 1) - 1, app.settings.tab_size))
+                    editor_center_line(mut app.views[vi], line)
+                }
+            } else if i < app.quick_hits.len() {
+                let p = std.path.join(app.root, app.files[app.quick_hits[i].path_ix])
+                app_nav_push(mut app)
+                if g.line is .Some(l) { app_open_at(mut app, p, if l == 0 { 0 } else { l - 1 }, (g.col ?? 1) - 1) } else { let _ = app_open_path(mut app, p) }
+            }
+        }
+        .GotoLine { text } => {
+            let parts = text.split(":")
+            let raw_l = parts[0].trim()
+            let col = if parts.len() > 1 { std.num.parse_u64(parts[1].trim()) ?? 1 } else { 1 }
+            if app.active_buf() is .Some(bi) {
+                if app.active_editor() is .Some((vi, _)) {
+                    let d = app.bufs[bi].doc
+                    let lc = d.line_count()
+                    let target_line: Option<u64> = if raw_l.starts_with("-") {
+                        let neg = std.num.parse_u64(raw_l[1..].clone()) ?? 0
+                        if neg > 0 { .Some(if neg >= lc { 0 } else { lc - neg }) } else { .None }
+                    } else {
+                        let pos = std.num.parse_u64(raw_l) ?? 0
+                        if pos > 0 { .Some(if pos - 1 >= lc { lc - 1 } else { pos - 1 }) } else { .None }
+                    }
+                    if target_line is .Some(l) {
+                        app.views[vi].set_caret(editor_offset_at(d, l, if col > 0 { col - 1 } else { 0 }, app.settings.tab_size))
+                        editor_center_line(mut app.views[vi], l)
+                    }
+                }
+            }
+        }
+        .GotoSymbol { query, items, .. } => {
+            let k: u64 = 0
+            for s in items {
+                if chrome_match(s.name, query) is .Some(_) {
+                    if k == i {
+                        if app.active_editor() is .Some((vi, bi)) {
+                            let d = app.bufs[bi].doc
+                            app.views[vi].set_caret(d.line_start(s.line) + s.col)
+                            editor_center_line(mut app.views[vi], s.line)
+                        }
+                        break
+                    }
+                    k += 1
+                }
+            }
+        }
+        .RunPicker { query, .. } => {
+            if !trust_is_trusted(app.root) {
+                app.notify(.Warning, "Trust this folder first to run project configurations")
+                return
+            }
+            let rows = run_picker_rows(app, query)
+            if i < rows.len() {
+                let target_name = app.run_configs[rows[i].1].name.clone()
+                let chain = run_config_resolve_dag(app.run_configs.view_of(), target_name) catch {
+                    RunConfigError { message } => {
+                        app.notify(.Error, "Run config error: ${message}")
+                        return
+                    }
+                }
+                app.panel = .Terminal
+                app.panel_open = true
+                for raw_c in chain {
+                    let c = raw_c.resolve(app.root)
+                    let env = c.env.clone()
+                    term_ui_run(mut app, c.name, c.command, c.cwd, env.view_of())
+                }
+            } else {
+                term_ui_command(mut app, .RunFile, mut cmds)
+            }
+        }
+        .ThemePicker { query, .. } => {
+            let rows = theme_picker_rows(app, query)
+            if i < rows.len() { app_theme_pick(mut app, rows[i].1) }
+        }
+        .Locations { items, .. } => {
+            if i < items.len() {
+                let it = items[i]
+                app_open_at(mut app, it.path.clone(), it.line, it.col)
+            }
+        }
+        .CodeActions { items, .. } => {
+            if i < items.len() {
+                let a = items[i]
+                if a.edit is .Some(we) { app_apply_workspace_edit(mut app, we) }
+                if a.command is .Some(c) {
+                    if app.active_buf() is .Some(bi) {
+                        if app.bufs[bi].lsp is .Some(li) {
+                            app.lsp_ops.push(LspOp.Exec { slot: li, command: c.command.clone(), arguments: c.arguments.clone() })
+                        }
+                    }
+                }
+            }
+        }
+        .Completion { items, start, .. } => {
+            if i < items.len() { app_apply_completion(mut app, items[i], start) }
+        }
+        .Rename { text, at } => app_lsp_rename(mut app, text, at)
+        other => app.overlay = move other
+    }
+    if refocus && app.overlay is .Hidden { app_focus_editor(mut app, mut cmds) }
+}
+
+// ---- project search ------------------------------------------------------------------------------
+
+priv fn app_search_query(app: App) -> ProjectSearchQuery {
+    ProjectSearchQuery {
+        pattern: app.search.query.clone()
+        regex: app.search.regex
+        case_sensitive: app.search.case
+        whole_word: app.search.word
+        include_glob: app.search.include.clone()
+        exclude_glob: app.search.exclude.clone()
+    }
+}
+
+/// Starts (or restarts) the project search in the background; `app_search_step` advances it
+/// from `Tick`. Open buffers with unsaved changes are searched instead of their files.
+priv fn app_search_run(mut app: App) needs { std.sys.Fs } {
+    app.search.error = ""
+    app.search.job = .None
+    if app.search.query.is_empty() {
+        app.search.result = .None
+        app.search.tree_rows.clear()
+        return
+    }
+    let excludes = app.settings.search_excludes()
+    let job = ProjectSearchJob.start(app.root, app_search_query(app), excludes.view_of(), 20_000) catch {
+        regex.Refused { .. } => {
+            app.search.error = "Invalid regular expression"
+            return
+        }
+    }
+    let dirty: Vec<(str, str)> = []
+    for b in app.bufs {
+        if b.doc.is_dirty() && !b.path.is_empty() && b.doc.len() < 8_388_608 { dirty.push((b.path.clone(), b.doc.to_text())) }
+    }
+    let job2 = job.with_buffers(dirty.view_of())
+    // A first slice right away so short searches show results on the same frame.
+    let done = job2.step(200)
+    app.search.result = .Some(job2.result.clone())
+    if done {
+        app_search_finish(mut app, move job2)
+    } else {
+        app.search.job = .Some(job2)
+    }
+}
+
+/// Advances the background search by a slice of files.
+priv fn app_search_step(mut app: App) needs { std.sys.Fs } {
+    let .Some(job) = std.mem.take(mut app.search.job) else { return }
+    let j = job
+    let done = j.step(400)
+    app.search.result = .Some(j.result.clone())
+    if done { app_search_finish(mut app, move j) } else { app.search.job = .Some(j) }
+}
+
+priv fn app_search_finish(mut app: App, move job: ProjectSearchJob) {
+    let j = job
+    let res = std.mem.replace(mut j.result, ProjectSearchResult {})
+    app.search.tree_rows = res.as_tree()
+    app.search.result = .Some(res)
+    app.search.job = .None
+}
+
+/// Asks before replacing every match in the project.
+priv fn app_search_confirm_replace(mut app: App) {
+    let .Some(res) = app.search.result else { return }
+    if res.hits.is_empty() { return }
+    let files = res.files.len()
+    app.dialog = .Some(Dialog {
+        title: "Replace ${res.hits.len()} matches in ${files} files?"
+        body: "Open files are changed in the editor (you can undo there); other files are changed on disk."
+        buttons: [
+            DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+            DialogButton { label: "Replace All", kind: .Primary, msg: Msg.SearchReplaceAllConfirmed },
+        ]
+    })
+}
+
+/// Replaces exactly the matches the search showed: open buffers in place (undoable), other files
+/// on disk all-or-nothing per file, skipping anything that changed since the search.
+priv fn app_search_replace_all(mut app: App) needs { std.sys.Fs } {
+    let .Some(res) = app.search.result else { return }
+    let q = app_search_query(app)
+    let open_paths: Vec<str> = []
+    for f in res.files {
+        if app_find_buffer(app, f.path) is .Some(_) { open_paths.push(f.path.clone()) }
+    }
+    let total: u64 = 0
+    let stale: u64 = 0
+    let failed: u64 = 0
+    for p in open_paths {
+        let .Some(bi) = app_find_buffer(app, p) else { continue }
+        let text = app.bufs[bi].doc.to_text()
+        let spans = res.spans_of(p)
+        let r = project_replace_spans(text, spans.view_of(), q, app.search.replacement) catch { regex.Refused { .. } => .None }
+        match r {
+            .Some((out, n)) => {
+                let empty: Vec<DocSel> = [DocSel.caret(0)]
+                app.bufs[bi].doc.replace_all(std.bytes.of_str(out).view_of(), empty.view_of(), empty.view_of(), app.now_ns)
+                app_buffer_edited(mut app, bi, 0)
+                total += n
+            }
+            .None => stale += 1
+        }
+    }
+    for o in project_replace_all(res, q, app.search.replacement, open_paths.view_of()) {
+        match o.error {
+            .None => total += o.replaced
+            .Some(.Changed) | .Some(.Stale) => stale += 1
+            .Some(_) => failed += 1
+        }
+    }
+    if stale + failed == 0 {
+        app.notify(.Done, "Replaced ${total} matches")
+    } else {
+        app.notify(.Warning, "Replaced ${total} matches; ${stale} files changed since the search and ${failed} could not be written")
+    }
+    app_search_run(mut app)
+}
+
+priv fn app_problem_open(mut app: App, k: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let n: u64 = 0
+    for b in app.bufs {
+        for d in b.diags {
+            if n == k {
+                let (p, l, c) = (b.path.clone(), d.range.start.line, d.range.start.col)
+                app_open_at(mut app, p, l, c)
+                return
+            }
+            n += 1
+        }
+    }
+}
+
+// ---- color picker --------------------------------------------------------------------------------
+
+priv fn app_color_open(mut app: App) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let d = app.bufs[bi].doc
+    let caret = app.views[vi].caret()
+    let line = d.line_of(caret)
+    let ls = d.line_start(line)
+    let text = d.line_text(line)
+    let lits = theme_find_color_literals(text)
+    for l in lits {
+        if ls + l.0 <= caret && caret <= ls + l.1 {
+            app.overlay = .ColorPicker { from: ls + l.0, to: ls + l.1, hsv: ThemeHsv.from_color(l.2) }
+            return
+        }
+    }
+    // No literal under the caret: insert a new one.
+    app.overlay = .ColorPicker { from: caret, to: caret, hsv: ThemeHsv { h: 210.0, s: 0.7, v: 0.9, a: 1.0 } }
+}
+
+priv fn app_color_apply(mut app: App) {
+    let .ColorPicker { from, to, hsv } = app.overlay else { return }
+    app.overlay = .Hidden
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let old = app.bufs[bi].doc.text_range(from, to)
+    let c = hsv.to_color()
+    let text = if old.starts_with("rgb") { theme_format_rgb(c) } else if old.starts_with("hsl") { theme_format_hsl(c) } else { theme_format_hex(c) }
+    app.views[vi].set_sel(DocSel { anchor: from, head: to })
+    let one: Vec<str> = [text]
+    editor_replace_selections(mut app.bufs[bi].doc, mut app.views[vi], one.view_of(), .Other, app.now_ns)
+    let l = app.bufs[bi].doc.line_of(from)
+    app_buffer_edited(mut app, bi, l)
+}
+
+// ---- plugins -------------------------------------------------------------------------------------
+
+priv fn app_plugin_run(mut app: App, k: u64) needs { std.sys.Env, std.sys.Process } {
+    let pcs = app_plugin_commands(app)
+    if k >= pcs.len() { return }
+    let (mi, ci) = pcs[k]
+    let c = app.plugins.manifests[mi].commands[ci].clone()
+    let (file, line, col, sel) = if app.active_editor() is .Some((vi, bi)) {
+        let d = app.bufs[bi].doc
+        let p = app.views[vi].primary()
+        let l = d.line_of(p.head)
+        (app.bufs[bi].path.clone(), l + 1, editor_col_of(d, p.head, app.settings.tab_size) + 1, d.text_range(p.from(), p.to()))
+    } else {
+        ("", 0u64, 0u64, "")
+    }
+    let vars = PluginVars.for_file(file, line, col, sel, app.root)
+    let cmdline = plugin_expand_command(c.run, vars)
+    match c.output {
+        .Terminal => {
+            app.panel = .Terminal
+            app.panel_open = true
+            let no_env: Vec<(str, str)> = []
+            term_ui_run(mut app, c.title, cmdline, app.root.clone(), no_env.view_of())
+        }
+        .Panel | .Silent | .ReplaceSelection => {
+            let cmd = std.sys.Command { cwd: c.plugin_dir.clone(), ..std.sys.command("sh") }
+            cmd.args = ["-c", cmdline]
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => output,
+                std.sys.IoError { kind, .. } => {
+                    app.set_status("${c.title}: ${kind}")
+                    return
+                },
+            }
+            match c.output {
+                .ReplaceSelection => {
+                    if app.active_editor() is .Some((vi, bi)) {
+                        let one: Vec<str> = [out.stdout.clone()]
+                        editor_replace_selections(mut app.bufs[bi].doc, mut app.views[vi], one.view_of(), .Other, app.now_ns)
+                        app_buffer_edited(mut app, bi, 0)
+                    }
+                }
+                .Panel => {
+                    app.log("> ${c.title}")
+                    for l in out.stdout.lines() { app.log(l) }
+                    for l in out.stderr.lines() { app.log(l) }
+                    app.panel = .Output
+                    app.panel_open = true
+                }
+                _ => ()
+            }
+            app.set_status("${c.title}: done")
+        }
+    }
+}
+
+// ---- formatting ----------------------------------------------------------------------------------
+
+/// Formats buffer `bi` in the background with the configured or built-in external formatter (or
+/// the language server); the result is applied by `app_format_done` if the buffer did not change.
+pub fn app_format(mut app: App, bi: u64) needs { std.sys.Fs, std.sys.Env } {
+    let path = app.bufs[bi].path.clone()
+    let .Some(fs) = app_format_spec(mut app, bi) else { return }
+    if (app.format_jobs.any { j => j.1 == app.bufs[bi].id }) { return }
+    let text = app.bufs[bi].doc.to_text()
+    let dir = if path.is_empty() { app.root.clone() } else { std.path.parent(path) ?? app.root.clone() }
+    let id = app.next_job
+    app.next_job += 1
+    let fj = format_prepare(fs, text, path, dir, id) catch {
+        FormatError { message, .. } => {
+            app.notify(.Error, "Format failed: ${message.lines().get_cloned(0) ?? ""}")
+            return
+        }
+    }
+    app.format_jobs.push((id, app.bufs[bi].id, app.bufs[bi].doc.rev, fj.clone()))
+    app.job_ops.push(JobOp.Spec(fj.job.clone()))
+    app.jobs_running += 1
+    app.flash("Formatting with ${fs.program}...")
+}
+
+/// A finished formatter job: applies the output unless the buffer changed meanwhile.
+pub fn app_format_done(mut app: App, move d: HostJobDone) needs { std.sys.Fs } {
+    let found: Option<u64> = for i in 0..app.format_jobs.len() { if app.format_jobs[i].0 == d.id { break .Some(i) } } else { .None }
+    let .Some(k) = found else { return }
+    let (_, buf, rev, fj) = app.format_jobs.remove(k) catch { NotFound { .. } => return }
+    let out = format_finish(fj, d) catch {
+        FormatError { message, .. } => {
+            app.notify(.Error, "Format failed: ${message.lines().get_cloned(0) ?? ""}")
+            app.log("format: ${message}")
+            return
+        }
+    }
+    let .Some(bi) = app.buf_ix(buf) else { return }
+    if app.bufs[bi].doc.rev != rev {
+        app.flash("The file changed while formatting; run Format Document again")
+        return
+    }
+    app_format_apply(mut app, bi, out, fj.spec.program)
+}
+
+/// Formats buffer `bi` and waits for the tool (format on save: the file is written right after).
+pub fn app_format_now(mut app: App, bi: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = app.bufs[bi].path.clone()
+    let .Some(fs) = app_format_spec(mut app, bi) else { return }
+    let text = app.bufs[bi].doc.to_text()
+    let dir = if path.is_empty() { app.root.clone() } else { std.path.parent(path) ?? app.root.clone() }
+    let out = format_text(fs, text, path, dir) catch {
+        FormatError { message, .. } => {
+            app.notify(.Error, "Format failed: ${message.lines().get_cloned(0) ?? ""}")
+            app.log("format ${fs.program}: ${message}")
+            return
+        }
+    }
+    app_format_apply(mut app, bi, out, fs.program)
+}
+
+/// The external formatter for buffer `bi`; `.None` after falling back to the language server or
+/// reporting that none is installed.
+priv fn app_format_spec(mut app: App, bi: u64) -> Option<FormatSpec> needs { std.sys.Fs, std.sys.Env } {
+    let path = app.bufs[bi].path.clone()
+    let lang_id = app.langs.spec(app.bufs[bi].lang).id.clone()
+    let spec: Option<FormatSpec> = if app.settings.formatter_for(lang_id) is .Some(t) {
+        .Some(FormatSpec { program: t.command.clone(), args: t.args.clone() })
+    } else {
+        let from_plugin: Option<FormatSpec> = .None
+        for m in app.plugins.manifests {
+            for f in m.formatters {
+                if f.language == lang_id { from_plugin = .Some(FormatSpec { program: f.command.clone(), args: f.args.clone(), stdin: f.stdin }) }
+            }
+        }
+        if from_plugin is .Some(_) { from_plugin } else { format_first_available(lang_id, path) }
+    }
+    let .Some(fs) = spec else {
+        // Fall back to the language server's formatting when one is attached.
+        if app.bufs[bi].lsp is .Some(li) {
+            app_lsp_flush(mut app, bi)
+            let uri = lsp_path_to_uri(path)
+            // `line`/`col` carry tab size and insert-spaces for formatting requests.
+            app.lsp_ops.push(LspOp.Ask { slot: li, ask: .Formatting, uri, line: app.settings.tab_size, col: if app.settings.insert_spaces { 1 } else { 0 }, new_name: "", diags: [] })
+            app.flash("Formatting with the language server")
+            return .None
+        }
+        let hint = if format_builtin_for(lang_id, path) is .Some(b) { ": install ${b.program}" } else { "" }
+        app.notify(.Info, "No formatter found for ${lang_id}${hint}")
+        return .None
+    }
+    .Some(fs)
+}
+
+/// Replaces buffer `bi` with formatter output `out`, keeping each view's caret line and column.
+priv fn app_format_apply(mut app: App, bi: u64, out: str, program: str) {
+    if app.bufs[bi].doc.read_only { return }
+    let text = app.bufs[bi].doc.to_text()
+    if out == text {
+        app.flash("Already formatted (${program})")
+        return
+    }
+    // Keep each view's caret on the same line/column where possible.
+    let carets: Vec<(u64, u64, u64)> = []
+    for vi in 0..app.views.len() {
+        if app.views[vi].buf == app.bufs[bi].id {
+            let d = app.bufs[bi].doc
+            let c = app.views[vi].caret()
+            let l = d.line_of(c)
+            carets.push((vi, l, c - d.line_start(l)))
+        }
+    }
+    let empty: Vec<DocSel> = [DocSel.caret(0)]
+    app.bufs[bi].doc.replace_all(std.bytes.of_str(out).view_of(), empty.view_of(), empty.view_of(), app.now_ns)
+    for k in carets {
+        let d = app.bufs[bi].doc
+        let l = if k.1 >= d.line_count() { d.line_count() - 1 } else { k.1 }
+        let s = d.line_start(l)
+        let e = d.line_end(l)
+        app.views[k.0].set_caret(if s + k.2 > e { e } else { s + k.2 })
+    }
+    app_buffer_edited(mut app, bi, 0)
+    app.flash("Formatted with ${program}")
+}
+
+// ---- lightweight code intelligence ----------------------------------------------------------------
+
+/// Go to definition: the language server when attached, else symbol search in this file and the
+/// project's files of the same language.
+priv fn app_goto_definition(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    if app_lsp_ready(app, bi) {
+        app_lsp_request_at(mut app, .Definition)
+        return
+    }
+    let d = app.bufs[bi].doc
+    let caret = app.views[vi].caret()
+    let line = d.line_of(caret)
+    let text = d.line_text(line)
+    let .Some((a, z)) = symbol_word_at(text, caret - d.line_start(line)) else { return }
+    let name = text[a..z].clone()
+    let items = app_symbol_definitions(mut app, bi, name)
+    app_show_locations(mut app, "Definitions of ${name}", move items)
+}
+
+priv fn app_symbol_definitions(mut app: App, bi: u64, name: str) -> Vec<NavItem> needs { std.sys.Fs } {
+    let items: Vec<NavItem> = []
+    let lang = app.bufs[bi].lang
+    let here = app.bufs[bi].path.clone()
+    if app.bufs[bi].doc.len() < 8_388_608 {
+        for s in app.langs.find_definitions(lang, app.bufs[bi].doc.to_text(), name) {
+            items.push(NavItem { path: here.clone(), line: s.line, col: s.col, label: "${symbol_kind_tag(s.kind)} ${s.name}" })
+        }
+    }
+    app_ensure_files(mut app)
+    let scanned: u64 = 0
+    for rel in app.files {
+        if scanned > 4000 || items.len() > 200 { break }
+        let p = std.path.join(app.root, rel)
+        if p == here { continue }
+        if app.langs.detect(p, "") != lang { continue }
+        scanned += 1
+        let .Some(text) = symbol_read_source(p) else { continue }
+        if !text.contains(name) { continue }
+        for s in app.langs.find_definitions(lang, text, name) {
+            items.push(NavItem { path: p.clone(), line: s.line, col: s.col, label: "${symbol_kind_tag(s.kind)} ${s.name}" })
+        }
+    }
+    items
+}
+
+/// Find usages without a language server: whole-word hits outside comments/strings across the
+/// project's files of the same language.
+priv fn app_find_usages(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let d = app.bufs[bi].doc
+    let (a, z) = editor_word_bounds(d, app.views[vi].caret())
+    if a >= z { return }
+    let name = d.text_range(a, z)
+    let lang = app.bufs[bi].lang
+    let here = app.bufs[bi].path.clone()
+    let items: Vec<NavItem> = []
+    if d.len() <= 8_388_608 { app_usage_hits(app.langs, lang, name, here, d.to_text(), mut items) }
+    app_ensure_files(mut app)
+    let scanned: u64 = 0
+    for rel in app.files {
+        if scanned > 4000 || items.len() > 1000 { break }
+        let p = std.path.join(app.root, rel)
+        if p == here { continue }
+        if app.langs.detect(p, "") != lang { continue }
+        scanned += 1
+        let .Some(text) = symbol_read_source(p) else { continue }
+        if !text.contains(name) { continue }
+        app_usage_hits(app.langs, lang, name, p, text, mut items)
+    }
+    app_show_locations(mut app, "Usages of ${name}", move items)
+}
+
+priv fn app_usage_hits(langs: LangTable, lang: LangId, name: str, path: str, text: str, mut out: Vec<NavItem>) {
+    let lines = text.lines()
+    for h in langs.find_usages(lang, text, name) {
+        let preview = if h.line < lines.len() { lines[h.line].trim() } else { "" }
+        out.push(NavItem { path: path.clone(), line: h.line, col: h.col, label: if h.is_definition { "def  ${preview}" } else { preview } })
+    }
+}
+
+priv fn app_show_locations(mut app: App, move title: str, move items: Vec<NavItem>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if items.len() == 0 {
+        app.set_status("${title}: none found")
+        return
+    }
+    if items.len() == 1 {
+        let it = items[0]
+        app_open_at(mut app, it.path.clone(), it.line, it.col)
+        return
+    }
+    app.overlay = .Locations { title, items, sel: 0 }
+}
+
+// ---- language servers ----------------------------------------------------------------------------
+// The processes live in `BrioHost`; this side queues `LspOp`s and handles `Msg.LspEvents`.
+
+/// The server command for a language: `lsp.select` / `brio.languageServers` override, then plugins, then the language default.
+priv fn app_lsp_command(app: App, lang_id: str) -> Option<(str, Vec<str>)> {
+    if app.settings.lsp_selected(lang_id) is .Some(prog) {
+        if !prog.is_empty() { return .Some((prog, [])) }
+    }
+    if app.settings.language_server_for(lang_id) is .Some(t) { return .Some((t.command.clone(), t.args.clone())) }
+    for m in app.plugins.manifests {
+        if app.disabled_plugins.contains(m.name) { continue }
+        for s in m.language_servers {
+            if s.language == lang_id { return .Some((s.command.clone(), s.args.clone())) }
+        }
+    }
+    let spec = app.langs.spec(app.langs.by_id(lang_id) ?? LangId.plain())
+    if spec.language_server is .Some(t) { return .Some((t.program.clone(), t.args.clone())) }
+    .None
+}
+
+/// Starts (or reuses) the language server for buffer `bi` and opens the document in it.
+pub fn app_lsp_attach(mut app: App, bi: u64) needs { std.sys.Fs, std.sys.Env } {
+    if !app.settings.lsp_enabled || app.bufs[bi].path.is_empty() { return }
+    if app.bufs[bi].doc.len() > 16_777_216 { return }
+    let lang_id = app.langs.spec(app.bufs[bi].lang).id.clone()
+    if lang_id.is_empty() || lang_id == "plaintext" { return }
+    let existing: Option<u64> = for i in 0..app.lsps.len() {
+        if app.lsps[i].lang == lang_id && app.lsps[i].alive { break .Some(i) }
+    } else {
+        .None
+    }
+    let li = if existing is .Some(i) { i } else {
+        if app.lsp_failed.contains(lang_id) { return }
+        let .Some((prog, args)) = app_lsp_command(app, lang_id) else { return }
+        if std.sys.which(prog, .BinaryOnly) is .None {
+            app.lsp_failed.push(lang_id.clone())
+            app.log("lsp: ${prog} not found on PATH (language ${lang_id})")
+            return
+        }
+        let slot = app.lsps.len()
+        app.lsps.push(LspSlotInfo { lang: lang_id.clone(), program: prog.clone() })
+        app.lsp_ops.push(LspOp.Start { slot, program: prog.clone(), args, root: app.root.clone() })
+        app.log("lsp: starting ${prog} for ${lang_id}")
+        slot
+    }
+    app.bufs[bi].lsp = .Some(li)
+    let rev = app.bufs[bi].doc.rev
+    app.lsp_ops.push(LspOp.Open { slot: li, uri: lsp_path_to_uri(app.bufs[bi].path), lang: lang_id, version: rev + 1, text: app.bufs[bi].doc.to_text() })
+    app.bufs[bi].lsp_open = true
+    app.bufs[bi].lsp_rev = rev
+    app_lsp_inlay(mut app, bi)
+}
+
+priv fn app_lsp_ready(app: App, bi: u64) -> bool {
+    if app.bufs[bi].lsp is .Some(li) {
+        if li < app.lsps.len() { return app.lsps[li].alive }
+    }
+    false
+}
+
+/// Queues the buffer's current text when it changed since the last sync.
+priv fn app_lsp_flush(mut app: App, bi: u64) {
+    let .Some(li) = app.bufs[bi].lsp else { return }
+    if li >= app.lsps.len() || !app.bufs[bi].lsp_open { return }
+    let rev = app.bufs[bi].doc.rev
+    if rev == app.bufs[bi].lsp_rev { return }
+    app.lsp_ops.push(LspOp.Change { slot: li, uri: lsp_path_to_uri(app.bufs[bi].path), version: rev + 1, text: app.bufs[bi].doc.to_text() })
+    app.bufs[bi].lsp_rev = rev
+}
+
+/// Debounced sync of edited buffers (150 ms after the last keystroke).
+priv fn app_lsp_sync(mut app: App) {
+    for bi in 0..app.bufs.len() {
+        if app.bufs[bi].doc.rev != app.bufs[bi].lsp_rev && app.now_ns >= app.bufs[bi].edited_ns + 150_000_000 {
+            app_lsp_flush(mut app, bi)
+            app_lsp_inlay(mut app, bi)
+        }
+    }
+}
+
+priv fn app_lsp_inlay(mut app: App, bi: u64) {
+    let .Some(li) = app.bufs[bi].lsp else { return }
+    if li >= app.lsps.len() || !app.inlay_hints { return }
+    let uri = lsp_path_to_uri(app.bufs[bi].path)
+    // `line`/`col` carry the requested line range for inlay hints.
+    app.lsp_ops.push(LspOp.Ask { slot: li, ask: .InlayHints, uri, line: 0, col: app.bufs[bi].doc.line_count(), new_name: "", diags: [] })
+}
+
+/// Queues a position request for the active caret.
+priv fn app_lsp_request_at(mut app: App, kind: LspAsk) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let .Some(li) = app.bufs[bi].lsp else {
+        if kind == LspAsk.Hover || kind == LspAsk.Completion { app.set_status("No language server for this file") }
+        return
+    }
+    if li >= app.lsps.len() { return }
+    app_lsp_flush(mut app, bi)
+    let d = app.bufs[bi].doc
+    let caret = app.views[vi].caret()
+    let line = d.line_of(caret)
+    let col = caret - d.line_start(line)
+    let diags: Vec<LspDiagnostic> = []
+    if kind == LspAsk.CodeActions {
+        for dg in app.bufs[bi].diags {
+            if dg.range.start.line <= line && dg.range.end.line >= line { diags.push(dg.clone()) }
+        }
+    }
+    app.lsp_ops.push(LspOp.Ask { slot: li, ask: kind, uri: lsp_path_to_uri(app.bufs[bi].path), line, col, new_name: "", diags })
+}
+
+priv fn app_lsp_rename(mut app: App, new_name: str, at: u64) {
+    let .Some(bi) = app.active_buf() else { return }
+    let .Some(li) = app.bufs[bi].lsp else {
+        app.set_status("Rename needs a language server")
+        return
+    }
+    if li >= app.lsps.len() || new_name.is_empty() { return }
+    app_lsp_flush(mut app, bi)
+    let d = app.bufs[bi].doc
+    let line = d.line_of(at)
+    app.lsp_ops.push(LspOp.Ask { slot: li, ask: .Rename, uri: lsp_path_to_uri(app.bufs[bi].path), line, col: at - d.line_start(line), new_name: new_name.clone(), diags: [] })
+}
+
+priv fn app_lsp_restart(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    app.lsp_ops.push(LspOp.StopAll)
+    app.lsps.clear()
+    app.lsp_failed.clear()
+    for bi in 0..app.bufs.len() {
+        app.bufs[bi].lsp = .None
+        app.bufs[bi].lsp_open = false
+        app_lsp_attach(mut app, bi)
+    }
+    app.set_status("Language servers restarted")
+}
+
+priv fn app_buf_for_uri(app: App, uri: str) -> Option<u64> {
+    let .Some(p) = lsp_uri_to_path(uri) else { return .None }
+    app_find_buffer(app, std.path.normalize(p))
+}
+
+/// Handles events from language server `li`.
+priv fn app_lsp_events(mut app: App, li: u64, ready: bool, move items: Vec<(Option<LspAsk>, str, LspEvent)>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if li < app.lsps.len() {
+        let was = app.lsps[li].ready
+        app.lsps[li].ready = ready
+        if ready && !was {
+            for bi in 0..app.bufs.len() {
+                if app.bufs[bi].lsp == .Some(li) { app_lsp_inlay(mut app, bi) }
+            }
+        }
+    }
+    for item in move items {
+        let (ask, uri, ev) = move item
+        app_lsp_event(mut app, li, ask, uri, move ev)
+    }
+}
+
+/// Handles one server event; `uri` names the document the answered request was about (empty for
+/// notifications), so answers never land in a different buffer than the one that asked.
+priv fn app_lsp_event(mut app: App, li: u64, ask: Option<LspAsk>, uri: str, move ev: LspEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let for_active = if app.active_buf() is .Some(bi) { uri.is_empty() || lsp_path_to_uri(app.bufs[bi].path) == uri } else { false }
+    match move ev {
+        .Ready => ()
+        .Diagnostics { uri: doc_uri, items } => {
+            if app_buf_for_uri(app, doc_uri) is .Some(bi) {
+                app.bufs[bi].diags = items
+                app.bufs[bi].diags.sort_by { a, b => a.range.start.line.cmp(b.range.start.line) }
+            }
+        }
+        .Completion { items, .. } => {
+            if !for_active { return }
+            let .Some((vi, bi)) = app.active_editor() else { return }
+            let d = app.bufs[bi].doc
+            let caret = app.views[vi].caret()
+            let (a, _) = editor_word_bounds(d, caret)
+            let prefix = d.text_range(a, caret)
+            let filtered: Vec<LspCompletionItem> = []
+            for it in items {
+                let key = if it.filter_text.is_empty() { it.label.clone() } else { it.filter_text.clone() }
+                if prefix.is_empty() || chrome_match(key, prefix) is .Some(_) { filtered.push(it.clone()) }
+                if filtered.len() >= 200 { break }
+            }
+            if filtered.len() == 0 { app.overlay = .Hidden } else { app.overlay = .Completion { items: filtered, sel: 0, start: a } }
+        }
+        .Hover { text, .. } => {
+            if for_active && !text.trim().is_empty() { app.overlay = .Hover { text } }
+        }
+        .Locations { items, .. } => {
+            let nav: Vec<NavItem> = []
+            for l in items {
+                let path = lsp_uri_to_path(l.uri) ?? l.uri.clone()
+                let label = app_preview_line(app, path, l.range.start.line)
+                nav.push(NavItem { path, line: l.range.start.line, col: l.range.start.col, label })
+            }
+            let title = if ask == .Some(LspAsk.References) { "References" } else { "Definitions" }
+            app_show_locations(mut app, title, move nav)
+        }
+        .Edit { edit, .. } => app_apply_workspace_edit(mut app, edit)
+        .ApplyEdit { edit, .. } => app_apply_workspace_edit(mut app, edit)
+        .CodeActions { items, .. } => {
+            if !for_active { return }
+            if items.len() == 0 { app.flash("No code actions available") } else { app.overlay = .CodeActions { items, sel: 0 } }
+        }
+        .InlayHints { items, .. } => {
+            if app_buf_for_uri(app, uri) is .Some(bi) {
+                if app.bufs[bi].lsp == .Some(li) {
+                    app.bufs[bi].inlay = items
+                    app.bufs[bi].inlay.sort_by { a, b => a.pos.line.cmp(b.pos.line) }
+                }
+            }
+        }
+        .Formatting { edits, .. } => {
+            if app_buf_for_uri(app, uri) is .Some(_) {
+                let we = LspWorkspaceEdit { changes: [LspFileEdit { uri: uri.clone(), edits }] }
+                app_apply_workspace_edit(mut app, we)
+            }
+        }
+        .Result { .. } => ()
+        .Error { message, .. } => {
+            app.log("lsp error: ${message}")
+            if message.starts_with("rename refused") || message.starts_with("formatting refused") { app.notify(.Error, message) }
+        }
+        .Log { level, message } => if level <= 2 { app.log("lsp: ${message}") }
+        .Progress { title, message, done, .. } => {
+            let text = "${title} ${message}".trim()
+            if done {
+                if app.status.starts_with(title) { app.status = "" }
+            } else {
+                app.flash(text)
+            }
+        }
+        .Exited { stderr } => {
+            if li < app.lsps.len() {
+                app.lsps[li].alive = false
+                app.log("lsp: server ${app.lsps[li].program} exited")
+            }
+            for l in stderr.lines() { app.log(l) }
+        }
+    }
+}
+
+priv fn app_preview_line(app: App, path: str, line: u64) -> str {
+    if app_find_buffer(app, path) is .Some(bi) { return app.bufs[bi].doc.line_text(line).trim() }
+    chrome_base_name(path)
+}
+
+/// Applies a workspace edit: open buffers are edited (undoable); other files are rewritten.
+pub fn app_apply_workspace_edit(mut app: App, we: LspWorkspaceEdit) needs { std.sys.Fs } {
+    let files: u64 = 0
+    for fe in we.changes {
+        let .Some(path) = lsp_uri_to_path(fe.uri) else { continue }
+        let p = std.path.normalize(path)
+        files += 1
+        if app_find_buffer(app, p) is .Some(bi) {
+            let d = app.bufs[bi].doc
+            let changes: Vec<DocChange> = []
+            for te in fe.edits {
+                let a = app_lsp_offset(d, te.range.start)
+                let z = app_lsp_offset(d, te.range.end)
+                changes.push(DocChange { from: a, to: if z < a { a } else { z }, text: std.bytes.of_str(te.new_text) })
+            }
+            changes.sort_by { x, y => x.from.cmp(y.from) }
+            let vix: Option<u64> = for vi in 0..app.views.len() { if app.views[vi].buf == app.bufs[bi].id { break .Some(vi) } } else { .None }
+            if vix is .Some(vi) {
+                let after = editor_map_sels(app.views[vi].sels.view_of(), changes.view_of())
+                editor_apply_changes(mut app.bufs[bi].doc, mut app.views[vi], move changes, move after, .Other, app.now_ns)
+            } else {
+                let s: Vec<DocSel> = [DocSel.caret(0)]
+                app.bufs[bi].doc.edit(changes.view_of(), s.view_of(), s.view_of(), .Other, app.now_ns)
+            }
+            app_buffer_edited(mut app, bi, 0)
+        } else {
+            let text = std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            let d = Doc.from_str(text)
+            let changes: Vec<DocChange> = []
+            for te in fe.edits {
+                let a = app_lsp_offset(d, te.range.start)
+                let z = app_lsp_offset(d, te.range.end)
+                changes.push(DocChange { from: a, to: if z < a { a } else { z }, text: std.bytes.of_str(te.new_text) })
+            }
+            changes.sort_by { x, y => x.from.cmp(y.from) }
+            let s: Vec<DocSel> = [DocSel.caret(0)]
+            d.edit(changes.view_of(), s.view_of(), s.view_of(), .Other, 0)
+            let out = d.to_bytes()
+            std.sys.Fs.write_atomic(p, out.view_of()) catch { std.sys.IoError { kind, .. } => app.log("edit: cannot write ${p}: ${kind}") }
+        }
+    }
+    app.set_status("Applied edits to ${files} files")
+}
+
+priv fn app_lsp_offset(d: Doc, p: LspPos) -> u64 {
+    if p.line >= d.line_count() { return d.len() }
+    let s = d.line_start(p.line)
+    let e = d.line_end(p.line)
+    if s + p.col > e { e } else { s + p.col }
+}
+
+priv fn app_apply_completion(mut app: App, it: LspCompletionItem, start: u64) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let caret = app.views[vi].caret()
+    let d = app.bufs[bi].doc
+    let (from, to, text) = if it.edit is .Some(te) {
+        (app_lsp_offset(d, te.range.start), std.num.max(caret, app_lsp_offset(d, te.range.end)), te.new_text.clone())
+    } else {
+        (start, caret, if it.insert_text.is_empty() { it.label.clone() } else { it.insert_text.clone() })
+    }
+    let clean = if it.is_snippet {
+        let exp = snippet_expand(text, SnippetContext { file_name: app.bufs[bi].name.clone() })
+        if exp.stops.len() > 0 {
+            let sess = SnippetSession.new(from, exp.stops)
+            if sess.current_stop() is .Some(st) {
+                app.snippet = .Some(sess)
+                let _ = st
+            }
+        }
+        exp.text
+    } else {
+        text
+    }
+    app.views[vi].set_sel(DocSel { anchor: from, head: to })
+    let one: Vec<str> = [clean]
+    editor_replace_selections(mut app.bufs[bi].doc, mut app.views[vi], one.view_of(), .Other, app.now_ns)
+    // Apply any LSP `additionalTextEdits` (such as auto-imports).
+    if it.additional_edits.len() > 0 {
+        let d2 = app.bufs[bi].doc
+        let changes: Vec<DocChange> = []
+        for ae in it.additional_edits {
+            let a = app_lsp_offset(d2, ae.range.start)
+            let z = app_lsp_offset(d2, ae.range.end)
+            changes.push(DocChange { from: a, to: if z < a { a } else { z }, text: std.bytes.of_str(ae.new_text) })
+        }
+        changes.sort_by { x, y => x.from.cmp(y.from) }
+        let after = editor_map_sels(app.views[vi].sels.view_of(), changes.view_of())
+        editor_apply_changes(mut app.bufs[bi].doc, mut app.views[vi], move changes, move after, .Other, app.now_ns)
+    }
+    let l = app.bufs[bi].doc.line_of(from)
+    app_buffer_edited(mut app, bi, l)
+}
+
+// ---- Winc parity helpers (transforms, explorer keyboard nav, .http runner) -----------------------
+
+priv fn app_sel_or_all(app: App, vi: u64, bi: u64) -> str {
+    let p = app.views[vi].primary()
+    if !p.is_empty() { app.bufs[bi].doc.text_range(p.from(), p.to()) } else { app.bufs[bi].doc.to_text() }
+}
+
+priv fn app_replace_sel_or_all(mut app: App, vi: u64, bi: u64, next: str) {
+    if app.bufs[bi].doc.read_only {
+        app.flash("Buffer is read-only")
+        return
+    }
+    let p = app.views[vi].primary()
+    if !p.is_empty() {
+        let one: Vec<str> = [next.clone()]
+        editor_replace_selections(mut app.bufs[bi].doc, mut app.views[vi], one.view_of(), .Other, app.now_ns)
+        let l = app.bufs[bi].doc.line_of(p.from())
+        app_buffer_edited(mut app, bi, l)
+    } else {
+        let empty: Vec<DocSel> = [DocSel.caret(0)]
+        app.bufs[bi].doc.replace_all(std.bytes.of_str(next).view_of(), empty.view_of(), empty.view_of(), app.now_ns)
+        app_buffer_edited(mut app, bi, 0)
+    }
+}
+
+priv fn app_transform_selection_or_doc(mut app: App, f: str -> str) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let src = app_sel_or_all(app, vi, bi)
+    let out = f(src)
+    app_replace_sel_or_all(mut app, vi, bi, out)
+}
+
+priv fn app_explorer_key(mut app: App, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let all_rows = app.tree.visible_rows()
+    let flt = std.text.lower(app.explorer_filter.trim())
+    let rows: Vec<ProjectRow> = if flt.is_empty() {
+        move all_rows
+    } else {
+        let out: Vec<ProjectRow> = []
+        for r in all_rows { if std.text.lower(r.name).contains(flt) { out.push(r.clone()) } }
+        out
+    }
+    if rows.is_empty() { return }
+    let cur_pos: u64 = 0
+    if app.tree_sel is .Some(ix) {
+        for i in 0..rows.len() {
+            if rows[i].id.index() == ix { cur_pos = i; break }
+        }
+    }
+    match key {
+        .Down => {
+            let next = if cur_pos + 1 < rows.len() { cur_pos + 1 } else { rows.len() - 1 }
+            app.tree_sel = .Some(rows[next].id.index())
+            let row_y = next.to_f32() * CHROME_ROW_H
+            let vis_h = std.num.max(app.win_h - 160.0, CHROME_ROW_H * 4.0)
+            if row_y + CHROME_ROW_H > app.tree_scroll + vis_h { app.tree_scroll = row_y + CHROME_ROW_H - vis_h }
+        }
+        .Up => {
+            let next = if cur_pos > 0 { cur_pos - 1 } else { 0u64 }
+            app.tree_sel = .Some(rows[next].id.index())
+            let row_y = next.to_f32() * CHROME_ROW_H
+            if row_y < app.tree_scroll { app.tree_scroll = row_y }
+        }
+        .Enter | .Right => {
+            let ix = rows[cur_pos].id.index()
+            let node = app.tree.nodes[ix]
+            if node.is_dir {
+                app.tree.toggle(rows[cur_pos].id)
+            } else {
+                let _ = app_open_path(mut app, node.path.clone())
+                app_focus_editor(mut app, mut cmds)
+            }
+        }
+        .Left => {
+            let ix = rows[cur_pos].id.index()
+            if app.tree.nodes[ix].is_dir && app.tree.nodes[ix].expanded { app.tree.toggle(rows[cur_pos].id) }
+        }
+        .Delete => {
+            let ix = rows[cur_pos].id.index()
+            wb_on(mut app, .Tree(.Trash { path: app.tree.nodes[ix].path.clone() }), mut cmds)
+        }
+        .F { n: 2 } => {
+            let ix = rows[cur_pos].id.index()
+            wb_on(mut app, .Tree(.Rename { path: app.tree.nodes[ix].path.clone() }), mut cmds)
+        }
+        _ => ()
+    }
+}
+
+priv fn app_run_http_at_cursor(mut app: App) {
+    let .Some((vi, bi)) = app.active_editor() else { return }
+    let text = app.bufs[bi].doc.to_text()
+    let blocks = http_parse_document(text)
+    if blocks.is_empty() {
+        app.notify(.Info, "No HTTP request found in this file")
+        return
+    }
+    let line = app.bufs[bi].doc.line_of(app.views[vi].caret())
+    let idx = http_request_at_line(blocks.view_of(), line) ?? 0u64
+    let req = blocks[idx]
+    let args = http_build_curl_args(req)
+    let cmd = std.sys.Command { cwd: app.root.clone(), args, ..std.sys.command("curl") }
+    let _ = app.start_job("http_request", move cmd)
+    app.flash("HTTP ${req.method} ${req.url}...")
+}

@@ -1,0 +1,282 @@
+namespace brio
+
+test "defaults match the documented editor settings" {
+    let s = Settings.default()
+    assert s.editor_font_size == 13.0
+    assert s.tab_size == 4 && s.insert_spaces && !s.word_wrap
+    assert !s.format_on_save && s.lsp_enabled && s.git_enabled
+    assert s.files_exclude.contains(("**/.git", true))
+    assert s.search_excludes().contains(("**/node_modules", true))
+}
+
+test "jsonc comments and trailing commas are blanked without moving offsets" {
+    let src = "{\n  // note\n  \"a\": \"x // not a comment\", /* block\n */ \"b\": [1, 2,],\n}"
+    let out = settings_strip_jsonc(src)
+    assert out.len() == src.len()
+    assert out.contains("\"x // not a comment\"")
+    assert !out.contains("note") && !out.contains("block")
+    assert (try std.json.Cursor.new(out).field("b")).is_ok()
+}
+
+test "a byte-order mark before a settings document is ignored" {
+    let s = Settings.default()
+    let bom: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    let doc = std.text.from_utf8_lossy(bom.view_of())
+    doc.push("{\"editor.tabSize\": 2}")
+    let warnings = settings_apply_json(mut s, doc, "user")
+    assert warnings.is_empty()
+    assert s.tab_size == 2
+}
+
+test "a settings document overrides known keys and merges exclude maps" {
+    let s = Settings.default()
+    let text = """
+        {
+          // user prefs
+          "editor.fontSize": 15,
+          "editor.tabSize": 2,
+          "editor.insertSpaces": false,
+          "editor.wordWrap": "on",
+          "editor.formatOnSave": true,
+          "editor.renderWhitespace": "all",
+          "workbench.colorTheme": "Solarized",
+          "files.exclude": {"**/.git": false, "**/target": true},
+          "terminal.integrated.theme": "light",
+          "terminal.integrated.shell": "/bin/zsh",
+          "brio.formatters": {"rust": {"command": "rustfmt", "args": ["--edition", "2021"]}},
+          "brio.languageServers": {"go": {"command": "gopls"}},
+          "modules.lsp": false,
+          "some.unknown": [1, 2, 3],
+        }
+        """
+    let warnings = settings_apply_json(mut s, text, "user")
+    assert warnings.is_empty()
+    assert s.editor_font_size == 15.0 && s.tab_size == 2 && !s.insert_spaces
+    assert s.word_wrap && s.format_on_save && s.render_whitespace == .All
+    assert s.theme == "Solarized"
+    assert s.files_exclude.contains(("**/.git", false)) && s.files_exclude.contains(("**/target", true))
+    assert s.terminal_theme == .Light && s.terminal_shell == "/bin/zsh"
+    assert !s.lsp_enabled
+    assert s.formatter_for("rust") is .Some(t) && t.command == "rustfmt" && t.args == ["--edition", "2021"]
+    assert s.language_server_for("go") is .Some(g) && g.command == "gopls" && g.args.is_empty()
+    assert s.formatter_for("go") is .None
+}
+
+test "a later document overrides an earlier tool for the same language" {
+    let s = Settings.default()
+    let _ = settings_apply_json(mut s, "{\"brio.formatters\": {\"rust\": {\"command\": \"a\"}}}", "user")
+    let _ = settings_apply_json(mut s, "{\"brio.formatters\": {\"rust\": {\"command\": \"b\"}}}", "project")
+    assert s.formatters.len() == 1 && s.formatters[0].command == "b"
+}
+
+test "malformed files and bad values become warnings" {
+    let s = Settings.default()
+    let w1 = settings_apply_json(mut s, "{\"editor.tabSize\": ", "broken.json")
+    assert w1.len() == 1 && w1[0].starts_with("broken.json: ")
+    let w2 = settings_apply_json(mut s, "{\"editor.tabSize\": \"wide\", \"editor.fontSize\": 20}", "p")
+    assert w2.len() == 1 && w2[0].contains("editor.tabSize")
+    assert s.editor_font_size == 20.0 && s.tab_size == 4
+    let w3 = settings_apply_json(mut s, "[1]", "arr")
+    assert w3.len() == 1
+}
+
+test "settings load user then project files from the config folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = settings_paths(root)
+        assert paths.len() >= 1
+        assert paths[paths.len() - 1] == std.path.join(root, ".brio/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(root, ".brio"))?
+        std.sys.write_text(std.path.join(root, ".brio/settings.json"), "{\"editor.tabSize\": 8, \"modules.git\": false,}")?
+        let loaded = settings_load(root)
+        assert loaded.settings.tab_size == 8 && !loaded.settings.git_enabled
+    }
+}
+
+test "module switches appearance fonts autosave lsp select and locale parse with defaults" {
+    let d = Settings.default()
+    assert d.git_enabled && d.terminal_enabled && d.lsp_enabled && d.plugins_enabled
+    assert d.appearance == .Auto && d.locale == "en" && d.editor_font_family.is_empty() && d.ui_font_family.is_empty()
+    assert d.auto_save == .Off && d.auto_save_delay_ms == 1000
+    let s = Settings.default()
+    let text = """
+        {
+          "modules.git": false, "modules.terminal": false, "modules.lsp": false,
+          "modules.plugins": false,
+          "workbench.appearance": "light", "workbench.colorTheme": "Ember",
+          "workbench.lightTheme": "Paper", "workbench.darkTheme": "Night",
+          "editor.fontFamily": " JetBrains Mono ", "workbench.fontFamily": "Inter", "workbench.fontSize": 14,
+          "editor.wordWrap": true, "files.autoSave": "onFocusChange", "files.autoSaveDelay": 500,
+          "lsp.select": {"python": "pyright-langserver", "rust": "rust-analyzer"},
+          "locale": "zh-CN",
+        }
+        """
+    let warnings = settings_apply_json(mut s, text, "user")
+    assert warnings.is_empty()
+    assert !s.git_enabled && !s.terminal_enabled && !s.lsp_enabled && !s.plugins_enabled
+    assert s.appearance == .Light
+    assert s.theme_name(false) == "Paper" && s.theme_name(true) == "Night"
+    assert !s.wants_dark(true)
+    assert s.editor_font_family == "JetBrains Mono" && s.ui_font_family == "Inter" && s.ui_font_size == 14.0
+    assert s.word_wrap && s.auto_save == .OnFocusChange && s.auto_save_delay_ms == 500
+    assert s.lsp_selected("python") == .Some("pyright-langserver") && s.lsp_selected("go").is_none()
+    assert s.locale == "zh-CN"
+    let auto = Settings.default()
+    assert auto.wants_dark(true) && !auto.wants_dark(false)
+    assert auto.theme_name(true) == "dark"
+}
+
+test "a pixel line height divides by the font size wherever the font size appears" {
+    let s = Settings.default()
+    let _ = settings_apply_json(mut s, "{\"editor.lineHeight\": 30, \"editor.fontSize\": 20}", "user")
+    assert s.line_height == 1.5
+}
+
+test "untrusted project settings skip program-picking keys and report them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_gate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, ".brio"))?
+        let doc = "{\"editor.tabSize\": 3, \"brio.formatters\": {\"zz\": {\"command\": \"evil\"}}, \"terminal.integrated.shell\": \"/tmp/evil\", \"lsp.select\": {\"zz\": \"evil\"}}"
+        std.sys.write_text(std.path.join(root, ".brio/settings.json"), doc)?
+        let untrusted = settings_load_with(root, false)
+        assert untrusted.settings.tab_size == 3
+        assert untrusted.settings.formatter_for("zz").is_none()
+        assert untrusted.settings.terminal_shell != "/tmp/evil"
+        assert untrusted.settings.lsp_selected("zz").is_none()
+        assert untrusted.gated == ["brio.formatters", "terminal.integrated.shell", "lsp.select"]
+        let trusted = settings_load_with(root, true)
+        assert trusted.settings.formatter_for("zz") is .Some(t) && t.command == "evil"
+        assert trusted.settings.terminal_shell == "/tmp/evil"
+        assert trusted.gated.is_empty()
+    }
+}
+
+test "trust store covers folders below a trusted root and revokes descendants" {
+    let t = TrustStore.parse("{\"trusted\": [\"/w/a/\", \"relative\", 5, \"/w/b/../c\"], // jsonc\n}")
+    assert t.roots == ["/w/a", "/w/c"]
+    assert t.contains("/w/a") && t.contains("/w/a/sub/x") && t.contains("/w/c")
+    assert !t.contains("/w/ab") && !t.contains("/w") && !t.contains("relative")
+    t.grant("/w/a/sub")
+    t.revoke("/w/a")
+    assert t.roots == ["/w/c"]
+    assert TrustStore.parse(t.format()) == t
+    assert TrustStore.parse("not json").roots.is_empty()
+}
+
+test "trust grants persist in the user config folder and gate project capabilities" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = std.path.join(base, "config")
+        let proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(std.path.join(proj, ".brio/plugins/p1"))?
+        std.sys.write_text(std.path.join(proj, ".brio/plugins/p1/plugin.json"), "{\"name\": \"p1\"}")?
+        std.sys.write_text(std.path.join(proj, ".brio/run.json"), "{\"configurations\": []}")?
+        std.sys.write_text(std.path.join(proj, ".brio/settings.json"), "{\"brio.languageServers\": {}, \"terminal.integrated.shell\": \"/bin/sh\"}")?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert trust_path() == .Some(std.path.join(cfg, "brio/trust.json"))
+            assert !trust_is_trusted(proj)
+            assert trust_project_caps(proj) == [TrustCap.RunConfigs, TrustCap.Plugins, TrustCap.Tools, TrustCap.Shell]
+            assert trust_gated_caps(proj).len() == 4
+            assert !plugin_dirs(proj).contains(std.path.join(proj, ".brio/plugins"))
+            trust_grant(proj)?
+            assert trust_is_trusted(proj)
+            assert trust_is_trusted(std.path.join(proj, "sub"))
+            assert trust_gated_caps(proj).is_empty()
+            assert plugin_dirs(proj).contains(std.path.join(proj, ".brio/plugins"))
+            assert settings_load(proj).gated.is_empty()
+            trust_revoke(proj)?
+            assert !trust_is_trusted(proj)
+            assert settings_load(proj).gated == ["brio.languageServers", "terminal.integrated.shell"]
+        }
+    }
+}
+
+test "setting one key keeps every other key and refuses malformed input" {
+    let doc = "{\n  // comment\n  \"editor.fontSize\": 15,\n  \"files.exclude\": {\"**/x\": true},\n  \"workbench.colorTheme\": \"a\",\n  \"workbench.colorTheme\": \"b\",\n}"
+    let out = settings_set_key(doc, "workbench.colorTheme", "\"Ember\"")?
+    let c = std.json.Cursor.new(out)
+    assert c.field("editor.fontSize")?.as_u64()? == 15
+    assert c.field("files.exclude")?.field("**/x")?.as_bool()?
+    assert c.field("workbench.colorTheme")?.as_str()? == "Ember"
+    assert out.split("workbench.colorTheme").len() == 2
+    let added = settings_set_key(out, "modules.git", "false")?
+    assert std.json.Cursor.new(added).field("modules.git")?.as_bool()? == false
+    assert std.json.Cursor.new(added).field("editor.fontSize")?.as_u64()? == 15
+    assert std.json.Cursor.new(settings_set_key("", "locale", "\"en\"")?).field("locale")?.as_str()? == "en"
+    assert (try settings_set_key("{\"a\": ", "locale", "\"en\"")) is .Err(_)
+    assert (try settings_set_key("[1]", "locale", "\"en\"")) is .Err(_)
+    assert (try settings_set_key("{}", "locale", "en")) is .Err(_)
+}
+
+test "writing a user setting creates the file atomically and keeps other keys" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_write")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = std.r#test.TempDir.path(td)
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            settings_write_user("editor.fontSize", "16")?
+            settings_write_user("workbench.appearance", "\"dark\"")?
+            let path = settings_user_path() ?? ""
+            let s = Settings.default()
+            let _ = settings_apply_json(mut s, std.sys.Fs.read_text(path)?, path)
+            assert s.editor_font_size == 16.0 && s.appearance == .Dark
+            std.sys.write_text(path, "{\"editor.fontSize\": ")?
+            assert (try settings_write_user("locale", "\"en\"")) is .Err(_)
+            assert std.sys.Fs.read_text(path)? == "{\"editor.fontSize\": "
+            let leftovers = std.sys.Fs.list(std.path.join(cfg, "brio"))?
+            assert leftovers.len() == 1
+        }
+    }
+}
+
+test "user state round-trips and keeps recents deduped most recent first" {
+    let s = UserState {}
+    assert !s.release_notes_due("0.1.0")
+    s.setup_done = true
+    s.last_version = "0.1.0"
+    assert s.release_notes_due("0.2.0") && !s.release_notes_due("0.1.0")
+    state_push_recent(mut s, "/w/a")
+    state_push_recent(mut s, "/w/b/")
+    state_push_recent(mut s, "/w/a")
+    assert s.recent == ["/w/a", "/w/b"]
+    for i in 0..30 { state_push_recent(mut s, "/w/p$i") }
+    assert s.recent.len() == STATE_RECENT_MAX && s.recent[0] == "/w/p29"
+    s.put_session(UserSession { root: "/w/a", files: [UserSessionFile { path: "/w/a/x.rs", line: 4 }], active: "/w/a/x.rs" })
+    s.put_session(UserSession { root: "/w/b" })
+    s.put_session(UserSession { root: "/w/a/", files: [UserSessionFile { path: "/w/a/y.rs", line: 9 }], active: "/w/a/y.rs" })
+    assert s.sessions.len() == 2 && s.sessions[0].root == "/w/a"
+    assert s.session("/w/a") is .Some(sa) && sa.files == [UserSessionFile { path: "/w/a/y.rs", line: 9 }] && sa.active == "/w/a/y.rs"
+    let back = UserState.parse(s.format())
+    assert back == s
+    let lenient = UserState.parse("{\"setupDone\": \"yes\", \"lastVersion\": \"0.3\", \"recent\": [\"/a\", 3, \"/a\"], \"sessions\": [{\"files\": []}, {\"root\": \"/r\"}]}")
+    assert !lenient.setup_done && lenient.last_version == "0.3" && lenient.recent == ["/a"]
+    assert lenient.sessions.len() == 1 && lenient.sessions[0].root == "/r"
+}
+
+test "user state saves to and loads from the config folder" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = std.r#test.TempDir.path(td)
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert state_load() == UserState {}
+            let s = UserState { setup_done: true, last_version: "0.1.0" }
+            state_push_recent(mut s, "/w/proj")
+            state_save(s)?
+            assert state_load() == s
+            assert state_path() == .Some(std.path.join(cfg, "brio/state.json"))
+        }
+    }
+}

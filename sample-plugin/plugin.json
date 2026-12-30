@@ -1,0 +1,20 @@
+{
+  "name": "sample",
+  "version": "0.1.0",
+  "description": "Sample brio plugin: two commands, a language, a language server, a formatter, and a theme",
+  "commands": [
+    { "id": "sample.wordCount", "title": "Count Words in File", "run": "wc -w ${file}", "output": "panel" },
+    { "id": "sample.sortLines", "title": "Sort Selected Lines", "run": "printf '%s\\n' ${selection} | sort", "output": "replace-selection", "key": "ctrl+alt+o" }
+  ],
+  "themes": ["themes/ember.json"],
+  "languages": [
+    {
+      "id": "nim", "name": "Nim", "extensions": ["nim", "nims"],
+      "lineComment": "#", "blockComment": ["#[", "]#"], "strings": ["\""],
+      "keywords": ["proc", "func", "let", "var", "const", "type", "object", "if", "elif", "else", "for", "while", "return", "import", "echo"],
+      "types": ["int", "float", "string", "bool", "seq"]
+    }
+  ],
+  "languageServers": [{ "language": "nim", "command": "nimlangserver", "args": [] }],
+  "formatters": [{ "language": "nim", "command": "nimpretty", "args": ["${file}"], "stdin": false }]
+}

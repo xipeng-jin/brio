@@ -1,0 +1,579 @@
+/// Run configurations (`<project>/.brio/run.json`), ad-hoc "run this file" configurations, and
+/// automatic detection of a project's Python environment (in-project venvs, uv, Poetry, pyenv,
+/// conda) so the integrated terminal and runs can apply it.
+///
+/// A project's run configurations are programs chosen by the project: run one only once the
+/// project is trusted (`trust_is_trusted`, `TrustCap.RunConfigs`).
+namespace brio
+
+/// One way to run something. `command` is a shell command line (run by the terminal's shell);
+/// `args` are extra words appended to it, each shell-quoted. `cwd`, `command`, `args` and env
+/// values may use `${workspace}`; an empty `cwd` means the workspace folder. `python` asks for
+/// the project's Python environment to be applied.
+@derive(Eq, Show)
+pub struct RunConfig {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Vec<(str, str)> = []
+    pub python: bool = false
+    pub depends_on: Vec<str> = []
+    pub depends_order: str = "sequence"
+}
+
+/// A `run.json` that could not be read or parsed.
+@derive(Eq, Show)
+pub struct RunConfigError {
+    pub message: str
+}
+
+/// How a Python environment was found.
+@derive(Copy, Eq, Show)
+pub enum RunPythonKind { Venv, Poetry, Uv, Pyenv, Conda }
+
+/// A detected Python environment. `activate_env` is what a shell or run should set
+/// (`VIRTUAL_ENV` or `CONDA_PREFIX`, and `PATH` with `bin_dir` prepended). For a conda
+/// `environment.yml` whose environment folder was not found, `root_dir` and `bin_dir` are empty,
+/// `python` is `python3`, and only `CONDA_DEFAULT_ENV` is set.
+@derive(Eq, Show)
+pub struct RunPythonEnv {
+    pub kind: RunPythonKind
+    pub name: str
+    pub root_dir: str
+    pub bin_dir: str
+    pub python: str
+    pub activate_env: Vec<(str, str)> = []
+}
+
+/// `<root>/.brio/run.json`.
+pub fn run_config_path(root: str) -> str { std.path.join(root, ".brio/run.json") }
+
+/// The configurations in `<root>/.brio/run.json` (JSONC); none when the file does not exist.
+pub fn run_config_load(root: str) -> Vec<RunConfig> needs { std.sys.Fs } fails { RunConfigError } {
+    let path = run_config_path(root)
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(src) = text else { fail RunConfigError { message: "$path: cannot read" } }
+    run_config_parse(src) catch {
+        RunConfigError { message } => fail RunConfigError { message: "$path: $message" },
+    }
+}
+
+/// Parses a `run.json` document: `{"configurations": [{"name", "command", "args"?, "cwd"?,
+/// "env"?, "python"?, "dependsOn"?, "dependsOrder"?}]}`. `name` and `command` are required;
+/// `args` and `dependsOn` are arrays of strings (or a single string for `dependsOn`).
+pub fn run_config_parse(text: str) -> Vec<RunConfig> fails { RunConfigError } {
+    let src = settings_strip_jsonc(text)
+    run_config_parse_doc(src) catch {
+        RunConfigError { message } => fail RunConfigError { message },
+        bad => fail RunConfigError { message: bad.format_in(src) },
+    }
+}
+
+priv fn run_config_parse_doc(src: str) -> Vec<RunConfig> fails { std.json.Bad, RunConfigError } {
+    let out: Vec<RunConfig> = []
+    let root = std.json.Cursor.new(src)
+    let .Some(list) = root.opt_field("configurations")? else { return out }
+    let c = list
+    while c.next_elem()? is .Some(e) {
+        let name = e.str_or("name", "")?
+        let command = e.str_or("command", "")?
+        if name.is_empty() || command.is_empty() { fail RunConfigError { message: "each configuration needs a \"name\" and a \"command\"" } }
+        let args: Vec<str> = []
+        if e.opt_field("args")? is .Some(argc) {
+            if !(argc.kind()? is .Array) { fail RunConfigError { message: "configuration \"$name\": \"args\" must be an array of strings" } }
+            let ac = argc
+            while ac.next_elem()? is .Some(a) { args.push(a.as_str()?) }
+        }
+        let env: Vec<(str, str)> = []
+        if e.opt_field("env")? is .Some(envc) {
+            let ec = envc
+            while ec.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if key.is_empty() || key.contains("=") { fail RunConfigError { message: "configuration \"$name\": bad environment variable name \"$key\"" } }
+                env.push((key, f.value.as_str()?))
+            }
+        }
+        let depends_on: Vec<str> = []
+        if e.opt_field("dependsOn")? is .Some(depc) {
+            if depc.kind()? is .Str {
+                let dep = depc.as_str()?
+                if dep.is_empty() { fail RunConfigError { message: "configuration \"$name\": \"dependsOn\" entries cannot be empty" } }
+                depends_on.push(dep)
+            } else if depc.kind()? is .Array {
+                let dc = depc
+                while dc.next_elem()? is .Some(d) {
+                    let dep = d.as_str()?
+                    if dep.is_empty() { fail RunConfigError { message: "configuration \"$name\": \"dependsOn\" entries cannot be empty" } }
+                    depends_on.push(dep)
+                }
+            } else {
+                fail RunConfigError { message: "configuration \"$name\": \"dependsOn\" must be a string or array of strings" }
+            }
+        }
+        let raw_order = e.str_or("dependsOrder", "sequence")?
+        let depends_order = if raw_order.is_empty() { "sequence" } else { raw_order }
+        if depends_order != "sequence" && depends_order != "parallel" {
+            fail RunConfigError { message: "configuration \"$name\": \"dependsOrder\" must be \"sequence\" or \"parallel\"" }
+        }
+        out.push(RunConfig {
+            name,
+            command,
+            args,
+            cwd: e.str_or("cwd", "")?,
+            env,
+            python: e.bool_or("python", false)?,
+            depends_on,
+            depends_order,
+        })
+    }
+    out
+}
+
+/// `configs` as pretty-printed `run.json` text.
+pub fn run_config_format(configs: [RunConfig]) -> str {
+    let opts = std.json.PutStrOptions {}
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"configurations\":[")
+    for i in 0..configs.len() {
+        let c = configs[i]
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"name\":")
+        std.json.push_str_with(mut b, c.name, opts)
+        b.push_str(",\"command\":")
+        std.json.push_str_with(mut b, c.command, opts)
+        if !c.args.is_empty() {
+            b.push_str(",\"args\":[")
+            for k in 0..c.args.len() {
+                if k > 0 { b.push_byte(',') }
+                std.json.push_str_with(mut b, c.args[k], opts)
+            }
+            b.push_byte(']')
+        }
+        if !c.cwd.is_empty() {
+            b.push_str(",\"cwd\":")
+            std.json.push_str_with(mut b, c.cwd, opts)
+        }
+        if !c.env.is_empty() {
+            b.push_str(",\"env\":{")
+            for k in 0..c.env.len() {
+                if k > 0 { b.push_byte(',') }
+                std.json.push_str_with(mut b, c.env[k].0, opts)
+                b.push_byte(':')
+                std.json.push_str_with(mut b, c.env[k].1, opts)
+            }
+            b.push_byte('}')
+        }
+        b.push_str(if c.python { ",\"python\":true" } else { ",\"python\":false" })
+        if !c.depends_on.is_empty() {
+            b.push_str(",\"dependsOn\":[")
+            for k in 0..c.depends_on.len() {
+                if k > 0 { b.push_byte(',') }
+                std.json.push_str_with(mut b, c.depends_on[k], opts)
+            }
+            b.push_byte(']')
+        }
+        if !c.depends_on.is_empty() || (!c.depends_order.is_empty() && c.depends_order != "sequence") {
+            let order = if c.depends_order.is_empty() { "sequence" } else { c.depends_order.clone() }
+            b.push_str(",\"dependsOrder\":")
+            std.json.push_str_with(mut b, order, opts)
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    let raw = b.to_str() ?? "{\"configurations\":[]}"
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+/// Writes `configs` to `<root>/.brio/run.json` atomically, creating `.brio/`.
+pub fn run_config_save(root: str, configs: [RunConfig]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, ".brio"))?
+    std.sys.Fs.write_atomic(run_config_path(root), std.bytes.of_str(run_config_format(configs)).view_of())?
+}
+
+/// The full shell command line: `command`, then each of `args` shell-quoted.
+pub fn RunConfig.command_line(cfg: RunConfig) -> str {
+    let out: str = cfg.command.clone()
+    for a in cfg.args {
+        out.push(" ")
+        out.push(plugin_shell_quote(a))
+    }
+    out
+}
+
+/// `cfg` ready to run in `workspace`: `${workspace}` / `${workspaceFolder}` expanded (verbatim in
+/// `cwd`, `args` and env values; shell-quoted inside `command`, so a folder name with spaces or
+/// shell syntax stays one word), `args` folded into `command` (see `command_line`, leaving `args`
+/// empty), and an empty `cwd` replaced by `workspace`.
+pub fn RunConfig.resolve(cfg: RunConfig, workspace: str) -> RunConfig {
+    let vars = PluginVars { workspace: workspace.clone() }
+    let env: Vec<(str, str)> = []
+    for e in cfg.env { env.push((e.0.clone(), plugin_expand_vars(e.1, vars))) }
+    let cwd = if cfg.cwd.is_empty() { workspace.clone() } else { plugin_expand_vars(cfg.cwd, vars) }
+    let args: Vec<str> = []
+    for a in cfg.args { args.push(plugin_expand_vars(a, vars)) }
+    let expanded = RunConfig {
+        name: cfg.name.clone(),
+        command: plugin_expand_command(cfg.command, vars),
+        args,
+        cwd,
+        env,
+        python: cfg.python,
+        depends_on: cfg.depends_on.clone(),
+        depends_order: cfg.depends_order.clone(),
+    }
+    RunConfig {
+        name: cfg.name.clone(),
+        command: expanded.command_line(),
+        cwd: expanded.cwd.clone(),
+        env: expanded.env.clone(),
+        python: cfg.python,
+        depends_on: cfg.depends_on.clone(),
+        depends_order: cfg.depends_order.clone(),
+    }
+}
+
+/// Resolves `target_name` and all transitive `depends_on` configurations in topological execution
+/// order (dependencies before dependents, target last). Fails when `target_name` or any transitive
+/// dependency is missing, or when a dependency cycle exists.
+pub fn run_config_resolve_dag(configs: [RunConfig], target_name: str) -> Vec<RunConfig> fails { RunConfigError } {
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..configs.len() {
+        if !by_name.contains(configs[i].name) {
+            by_name.insert(configs[i].name.clone(), i)
+        }
+    }
+    let .Some(target_idx) = by_name.lookup(target_name) else {
+        fail RunConfigError { message: "unknown run configuration \"$target_name\"" }
+    }
+    let state: Vec<u8> = Vec.filled(configs.len(), 0)
+    let stack: Vec<str> = []
+    let out: Vec<RunConfig> = []
+    run_config_visit_dag(configs, by_name, target_idx, mut state, mut stack, mut out)?
+    out
+}
+
+priv fn run_config_visit_dag(
+    configs: [RunConfig],
+    by_name: Map<str, u64>,
+    idx: u64,
+    mut state: Vec<u8>,
+    mut stack: Vec<str>,
+    mut out: Vec<RunConfig>,
+) fails { RunConfigError } {
+    let st = state[idx]
+    if st == 2 { return }
+    if st == 1 {
+        let cycle: Vec<str> = []
+        let target = configs[idx].name.clone()
+        let started = false
+        for s in stack {
+            if !started && s == target { started = true }
+            if started { cycle.push(s.clone()) }
+        }
+        cycle.push(target)
+        fail RunConfigError { message: "dependency cycle: ${std.text.join(cycle, " -> ")}" }
+    }
+    state[idx] = 1
+    stack.push(configs[idx].name.clone())
+    for dep in configs[idx].depends_on {
+        let .Some(dep_idx) = by_name.lookup(dep) else {
+            fail RunConfigError { message: "configuration \"${configs[idx].name}\" depends on unknown configuration \"$dep\"" }
+        }
+        run_config_visit_dag(configs, by_name, dep_idx, mut state, mut stack, mut out)?
+    }
+    let _ = stack.pop() ?? ""
+    state[idx] = 2
+    out.push(configs[idx].clone())
+}
+
+/// Auto-detects runnable workspace commands in `root` from `package.blood`, `Cargo.toml`,
+/// `package.json` (`scripts`), `Makefile` (top-level `target:` rules), and `pyproject.toml`.
+pub fn run_config_detect_scripts(root: str) -> Vec<RunConfig> needs { std.sys.Fs } {
+    let out: Vec<RunConfig> = []
+    if run_exists(std.path.join(root, "package.blood")) {
+        out.push(RunConfig { name: "blood check", command: "blood check" })
+        out.push(RunConfig { name: "blood test", command: "blood test" })
+        out.push(RunConfig { name: "blood build", command: "blood build" })
+    }
+    if run_exists(std.path.join(root, "Cargo.toml")) {
+        out.push(RunConfig { name: "cargo build", command: "cargo build" })
+        out.push(RunConfig { name: "cargo test", command: "cargo test" })
+        out.push(RunConfig { name: "cargo run", command: "cargo run" })
+    }
+    let pkg_json = std.path.join(root, "package.json")
+    if run_exists(pkg_json) {
+        let text: Option<str> = try std.sys.Fs.read_text(pkg_json)
+        if text is .Some(src) {
+            let scripts: Vec<RunConfig> = run_detect_package_json_scripts(src) ?? []
+            for s in scripts { out.push(s.clone()) }
+        }
+    }
+    for mf in ["Makefile", "makefile", "GNUmakefile"] {
+        let mf_path = std.path.join(root, mf)
+        if !run_exists(mf_path) { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(mf_path)
+        if text is .Some(src) {
+            for t in run_detect_makefile_targets(src) { out.push(t.clone()) }
+        }
+        break
+    }
+    if run_exists(std.path.join(root, "pyproject.toml")) {
+        out.push(RunConfig { name: "pytest", command: "pytest", python: true })
+    }
+    out
+}
+
+priv fn run_detect_package_json_scripts(src: str) -> Vec<RunConfig> fails { std.json.Bad } {
+    let out: Vec<RunConfig> = []
+    let root = std.json.Cursor.new(src)
+    let .Some(sc) = root.opt_field("scripts")? else { return out }
+    if !(sc.kind()? is .Object) { return out }
+    let c = sc
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key.is_empty() { continue }
+        if !(f.value.kind()? is .Str) { continue }
+        out.push(RunConfig { name: "npm run $key", command: "npm run ${plugin_shell_quote(key)}" })
+    }
+    out
+}
+
+priv fn run_makefile_is_directive(line: str) -> bool {
+    for kw in ["export ", "unexport ", "include ", "-include ", "sinclude ", "override ", "define ", "ifdef ", "ifndef ", "ifeq ", "ifneq ", "vpath "] {
+        if line.starts_with(kw) { return true }
+    }
+    line == "else" || line == "endif" || line == "endef"
+}
+
+priv fn run_makefile_target_ok(target: str) -> bool {
+    !target.is_empty()
+        && !target.starts_with(".")
+        && !target.contains("%")
+        && !target.contains("$")
+        && !target.contains("(")
+        && !target.contains(")")
+        && !target.contains(";")
+        && !target.contains("=")
+}
+
+priv fn run_detect_makefile_targets(src: str) -> Vec<RunConfig> {
+    let out: Vec<RunConfig> = []
+    let seen: Set<str> = Set.new()
+    for raw_line in src.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line[..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() { continue }
+        let first = line.byte(0)
+        if first == ' ' || first == '\t' || first == '#' { continue }
+        if run_makefile_is_directive(line) { continue }
+        let .Ok(colon) = try line.find(":") else { continue }
+        if colon == 0 { continue }
+        if colon + 1 < line.len() && line.byte(colon + 1) == '=' { continue }
+        if colon + 2 < line.len() && line.byte(colon + 1) == ':' && line.byte(colon + 2) == '=' { continue }
+        let lhs = line[..colon].trim()
+        if lhs.is_empty() || lhs.contains("=") { continue }
+        for part in lhs.replace("\t", " ").split(" ") {
+            let target = part.trim()
+            if !run_makefile_target_ok(target) { continue }
+            if seen.contains(target) { continue }
+            seen.insert(target.clone())
+            out.push(RunConfig { name: "make $target", command: "make ${plugin_shell_quote(target)}" })
+        }
+    }
+    out
+}
+
+priv fn run_lang_for_ext(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    let id = match ext {
+        "py" | "pyw" => "python",
+        "sh" => "sh",
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "js" | "mjs" | "cjs" => "javascript",
+        "rb" => "ruby",
+        "pl" => "perl",
+        "lua" => "lua",
+        "php" => "php",
+        "r" | "R" => "r",
+        "go" => "go",
+        _ => "",
+    }
+    id.clone()
+}
+
+/// An ad-hoc configuration that runs the script at `path` (working directory: its folder).
+/// `lang_id` picks the interpreter (when empty, the file extension does): Python uses
+/// `python`'s interpreter and activation when given, else `python3`; shell scripts run under
+/// their shell (`shellscript`/`bash` -> `bash`, `sh`, `zsh`, `fish`); also JavaScript (`node`),
+/// Ruby, Perl, Lua, PHP, R (`Rscript`) and Go (`go run`). `None` for other languages.
+pub fn run_config_for_file(path: str, lang_id: str, python: Option<RunPythonEnv>) -> Option<RunConfig> {
+    let lang = if lang_id.is_empty() { run_lang_for_ext(path) } else { lang_id.clone() }
+    let q = plugin_shell_quote(path)
+    let name = "Run ${std.path.file_name(path) ?? path.clone()}"
+    let cwd = std.path.parent(path) ?? ""
+    if lang == "python" {
+        return match python {
+            .Some(env) => .Some(RunConfig { name, command: "${plugin_shell_quote(env.python)} $q", cwd, env: env.activate_env.clone(), python: true }),
+            .None => .Some(RunConfig { name, command: "python3 $q", cwd }),
+        }
+    }
+    let runner = match lang {
+        "shellscript" | "bash" => "bash",
+        "sh" => "sh",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "javascript" => "node",
+        "ruby" => "ruby",
+        "perl" => "perl",
+        "lua" => "lua",
+        "php" => "php",
+        "r" => "Rscript",
+        "go" => "go run",
+        _ => return .None,
+    }
+    .Some(RunConfig { name, command: "$runner $q", cwd })
+}
+
+priv fn run_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The interpreter inside an environment folder (`bin/python`, `bin/python3`, or Windows
+/// `Scripts/python.exe`) and its bin folder.
+priv fn run_env_python(root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    for cand in ["bin/python", "bin/python3", "Scripts/python.exe"] {
+        let p = std.path.join(root, cand)
+        if run_exists(p) { return .Some((std.path.parent(p) ?? root.clone(), p)) }
+    }
+    .None
+}
+
+priv fn run_path_with(bin_dir: str) -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
+    if path.is_empty() { bin_dir.clone() } else { "$bin_dir$sep$path" }
+}
+
+/// Whether a `.python-version` entry is a plain version or environment name (no path parts), so
+/// it cannot point outside the pyenv versions folder.
+priv fn run_pyenv_name_ok(v: str) -> bool {
+    !v.is_empty() && !v.starts_with(".") && !v.contains("/") && !v.contains("\\")
+}
+
+/// The pyenv versions folder for `version`: an exact match, else the newest installed
+/// `version.N...` (pyenv resolves a prefix such as `3.12` the same way).
+priv fn run_pyenv_version_dir(versions: str, version: str) -> Option<str> needs { std.sys.Fs } {
+    let exact = std.path.join(versions, version)
+    if run_exists(exact) { return .Some(exact) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(versions) ?? []
+    let best: Option<str> = .None
+    for e in entries {
+        if !e.name.starts_with("$version.") { continue }
+        let newer = match best {
+            .Some(b) => project_natural_cmp(e.name, b) == Ordering.Greater,
+            .None => true,
+        }
+        if newer { best = .Some(e.name.clone()) }
+    }
+    match best {
+        .Some(name) => .Some(std.path.join(versions, name)),
+        .None => .None,
+    }
+}
+
+priv fn run_first_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") { return t }
+    }
+    ""
+}
+
+/// The project's Python environment, checked in order: an in-project venv (`.venv/`, `venv/`,
+/// `env/`, `.env/`; reported as uv or Poetry when `uv.lock` / `poetry.lock` sits beside it),
+/// `.python-version` resolved under `$PYENV_ROOT` (default `~/.pyenv`), then a conda
+/// `environment.yml` / `environment.yaml`.
+pub fn run_detect_python_env(root: str) -> Option<RunPythonEnv> needs { std.sys.Fs, std.sys.Env } {
+    for dir in [".venv", "venv", "env", ".env"] {
+        let venv = std.path.join(root, dir)
+        if !run_exists(std.path.join(venv, "pyvenv.cfg")) { continue }
+        let .Some((bin_dir, python)) = run_env_python(venv) else { continue }
+        let kind: RunPythonKind = if run_exists(std.path.join(root, "uv.lock")) {
+            .Uv
+        } else if run_exists(std.path.join(root, "poetry.lock")) {
+            .Poetry
+        } else {
+            .Venv
+        }
+        let activate_env: Vec<(str, str)> = [("VIRTUAL_ENV", venv.clone()), ("PATH", run_path_with(bin_dir))]
+        return .Some(RunPythonEnv { kind, name: dir.clone(), root_dir: venv, bin_dir, python, activate_env })
+    }
+    let pv = std.path.join(root, ".python-version")
+    if run_exists(pv) {
+        let text: Option<str> = try std.sys.Fs.read_text(pv)
+        let version = run_first_line(text ?? "")
+        let pyenv = std.sys.Env.var("PYENV_ROOT") ?? ""
+        if pyenv.is_empty() {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.is_empty() { pyenv = std.path.join(home, ".pyenv") }
+        }
+        if run_pyenv_name_ok(version) && !pyenv.is_empty() {
+            if run_pyenv_version_dir(std.path.join(pyenv, "versions"), version) is .Some(vroot) {
+                if run_env_python(vroot) is .Some((bin_dir, python)) {
+                    let name = std.path.file_name(vroot) ?? version.clone()
+                    let activate_env: Vec<(str, str)> = [("PYENV_VERSION", name.clone()), ("PATH", run_path_with(bin_dir))]
+                    return .Some(RunPythonEnv { kind: .Pyenv, name, root_dir: vroot, bin_dir, python, activate_env })
+                }
+            }
+        }
+    }
+    for f in ["environment.yml", "environment.yaml"] {
+        let p = std.path.join(root, f)
+        if !run_exists(p) { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(p)
+        let name = run_conda_name(text ?? "")
+        if name.is_empty() { continue }
+        return .Some(run_conda_env(name))
+    }
+    .None
+}
+
+/// The `name:` of a conda environment file (top-level key), or `""`.
+priv fn run_conda_name(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("name:") {
+            let v = line[5..].trim()
+            // An inline YAML comment needs a space before `#`.
+            let cut = v.find(" #") ?? v.len()
+            return v[..cut].trim().trim_matches("\"'")
+        }
+    }
+    ""
+}
+
+priv fn run_conda_env(name: str) -> RunPythonEnv needs { std.sys.Fs, std.sys.Env } {
+    let bases: Vec<str> = []
+    let exe = std.sys.Env.var("CONDA_EXE") ?? ""
+    if !exe.is_empty() {
+        if std.path.parent_view(exe) is .Some(bin) {
+            if std.path.parent_view(bin) is .Some(base) { bases.push(base.to_owned()) }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        for d in ["miniconda3", "anaconda3", "miniforge3", "mambaforge", ".conda"] { bases.push(std.path.join(home, d)) }
+    }
+    for base in bases {
+        let root = std.path.join(base, "envs/$name")
+        if run_env_python(root) is .Some((bin_dir, python)) {
+            let activate_env: Vec<(str, str)> = [("CONDA_PREFIX", root.clone()), ("CONDA_DEFAULT_ENV", name.clone()), ("PATH", run_path_with(bin_dir))]
+            return RunPythonEnv { kind: .Conda, name: name.clone(), root_dir: root, bin_dir, python, activate_env }
+        }
+    }
+    RunPythonEnv {
+        kind: .Conda, name: name.clone(), root_dir: "", bin_dir: "", python: "python3",
+        activate_env: [("CONDA_DEFAULT_ENV", name.clone())],
+    }
+}

@@ -1,0 +1,1103 @@
+/// The settings page: a modal card with a searchable page list (General, Appearance, Editor,
+/// Files, Modules, ...) whose controls write the user `settings.json` immediately
+/// (`settings_write_user`, then `app_reload_settings`). Rows come from the `SETTINGS_ROWS`
+/// table; values, choices and steps are pure functions of `Settings`, so they are testable
+/// without a window. The first-launch setup (`start_ui.blood`) reuses these rows and controls.
+namespace brio
+
+/// A page of the settings card, in nav order (`SETTINGS_PAGES`).
+@derive(Copy, Eq, Show)
+pub enum SettingsPage { General, Appearance, Editor, Files, Modules, LanguageServers, Formatting, Terminal, Keys, About }
+
+pub const SETTINGS_PAGES: [SettingsPage; 10] = [.General, .Appearance, .Editor, .Files, .Modules, .LanguageServers, .Formatting, .Terminal, .Keys, .About]
+
+/// One editable thing on a settings row.
+@derive(Copy, Eq, Show)
+pub enum SettingsKey {
+    Locale
+    Setup
+    Appearance
+    Theme
+    UiFontSize
+    UiFontFamily
+    EditorFontSize
+    EditorFontFamily
+    TabSize
+    InsertSpaces
+    WordWrap
+    RenderWhitespace
+    Minimap
+    StickyScroll
+    BracketColor
+    RelativeLines
+    VimMode
+    KeymapPreset
+    AutoSave
+    AutoSaveDelay
+    HotExit
+    FilesExclude
+    ModuleGit
+    ModuleTerminal
+    ModuleLsp
+    ModulePlugins
+    InlayHints
+    LspRestart
+    LspServers
+    FormatOnSave
+    Formatters
+    TerminalTheme
+    TerminalFontSize
+    TerminalShell
+    UpdateUrl
+}
+
+/// The control on the right of a row.
+@derive(Copy, Eq, Show)
+pub enum SettingsControl {
+    Switch
+    /// A segmented control over `settings_choices`.
+    Segments
+    /// The current value and a menu of `settings_choices` (or themes).
+    Menu
+    /// `-` value `+`.
+    Stepper
+    /// A text field, written on Enter or when it loses focus.
+    Text
+    /// A value and a button (`settings_action_label`).
+    Action
+}
+
+/// One row of a settings page; `json_key` is the user `settings.json` key it writes (empty for
+/// actions and session-only switches).
+pub struct SettingsRow {
+    pub key: SettingsKey
+    pub page: SettingsPage
+    pub group: str
+    pub label: str
+    pub desc: str
+    pub control: SettingsControl
+    pub json_key: str
+}
+
+/// A labeled raw JSON value of a segmented control or menu.
+pub struct SettingsChoice {
+    pub key: SettingsKey
+    pub label: str
+    pub json: str
+}
+
+/// Every settings row, grouped by page and group in display order.
+pub const SETTINGS_ROWS: [SettingsRow; 35] = [
+    SettingsRow { key: .Locale, page: .General, group: "Language", label: "Language", desc: "Interface language (English, Simplified Chinese, Traditional Chinese).", control: .Menu, json_key: "locale" },
+    SettingsRow { key: .KeymapPreset, page: .General, group: "Keyboard", label: "Keymap preset", desc: "IntelliJ IDEA, VS Code, or Eclipse shortcut bindings.", control: .Segments, json_key: "keymap.preset" },
+    SettingsRow { key: .Setup, page: .General, group: "Setup", label: "First-launch setup", desc: "Pick appearance, theme and modules again on the start page.", control: .Action, json_key: "" },
+    SettingsRow { key: .UpdateUrl, page: .General, group: "Updates", label: "Update manifest URL", desc: "Override the default release manifest URL (https only).", control: .Text, json_key: "update.url" },
+    SettingsRow { key: .Appearance, page: .Appearance, group: "Theme", label: "Appearance", desc: "Auto is dark on Linux for now.", control: .Segments, json_key: "workbench.appearance" },
+    SettingsRow { key: .Theme, page: .Appearance, group: "Theme", label: "Color theme", desc: "16 built-in themes plus custom JSON themes.", control: .Menu, json_key: "workbench.colorTheme" },
+    SettingsRow { key: .UiFontSize, page: .Appearance, group: "Interface", label: "Interface font size", desc: "", control: .Stepper, json_key: "workbench.fontSize" },
+    SettingsRow { key: .UiFontFamily, page: .Appearance, group: "Interface", label: "Interface font family", desc: "Applies after a restart.", control: .Text, json_key: "workbench.fontFamily" },
+    SettingsRow { key: .EditorFontSize, page: .Editor, group: "Font", label: "Font size", desc: "", control: .Stepper, json_key: "editor.fontSize" },
+    SettingsRow { key: .EditorFontFamily, page: .Editor, group: "Font", label: "Font family", desc: "Applies after a restart.", control: .Text, json_key: "editor.fontFamily" },
+    SettingsRow { key: .TabSize, page: .Editor, group: "Indentation", label: "Tab size", desc: "", control: .Menu, json_key: "editor.tabSize" },
+    SettingsRow { key: .InsertSpaces, page: .Editor, group: "Indentation", label: "Insert spaces", desc: "Tab inserts spaces instead of a tab character.", control: .Switch, json_key: "editor.insertSpaces" },
+    SettingsRow { key: .WordWrap, page: .Editor, group: "Display", label: "Word wrap", desc: "Wrap long lines at the edge of the editor.", control: .Switch, json_key: "editor.wordWrap" },
+    SettingsRow { key: .RenderWhitespace, page: .Editor, group: "Display", label: "Render whitespace", desc: "", control: .Menu, json_key: "editor.renderWhitespace" },
+    SettingsRow { key: .Minimap, page: .Editor, group: "Display", label: "Minimap", desc: "Show a scaled overview of the file on the right.", control: .Switch, json_key: "editor.minimap" },
+    SettingsRow { key: .StickyScroll, page: .Editor, group: "Display", label: "Sticky scroll", desc: "Pin enclosing scopes and headings at the top.", control: .Switch, json_key: "editor.stickyScroll" },
+    SettingsRow { key: .BracketColor, page: .Editor, group: "Display", label: "Rainbow brackets", desc: "Colorize nested bracket pairs by depth.", control: .Switch, json_key: "editor.bracketPairColorization" },
+    SettingsRow { key: .RelativeLines, page: .Editor, group: "Display", label: "Relative line numbers", desc: "Show line distance from the active cursor.", control: .Switch, json_key: "editor.relativeLineNumbers" },
+    SettingsRow { key: .VimMode, page: .Editor, group: "Editing", label: "Vim mode", desc: "Modal Normal, Insert, Visual and Ex command editing.", control: .Switch, json_key: "editor.vimMode" },
+    SettingsRow { key: .AutoSave, page: .Files, group: "Saving", label: "Auto save", desc: "", control: .Segments, json_key: "files.autoSave" },
+    SettingsRow { key: .AutoSaveDelay, page: .Files, group: "Saving", label: "Auto save delay", desc: "Time after the last edit, with After Delay.", control: .Stepper, json_key: "files.autoSaveDelay" },
+    SettingsRow { key: .HotExit, page: .Files, group: "Saving", label: "Hot exit backups", desc: "Preserve unsaved buffers across restarts.", control: .Switch, json_key: "files.hotExit" },
+    SettingsRow { key: .FilesExclude, page: .Files, group: "Excluded files", label: "Excluded files", desc: "Hidden from the explorer, quick open and search.", control: .Action, json_key: "files.exclude" },
+    SettingsRow { key: .ModuleGit, page: .Modules, group: "Modules", label: "Git", desc: "Source control, gutter marks, blame and diffs.", control: .Switch, json_key: "modules.git" },
+    SettingsRow { key: .ModuleTerminal, page: .Modules, group: "Modules", label: "Terminal", desc: "Integrated terminal and run configurations.", control: .Switch, json_key: "modules.terminal" },
+    SettingsRow { key: .ModuleLsp, page: .Modules, group: "Modules", label: "Language servers", desc: "Completion, hover, diagnostics and rename.", control: .Switch, json_key: "modules.lsp" },
+    SettingsRow { key: .ModulePlugins, page: .Modules, group: "Modules", label: "Plugins", desc: "Commands, themes and languages from plugins.", control: .Switch, json_key: "modules.plugins" },
+    SettingsRow { key: .InlayHints, page: .LanguageServers, group: "Language servers", label: "Inlay hints", desc: "Type and parameter hints, for this session.", control: .Switch, json_key: "" },
+    SettingsRow { key: .LspRestart, page: .LanguageServers, group: "Language servers", label: "Restart language servers", desc: "Stop the running servers and start them again.", control: .Action, json_key: "" },
+    SettingsRow { key: .LspServers, page: .LanguageServers, group: "Language servers", label: "Custom servers", desc: "brio.languageServers in settings.json.", control: .Action, json_key: "brio.languageServers" },
+    SettingsRow { key: .FormatOnSave, page: .Formatting, group: "Formatting", label: "Format on save", desc: "Run the file's formatter when saving.", control: .Switch, json_key: "editor.formatOnSave" },
+    SettingsRow { key: .Formatters, page: .Formatting, group: "Formatting", label: "Custom formatters", desc: "brio.formatters in settings.json.", control: .Action, json_key: "brio.formatters" },
+    SettingsRow { key: .TerminalTheme, page: .Terminal, group: "Terminal", label: "Color theme", desc: "Follow uses the editor theme.", control: .Segments, json_key: "terminal.integrated.theme" },
+    SettingsRow { key: .TerminalFontSize, page: .Terminal, group: "Terminal", label: "Font size", desc: "", control: .Stepper, json_key: "terminal.integrated.fontSize" },
+    SettingsRow { key: .TerminalShell, page: .Terminal, group: "Terminal", label: "Shell", desc: "Program started in new terminals.", control: .Text, json_key: "terminal.integrated.shell" },
+]
+
+/// Fixed choices of segmented controls and menus (themes come from `settings_theme_choices`).
+pub const SETTINGS_CHOICES: [SettingsChoice; 23] = [
+    SettingsChoice { key: .Locale, label: "English", json: "\"en\"" },
+    SettingsChoice { key: .Locale, label: "简体中文", json: "\"zh-CN\"" },
+    SettingsChoice { key: .Locale, label: "繁體中文", json: "\"zh-TW\"" },
+    SettingsChoice { key: .KeymapPreset, label: "IDEA", json: "\"idea\"" },
+    SettingsChoice { key: .KeymapPreset, label: "VS Code", json: "\"vscode\"" },
+    SettingsChoice { key: .KeymapPreset, label: "Eclipse", json: "\"eclipse\"" },
+    SettingsChoice { key: .Appearance, label: "Auto", json: "\"auto\"" },
+    SettingsChoice { key: .Appearance, label: "Light", json: "\"light\"" },
+    SettingsChoice { key: .Appearance, label: "Dark", json: "\"dark\"" },
+    SettingsChoice { key: .TabSize, label: "2", json: "2" },
+    SettingsChoice { key: .TabSize, label: "4", json: "4" },
+    SettingsChoice { key: .TabSize, label: "8", json: "8" },
+    SettingsChoice { key: .RenderWhitespace, label: "None", json: "\"none\"" },
+    SettingsChoice { key: .RenderWhitespace, label: "Boundary", json: "\"boundary\"" },
+    SettingsChoice { key: .RenderWhitespace, label: "Selection", json: "\"selection\"" },
+    SettingsChoice { key: .RenderWhitespace, label: "Trailing", json: "\"trailing\"" },
+    SettingsChoice { key: .RenderWhitespace, label: "All", json: "\"all\"" },
+    SettingsChoice { key: .AutoSave, label: "Off", json: "\"off\"" },
+    SettingsChoice { key: .AutoSave, label: "After Delay", json: "\"afterDelay\"" },
+    SettingsChoice { key: .AutoSave, label: "On Focus Change", json: "\"onFocusChange\"" },
+    SettingsChoice { key: .TerminalTheme, label: "Follow", json: "\"follow\"" },
+    SettingsChoice { key: .TerminalTheme, label: "Dark", json: "\"dark\"" },
+    SettingsChoice { key: .TerminalTheme, label: "Light", json: "\"light\"" },
+]
+
+/// Settings page state.
+pub struct SettingsUi {
+    pub open: bool = false
+    pub page: SettingsPage = .General
+    /// Filters rows across every page by label and description.
+    pub query: str = ""
+    /// Filters the keyboard shortcuts page.
+    pub keys_query: str = ""
+    /// Text fields being edited and not yet written.
+    pub drafts: Vec<(SettingsKey, str)> = []
+    /// Whether the project folder is trusted (read on open and after a trust change).
+    pub trusted: bool = false
+    /// The user `settings.json` path (read on open; empty without a config folder).
+    pub user_path: str = ""
+}
+
+pub enum SettingsMsg {
+    Close
+    Page(SettingsPage)
+    Query(str)
+    KeysQuery(str)
+    /// Flips a switch row.
+    Toggle(SettingsKey)
+    /// Writes the raw JSON `value` for `key` (a segment or a menu pick).
+    Choose { key: SettingsKey, value: str }
+    Step { key: SettingsKey, delta: i64 }
+    /// A text field changed (kept as a draft until `Commit`).
+    Text { key: SettingsKey, value: str }
+    /// Writes every draft.
+    Commit
+    /// Opens the menu of a `.Menu` row at window point `(x, y)`.
+    Menu { key: SettingsKey, x: f32, y: f32 }
+    /// The button of an `.Action` row.
+    Action(SettingsKey)
+    /// Opens the user `settings.json` (creating it) in an editor tab.
+    OpenUserFile
+    /// Trusts (or stops trusting) the project folder.
+    Trust(bool)
+    /// Closes the page and runs `Command`.
+    Run(Command)
+}
+
+priv const SETTINGS_W: f32 = 820.0
+priv const SETTINGS_H: f32 = 580.0
+priv const SETTINGS_NAV_W: f32 = 200.0
+/// Width of the workbench context menu (anchors menus to the right edge of their control).
+priv const SETTINGS_MENU_W: f32 = 232.0
+
+// ---- pure helpers -----------------------------------------------------------------------------
+
+/// The nav and header title of `p`.
+pub fn SettingsPage.title(p: SettingsPage) -> str {
+    match p {
+        .General => "General"
+        .Appearance => "Appearance"
+        .Editor => "Editor"
+        .Files => "Files"
+        .Modules => "Modules"
+        .LanguageServers => "Language Servers"
+        .Formatting => "Formatting"
+        .Terminal => "Terminal"
+        .Keys => "Keyboard Shortcuts"
+        .About => "About"
+    }
+}
+
+/// The nav icon of `p`.
+pub fn SettingsPage.icon(p: SettingsPage) -> Icon {
+    match p {
+        .General => .Settings
+        .Appearance => .ColorPalette
+        .Editor => .Edit
+        .Files => .Files
+        .Modules => .Cube
+        .LanguageServers => .Server
+        .Formatting => .List
+        .Terminal => .Terminal
+        .Keys => .Keyboard
+        .About => .Info
+    }
+}
+
+/// Index of `p` in `SETTINGS_PAGES`.
+pub fn SettingsPage.index(p: SettingsPage) -> u64 {
+    for i in 0..SETTINGS_PAGES.len() {
+        if SETTINGS_PAGES[i] == p { return i }
+    }
+    0
+}
+
+/// Index of `key`'s row in `SETTINGS_ROWS`.
+pub fn settings_row_of(key: SettingsKey) -> Option<u64> {
+    for i in 0..SETTINGS_ROWS.len() {
+        if SETTINGS_ROWS[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Rows of page `p`, in order.
+pub fn settings_page_rows(p: SettingsPage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..SETTINGS_ROWS.len() {
+        if SETTINGS_ROWS[i].page == p { out.push(i) }
+    }
+    out
+}
+
+/// Rows whose label or description contains `query` (ignoring case); every row for a blank query.
+pub fn settings_rows_matching(query: str) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<u64> = []
+    for i in 0..SETTINGS_ROWS.len() {
+        let r = SETTINGS_ROWS[i]
+        if q.is_empty() || std.text.lower(r.label).contains(q) || std.text.lower(r.desc).contains(q) { out.push(i) }
+    }
+    out
+}
+
+/// `COMMANDS` indexes whose title or chord text contains `query` (ignoring case).
+pub fn settings_keys_matching(query: str) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<u64> = []
+    for i in 0..COMMANDS.len() {
+        let s = COMMANDS[i]
+        if q.is_empty() || std.text.lower(s.title).contains(q) || std.text.lower(command_chord_text(s)).contains(q) { out.push(i) }
+    }
+    out
+}
+
+/// Whether brio acts on `key` yet (every remaining setting is applied).
+priv fn settings_key_applied(_key: SettingsKey) -> bool { true }
+
+/// Whether the row's control can be used (every remaining setting is enabled).
+priv fn settings_key_enabled(_key: SettingsKey) -> bool { true }
+
+/// The fixed `(label, raw JSON)` choices of `key`.
+pub fn settings_choices(key: SettingsKey) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for c in SETTINGS_CHOICES {
+        if c.key == key { out.push((c.label.clone(), c.json.clone())) }
+    }
+    out
+}
+
+/// The current value of a switch row (`InlayHints` is session state, see `settings_ui_switch_on`).
+pub fn settings_bool(s: Settings, key: SettingsKey) -> bool {
+    match key {
+        .InsertSpaces => s.insert_spaces
+        .WordWrap => s.word_wrap
+        .Minimap => s.minimap
+        .StickyScroll => s.sticky_scroll
+        .BracketColor => s.bracket_pair_colorization
+        .RelativeLines => s.relative_line_numbers
+        .VimMode => s.vim_mode
+        .HotExit => s.hot_exit
+        .FormatOnSave => s.format_on_save
+        .ModuleGit => s.git_enabled
+        .ModuleTerminal => s.terminal_enabled
+        .ModuleLsp => s.lsp_enabled
+        .ModulePlugins => s.plugins_enabled
+        _ => false
+    }
+}
+
+/// Whether the UI is dark under `s` (Linux exposes no system appearance: Auto is dark, as in
+/// `app_apply_theme_setting`).
+pub fn settings_dark(s: Settings) -> bool { s.wants_dark(app_system_dark()) }
+
+/// The current raw JSON value of a segmented or menu row.
+pub fn settings_choice_json(s: Settings, key: SettingsKey) -> str {
+    match key {
+        .Locale => std.json.encode(s.locale)
+        .KeymapPreset => std.json.encode(keymap_preset_name(keymap_preset_from_str(s.keymap_preset)))
+        .Appearance => match s.appearance {
+            .Auto => "\"auto\""
+            .Light => "\"light\""
+            .Dark => "\"dark\""
+        }
+        .Theme => std.json.encode(s.theme_name(settings_dark(s)))
+        .TabSize => "${s.tab_size}"
+        .RenderWhitespace => match s.render_whitespace {
+            .Off => "\"none\""
+            .Boundary => "\"boundary\""
+            .Selection => "\"selection\""
+            .Trailing => "\"trailing\""
+            .All => "\"all\""
+        }
+        .AutoSave => match s.auto_save {
+            .Off => "\"off\""
+            .AfterDelay => "\"afterDelay\""
+            .OnFocusChange => "\"onFocusChange\""
+            .OnWindowChange => "\"onWindowChange\""
+        }
+        .TerminalTheme => match s.terminal_theme {
+            .Follow => "\"follow\""
+            .Dark => "\"dark\""
+            .Light => "\"light\""
+        }
+        _ => ""
+    }
+}
+
+/// A theme's display name: the built-ins read `Dark` / `Light`, custom themes keep theirs.
+pub fn settings_theme_label(name: str) -> str {
+    if name == "dark" || name == "Dark" { return "Dark" }
+    if name == "light" || name == "Light" { return "Light" }
+    name.clone()
+}
+
+/// Whether theme `name` is dark: the built-ins, then the loaded `themes`; `None` when unknown.
+pub fn settings_theme_dark(themes: [ThemeFile], name: str) -> Option<bool> {
+    if name == "dark" || name == "Dark" { return .Some(true) }
+    if name == "light" || name == "Light" { return .Some(false) }
+    for t in themes {
+        if t.name == name { return .Some(t.theme.dark) }
+    }
+    .None
+}
+
+/// `(label, name)` of the themes for a `dark` (or light) UI: the built-in one, then loaded themes.
+pub fn settings_theme_choices(themes: [ThemeFile], dark: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [if dark { ("Dark", "dark") } else { ("Light", "light") }]
+    for t in themes {
+        if t.theme.dark == dark && !(out.any { c => c.1 == t.name }) { out.push((t.name.clone(), t.name.clone())) }
+    }
+    out
+}
+
+/// The `(key, raw JSON)` writes that pick theme `name`: it becomes the theme of its own
+/// brightness (`workbench.darkTheme` / `workbench.lightTheme`), and the appearance follows when
+/// it shows the other brightness now. A theme of unknown brightness counts as the current one.
+pub fn settings_theme_writes(s: Settings, themes: [ThemeFile], name: str) -> Vec<(str, str)> {
+    let now_dark = settings_dark(s)
+    let dark = settings_theme_dark(themes, name) ?? now_dark
+    let out: Vec<(str, str)> = [(if dark { "workbench.darkTheme" } else { "workbench.lightTheme" }, std.json.encode(name))]
+    if dark != now_dark { out.push(("workbench.appearance", if dark { "\"dark\"" } else { "\"light\"" })) }
+    out
+}
+
+/// `SettingsAppearance` named by raw JSON `json` (unknown reads as Auto, as the loader does).
+pub fn settings_appearance_of(json: str) -> SettingsAppearance {
+    if json == "\"light\"" { return .Light }
+    if json == "\"dark\"" { return .Dark }
+    .Auto
+}
+
+/// The `(key, raw JSON)` writes that switch `s` to appearance `a`. When the theme the new
+/// appearance would pick has the other brightness (the default `"dark"` color theme under
+/// Light), the appearance's own theme key is pointed at the matching built-in, so the switch
+/// is visible.
+pub fn settings_appearance_writes(s: Settings, themes: [ThemeFile], a: SettingsAppearance) -> Vec<(str, str)> {
+    let json = match a {
+        .Auto => "\"auto\""
+        .Light => "\"light\""
+        .Dark => "\"dark\""
+    }
+    let out: Vec<(str, str)> = [("workbench.appearance", json)]
+    let next = s.clone()
+    next.appearance = a
+    let dark = settings_dark(next)
+    let name = next.theme_name(dark)
+    if (settings_theme_dark(themes, name) ?? dark) != dark {
+        out.push(if dark { ("workbench.darkTheme", "\"dark\"") } else { ("workbench.lightTheme", "\"light\"") })
+    }
+    out
+}
+
+/// The value text shown by menu, stepper and action rows.
+pub fn settings_value_label(s: Settings, key: SettingsKey) -> str {
+    let json = settings_choice_json(s, key)
+    for c in SETTINGS_CHOICES {
+        if c.key == key && c.json == json { return c.label.clone() }
+    }
+    match key {
+        .Locale => s.locale.clone()
+        .Theme => settings_theme_label(s.theme_name(settings_dark(s)))
+        .TabSize => "${s.tab_size}"
+        .UiFontSize => "${settings_round(s.ui_font_size)}"
+        .EditorFontSize => "${settings_round(s.editor_font_size)}"
+        .TerminalFontSize => "${settings_round(s.terminal_font_size)}"
+        .AutoSaveDelay => "${s.auto_save_delay_ms} ms"
+        .FilesExclude => settings_count_label(settings_enabled_globs(s.files_exclude), "pattern", "patterns")
+        .LspServers => settings_count_label(s.language_servers.len(), "configured", "configured")
+        .Formatters => settings_count_label(s.formatters.len(), "configured", "configured")
+        _ => ""
+    }
+}
+
+priv fn settings_round(x: f32) -> i64 { x.round().to_i64() }
+
+priv fn settings_enabled_globs(globs: [(str, bool)]) -> u64 {
+    let n: u64 = 0
+    for g in globs {
+        if g.1 { n += 1 }
+    }
+    n
+}
+
+priv fn settings_count_label(n: u64, one: str, many: str) -> str {
+    if n == 0 { return "None" }
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+/// The raw JSON after stepping a stepper row by `delta` (clamped); `None` when it does not move.
+pub fn settings_step(s: Settings, key: SettingsKey, delta: i64) -> Option<str> {
+    let (cur, step, lo, hi): (i64, i64, i64, i64) = match key {
+        .UiFontSize => (settings_round(s.ui_font_size), 1, 10, 20)
+        .EditorFontSize => (settings_round(s.editor_font_size), 1, 8, 32)
+        .TerminalFontSize => (settings_round(s.terminal_font_size), 1, 8, 32)
+        .AutoSaveDelay => (s.auto_save_delay_ms.to_i64(), 250, 250, 10000)
+        _ => return .None
+    }
+    let next = std.num.clamp(cur + delta * step, lo, hi)
+    if next == cur { .None } else { .Some("$next") }
+}
+
+/// The saved value of a text row.
+pub fn settings_text_value(s: Settings, key: SettingsKey) -> str {
+    match key {
+        .UiFontFamily => s.ui_font_family.clone()
+        .EditorFontFamily => s.editor_font_family.clone()
+        .TerminalShell => s.terminal_shell.clone()
+        .UpdateUrl => s.update_url.clone()
+        _ => ""
+    }
+}
+
+/// The button text of an action row.
+pub fn settings_action_label(key: SettingsKey) -> str {
+    match key {
+        .Setup => "Run Setup"
+        .LspRestart => "Restart"
+        _ => "Edit"
+    }
+}
+
+/// The draft of text row `key`, if it is being edited.
+pub fn SettingsUi.draft(u: SettingsUi, key: SettingsKey) -> Option<str> {
+    for d in u.drafts {
+        if d.0 == key { return .Some(d.1.clone()) }
+    }
+    .None
+}
+
+// ---- state ------------------------------------------------------------------------------------
+
+/// The id of the search field (focused when the page opens).
+pub fn settings_ui_search_id() -> ui.Id { ui.key("root").child("settings_layer").child("pos").child("card").child("nav").child("q") }
+
+/// Opens the settings page.
+pub fn settings_ui_open(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    app.settings_ui.open = true
+    app.settings_ui.trusted = trust_is_trusted(app.root)
+    app.settings_ui.user_path = settings_user_path() ?? ""
+    cmds.focus(settings_ui_search_id())
+}
+
+pub fn settings_ui_on(mut app: App, move m: SettingsMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match move m {
+        .Close => {
+            settings_ui_commit(mut app)
+            app.settings_ui.open = false
+            app.settings_ui.query = ""
+            app.menu = .None
+        }
+        .Page(p) => {
+            settings_ui_commit(mut app)
+            app.settings_ui.page = p
+            app.settings_ui.query = ""
+        }
+        .Query(q) => app.settings_ui.query = q
+        .KeysQuery(q) => app.settings_ui.keys_query = q
+        .Toggle(key) => settings_ui_toggle(mut app, key, mut cmds)
+        .Choose { key, value } => settings_ui_choose(mut app, key, value)
+        .Step { key, delta } => {
+            let .Some(row) = settings_row_of(key) else { return }
+            if settings_step(app.settings, key, delta) is .Some(json) { let _ = settings_ui_write(mut app, [(SETTINGS_ROWS[row].json_key.clone(), json)]) }
+        }
+        .Text { key, value } => {
+            app.settings_ui.drafts.retain { d => d.0 != key }
+            app.settings_ui.drafts.push((key, value))
+        }
+        .Commit => settings_ui_commit(mut app)
+        .Menu { key, x, y } => settings_ui_menu(mut app, key, x, y)
+        .Action(key) => settings_ui_action(mut app, key, mut cmds)
+        .OpenUserFile => settings_ui_open_user_file(mut app)
+        .Trust(grant) => {
+            wb_trust(mut app, grant)
+            app.settings_ui.trusted = trust_is_trusted(app.root)
+        }
+        .Run(c) => {
+            settings_ui_on(mut app, .Close, mut cmds)
+            cmds.send(Msg.Run(c))
+        }
+    }
+}
+
+/// Writes `(key, raw JSON)` pairs to the user settings, then reloads them. A failure shows an
+/// error notification and stops (earlier pairs stay written); returns whether all were written.
+priv fn settings_ui_write(mut app: App, writes: [(str, str)]) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ok = for w in writes {
+        let failed = (try settings_write_user(w.0, w.1)).err()
+        if failed is .Some(e) {
+            app.notify(.Error, "Cannot save settings: ${e.message}")
+            break false
+        }
+    } else {
+        true
+    }
+    // The reload's "Settings reloaded" flash is noise here: the control shows the change.
+    let status = app.status.clone()
+    let status_ns = app.status_ns
+    app_reload_settings(mut app)
+    app.status = status
+    app.status_ns = status_ns
+    ok
+}
+
+priv fn settings_ui_toggle(mut app: App, key: SettingsKey, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if key == SettingsKey.InlayHints {
+        cmds.send(Msg.Run(.ToggleInlayHints))
+        return
+    }
+    let .Some(row) = settings_row_of(key) else { return }
+    let on = !settings_bool(app.settings, key)
+    if !settings_ui_write(mut app, [(SETTINGS_ROWS[row].json_key.clone(), if on { "true" } else { "false" })]) { return }
+    if key == SettingsKey.ModuleGit && on && app.git.repos.is_empty() { git_ui_open(mut app) }
+}
+
+priv fn settings_ui_choose(mut app: App, key: SettingsKey, value: str) needs { std.sys.Fs, std.sys.Env } {
+    match key {
+        .Appearance => {
+            let writes = settings_appearance_writes(app.settings, app.themes, settings_appearance_of(value))
+            if settings_ui_write(mut app, writes) { app_apply_theme_setting(mut app) }
+        }
+        .Theme => {
+            let name = (try std.json.Cursor.new(value).as_str()).ok() ?? ""
+            if name.is_empty() { return }
+            let writes = settings_theme_writes(app.settings, app.themes, name)
+            if settings_ui_write(mut app, writes) { app_apply_theme_setting(mut app) }
+        }
+        _ => {
+            let .Some(row) = settings_row_of(key) else { return }
+            let _ = settings_ui_write(mut app, [(SETTINGS_ROWS[row].json_key.clone(), value.clone())])
+        }
+    }
+}
+
+/// Writes every text draft that differs from its saved value.
+priv fn settings_ui_commit(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    let drafts = std.mem.take(mut app.settings_ui.drafts)
+    let writes: Vec<(str, str)> = []
+    for d in drafts {
+        let text = d.1.trim()
+        if text == settings_text_value(app.settings, d.0) { continue }
+        let .Some(row) = settings_row_of(d.0) else { continue }
+        writes.push((SETTINGS_ROWS[row].json_key.clone(), std.json.encode(text)))
+    }
+    if writes.len() > 0 { let _ = settings_ui_write(mut app, writes) }
+}
+
+priv fn settings_ui_menu(mut app: App, key: SettingsKey, x: f32, y: f32) {
+    let current = settings_choice_json(app.settings, key)
+    let items: Vec<MenuItem> = []
+    if key == SettingsKey.Theme {
+        // Themes of the current brightness first, then the others below a separator.
+        let dark = settings_dark(app.settings)
+        for side in [dark, !dark] {
+            if side != dark { items.push(MenuItem {}) }
+            for c in settings_theme_choices(app.themes, side) {
+                let json = std.json.encode(c.1)
+                let icon: Option<Icon> = if json == current { .Some(Icon.Check) } else { .None }
+                items.push(MenuItem { label: c.0.clone(), icon, msg: .Some(Msg.Settings(.Choose { key, value: json })) })
+            }
+        }
+    } else {
+        for c in settings_choices(key) {
+            let icon: Option<Icon> = if c.1 == current { .Some(Icon.Check) } else { .None }
+            items.push(MenuItem { label: c.0.clone(), icon, msg: .Some(Msg.Settings(.Choose { key, value: c.1.clone() })) })
+        }
+    }
+    if items.is_empty() { return }
+    app.menu = .Some(ContextMenu { x, y, items })
+}
+
+priv fn settings_ui_action(mut app: App, key: SettingsKey, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match key {
+        .Setup => {
+            app.state.setup_done = false
+            settings_ui_on(mut app, .Close, mut cmds)
+            // The setup lives on the start page; show it when tabs cover the empty card.
+            let tabs = if app.panes.get_view(app.active_pane) is .Some(p) { p.tabs.len() } else { 0 }
+            if tabs > 0 { cmds.send(Msg.Run(.ShowWelcome)) }
+        }
+        .LspRestart => cmds.send(Msg.Run(.RestartLsp))
+        _ => settings_ui_open_user_file(mut app)
+    }
+}
+
+/// Opens the user settings file in a tab, creating an empty document first when it is missing.
+priv fn settings_ui_open_user_file(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(path) = settings_user_path() else {
+        app.notify(.Error, "No user config folder (set XDG_CONFIG_HOME or HOME)")
+        return
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let made = try {
+            if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir.to_owned())? }
+            std.sys.write_text(path, "{\n}\n")?
+        }
+        if made is .Err(e) {
+            app.notify(.Error, "Cannot create ${path}: ${e.kind}")
+            return
+        }
+    }
+    settings_ui_commit(mut app)
+    app.settings_ui.open = false
+    app.menu = .None
+    let _ = app_open_path(mut app, path)
+}
+
+// ---- drawing ----------------------------------------------------------------------------------
+
+/// Styles shared by the settings card and the setup, interned once per frame.
+@derive(Copy)
+priv struct SettingsLook {
+    group: ui.StyleId
+    sep: ui.StyleId
+    label: ui.StyleId
+    desc: ui.StyleId
+    value: ui.StyleId
+    seg_track: ui.StyleId
+    seg_on: ui.StyleId
+    seg_off: ui.StyleId
+    menu: ui.StyleId
+}
+
+priv fn settings_look(mut v: ui.View<Msg>, t: Theme) -> SettingsLook {
+    SettingsLook {
+        group: v.style(ui.Style { bg: .Some(t.group_bg), radius: 12.0, pad: ui.Insets.xy(14.0, 0.0) })
+        sep: v.style(ui.Style { bg: .Some(t.separator) })
+        label: v.style(ui.Style { color: .Some(t.editor_foreground), font: ui.Font.sized(UI_PT, FACE_UI) })
+        desc: v.style(ui.Style { color: .Some(t.text_dim), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+        value: v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_PT, FACE_UI) })
+        seg_track: v.style(ui.Style { radius: 8.0, bg: .Some(t.hover), pad: ui.Insets.all(2.0) })
+        seg_on: v.style(ui.Style { radius: 6.0, bg: .Some(if t.dark { t.selected_inactive } else { t.popup }), border_w: 0.5, border: .Some(t.popup_border), shadow_blur: if t.dark { 0.0 } else { 3.0 }, shadow_alpha: 0.08, shadow_dy: 1.0, pad: ui.Insets.xy(12.0, 0.0), color: .Some(t.editor_foreground), font: ui.Font.sized(UI_PT, FACE_UI), animate: true })
+        seg_off: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.selected_inactive.with_alpha(0.6)), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets.xy(12.0, 0.0), color: .Some(t.text_muted), hover_color: .Some(t.editor_foreground), font: ui.Font.sized(UI_PT, FACE_UI) })
+        menu: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive) })
+    }
+}
+
+/// Draws the settings page when it is open (a top-level layer).
+pub fn settings_ui_draw(app: App, mut v: ui.View<Msg>) {
+    if !app.settings_ui.open { return }
+    let t = app.theme
+    let su = app.settings_ui
+    let vp = v.vp()
+    let w = std.num.max(std.num.min(SETTINGS_W, vp.w - 64.0), 360.0)
+    let h = std.num.max(std.num.min(SETTINGS_H, vp.h - 64.0), 260.0)
+    let look = settings_look(mut v, t)
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, if t.dark { 0.5 } else { 0.3 })), fade_enter: true })
+    v.stack("settings_layer", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.Settings(.Close))
+            let card = v.style(ui.Style {
+                bg: .Some(t.editor_background), radius: 12.0, border_w: 1.0, border: .Some(t.popup_border)
+                shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: t.shadow_alpha, clip_children: true
+                fade_enter: true, enter_dy: 10.0
+            })
+            v.row("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: card }) { mut v =>
+                v.on_click(Msg.Settings(.Commit))
+                settings_draw_nav(app, mut v)
+                v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: look.sep })
+                v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    settings_draw_header(app, mut v)
+                    let key = if su.query.trim().is_empty() { "body${su.page.index()}" } else { "results" }
+                    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("content", ui.Box { w: .Fill, gap: 16.0, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: 24.0 } }) { mut v =>
+                            if !su.query.trim().is_empty() {
+                                settings_draw_results(app, mut v, look)
+                            } else {
+                                match su.page {
+                                    .Keys => settings_draw_keys(app, mut v, look)
+                                    .About => settings_draw_about(app, mut v, look)
+                                    _ => settings_draw_page(app, mut v, look, su.page)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, Msg.Settings(.Close))
+    }
+}
+
+priv fn settings_draw_nav(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let su = app.settings_ui
+    let searching = !su.query.trim().is_empty()
+    let hits = if searching { settings_rows_matching(su.query) } else { [] }
+    let nav = v.style(ui.Style { bg: .Some(t.group_bg) })
+    let on = v.style(ui.Style { radius: 8.0, bg: .Some(t.selected_inactive), pad: ui.Insets.xy(8.0, 0.0) })
+    let off = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets.xy(8.0, 0.0) })
+    let dim = v.style(ui.Style { inherit_hover: true, opacity: 0.7, hover_opacity: .Some(1.0) })
+    v.col("nav", ui.Box { w: .Fixed { pt: SETTINGS_NAV_W }, h: .Fill, gap: 3.0, pad: ui.Insets { left: 10.0, top: 12.0, right: 10.0, bottom: 12.0 }, style: nav }) { mut v =>
+        chrome_field_sized(mut v, "q", "Search settings", su.query, t, .Fill, 28.0, UI_PT, { move q => Msg.Settings(.Query(q)) })
+        v.spacer("gap", .Fill, .Fixed { pt: 7.0 })
+        for i in 0..SETTINGS_PAGES.len() {
+            let p = SETTINGS_PAGES[i]
+            let sel = !searching && p == su.page
+            let n: u64 = if searching { hits.filter { r => SETTINGS_ROWS[r].page == p }.len() } else { 0 }
+            let faded = searching && n == 0
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 9.0, align: .Center, style: if sel { on } else { off } }) { mut v =>
+                v.on_click(Msg.Settings(.Page(p)))
+                icon_styled(mut v, "i", p.icon(), 14.0, if faded { t.text_dim } else { t.editor_foreground }, dim)
+                chrome_label(mut v, "l", p.title(), if faded { t.text_dim } else { t.editor_foreground }, UI_PT, FACE_UI)
+                if n > 0 {
+                    v.space()
+                    chrome_count(mut v, "n", n, t)
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_draw_header(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let su = app.settings_ui
+    let title = if su.query.trim().is_empty() { su.page.title() } else { "Search results" }
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        chrome_label(mut v, "root", "Settings", t.text_muted, UI_PT, FACE_UI)
+        icon(mut v, "sep", Icon.ChevronRight, 11.0, t.text_dim)
+        chrome_label(mut v, "page", title, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        v.space()
+        chrome_icon_button_sized(mut v, "close", Icon.Close, 28.0, t, false, Msg.Settings(.Close))
+    }
+}
+
+/// The rows of `page`, grouped, plus the page's configured tools.
+priv fn settings_draw_page(app: App, mut v: ui.View<Msg>, look: SettingsLook, page: SettingsPage) {
+    let rows = settings_page_rows(page)
+    settings_draw_groups(app, mut v, look, rows.view_of(), false)
+    if page == SettingsPage.LanguageServers {
+        settings_draw_running(app, mut v, look)
+        settings_draw_tools(app, mut v, look, "Configured servers", app.settings.language_servers.view_of())
+    }
+    if page == SettingsPage.Formatting { settings_draw_tools(app, mut v, look, "Configured formatters", app.settings.formatters.view_of()) }
+}
+
+/// `rows` as groups: consecutive rows sharing a group name (or a page, `by_page`) form one card.
+priv fn settings_draw_groups(app: App, mut v: ui.View<Msg>, look: SettingsLook, rows: [u64], by_page: bool) {
+    let start: u64 = 0
+    let gi: u64 = 0
+    while start < rows.len() {
+        let first = SETTINGS_ROWS[rows[start]]
+        let end = start + 1
+        while end < rows.len() {
+            let r = SETTINGS_ROWS[rows[end]]
+            let same = if by_page { r.page == first.page } else { r.group == first.group && r.page == first.page }
+            if !same { break }
+            end += 1
+        }
+        let title = if by_page { first.page.title() } else { first.group.clone() }
+        let part: Vec<u64> = []
+        for k in start..end { part.push(rows[k]) }
+        settings_draw_group(app, mut v, look, gi, title, part.view_of())
+        gi += 1
+        start = end
+    }
+}
+
+priv fn settings_draw_group(app: App, mut v: ui.View<Msg>, look: SettingsLook, ix: u64, title: str, rows: [u64]) {
+    v.col_ix(ix, ui.Box { w: .Fill }) { mut v =>
+        v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            chrome_section(mut v, "l", title, app.theme)
+        }
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            for j in 0..rows.len() {
+                if j > 0 { v.rect("s${j}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: look.sep }) }
+                settings_draw_row(app, mut v, look, j, SETTINGS_ROWS[rows[j]])
+            }
+        }
+    }
+}
+
+/// One row: label (and description) on the left, the control on the right.
+priv fn settings_draw_row(app: App, mut v: ui.View<Msg>, look: SettingsLook, ix: u64, row: SettingsRow) {
+    let tall = !row.desc.is_empty()
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, min_h: if tall { 54.0 } else { 40.0 }, gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 7.0) }) { mut v =>
+        v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text("l", row.label, look.label)
+            }
+            if tall { v.text("d", row.desc, look.desc) }
+        }
+        settings_draw_control(app, mut v, look, row)
+    }
+}
+
+priv fn settings_draw_control(app: App, mut v: ui.View<Msg>, look: SettingsLook, row: SettingsRow) {
+    let t = app.theme
+    let s = app.settings
+    let key = row.key
+    match row.control {
+        .Switch => {
+            let on = if key == SettingsKey.InlayHints { app.inlay_hints } else { settings_bool(s, key) }
+            chrome_switch(mut v, "sw", on, t, Msg.Settings(.Toggle(key)))
+        }
+        .Segments => {
+            let current = settings_choice_json(s, key)
+            let choices = settings_choices(key)
+            v.row("seg", ui.Box { w: .Hug, gap: 2.0, align: .Center, style: look.seg_track }) { mut v =>
+                for i in 0..choices.len() {
+                    let c = choices[i]
+                    let on = c.1 == current
+                    v.button_box("o${i}", c.0, .Hug, .Fixed { pt: 24.0 }, if on { look.seg_on } else { look.seg_off }, Msg.Settings(.Choose { key, value: c.1.clone() }))
+                }
+            }
+        }
+        .Menu => {
+            v.row("menu", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: look.menu }) { mut v =>
+                v.on_click(Msg.Settings(.Commit))
+                v.text("v", settings_value_label(s, key), look.value)
+                icon(mut v, "c", Icon.ChevronDown, 11.0, t.text_dim)
+            }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(Msg.Settings(.Menu { key, x: e.rect.x + e.rect.w - SETTINGS_MENU_W, y: e.rect.y + e.rect.h + 4.0 }))
+                    _ => .Pass
+                }
+            }
+        }
+        .Stepper => {
+            v.row("step", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                chrome_icon_button(mut v, "minus", Icon.Minus, t, false, Msg.Settings(.Step { key, delta: -1 }))
+                v.row("val", ui.Box { w: .Hug, min_w: 44.0, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("v", settings_value_label(s, key), look.value)
+                }
+                chrome_icon_button(mut v, "plus", Icon.Plus, t, false, Msg.Settings(.Step { key, delta: 1 }))
+            }
+        }
+        .Text => {
+            let value = app.settings_ui.draft(key) ?? settings_text_value(s, key)
+            let hint = match key {
+                .TerminalShell => "/bin/sh"
+                .UpdateUrl => "https://..."
+                _ => "Built-in font"
+            }
+            chrome_field_sized(mut v, "f", hint, value, t, .Fixed { pt: 220.0 }, 28.0, UI_PT, { move text => Msg.Settings(.Text { key, value: text }) })
+            v.on_key(.Enter, ui.Mods {}, Msg.Settings(.Commit))
+            v.on_input_masked(ui.InputMask.focus_change()) { move e =>
+                match e.kind {
+                    .Blur => .Send(Msg.Settings(.Commit))
+                    _ => .Pass
+                }
+            }
+        }
+        .Action => {
+            let value = settings_value_label(s, key)
+            if !value.is_empty() { v.text("v", value, look.value) }
+            chrome_button_kind(mut v, "b", settings_action_label(key), t, .Normal, Msg.Settings(.Action(key)))
+        }
+    }
+}
+
+/// The language servers started in this session, with their state.
+priv fn settings_draw_running(app: App, mut v: ui.View<Msg>, look: SettingsLook) {
+    if app.lsps.is_empty() { return }
+    let t = app.theme
+    let code = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_SMALL_PT, FACE_CODE) })
+    v.col("running", ui.Box { w: .Fill }) { mut v =>
+        v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            chrome_section(mut v, "l", "Running", t)
+        }
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            for i in 0..app.lsps.len() {
+                let s = app.lsps[i]
+                if i > 0 { v.rect("s${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: look.sep }) }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("l", s.lang, look.label)
+                    v.text("p", s.program, code)
+                    v.space()
+                    let (label, c): (str, ui.Color) = if !s.alive { ("Stopped", t.text_dim) } else if s.ready { ("Ready", t.git_added) } else { ("Starting", t.warning) }
+                    chrome_pill(mut v, "st", label, c.with_alpha(0.16), c)
+                }
+            }
+        }
+    }
+}
+
+/// Read-only rows for configured tools (`lang` left, `command args` right).
+priv fn settings_draw_tools(app: App, mut v: ui.View<Msg>, look: SettingsLook, title: str, tools: [SettingsTool]) {
+    if tools.is_empty() { return }
+    let t = app.theme
+    let code = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_SMALL_PT, FACE_CODE) })
+    v.col("tools", ui.Box { w: .Fill }) { mut v =>
+        v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            chrome_section(mut v, "l", title, t)
+        }
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            for i in 0..tools.len() {
+                let tool = tools[i]
+                if i > 0 { v.rect("s${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: look.sep }) }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 16.0, align: .Center }) { mut v =>
+                    v.text("l", tool.lang_id, look.label)
+                    v.space()
+                    let line = tool.command.clone()
+                    for a in tool.args {
+                        line.push(" ")
+                        line.push(a)
+                    }
+                    v.text("c", line, code)
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_draw_results(app: App, mut v: ui.View<Msg>, look: SettingsLook) {
+    let t = app.theme
+    let q = app.settings_ui.query
+    let rows = settings_rows_matching(q)
+    let keys = settings_keys_matching(q)
+    if rows.is_empty() && keys.is_empty() {
+        chrome_empty(mut v, "none", Icon.Search, "No settings match \"${q.trim()}\"", "Try a shorter word.", t)
+        return
+    }
+    settings_draw_groups(app, mut v, look, rows.view_of(), true)
+    if keys.len() > 0 {
+        let shown = std.num.min(keys.len(), 8)
+        settings_draw_key_rows(app, mut v, look, "Keyboard Shortcuts", keys.slice(0, shown).view_of())
+    }
+}
+
+priv fn settings_draw_keys(app: App, mut v: ui.View<Msg>, look: SettingsLook) {
+    let t = app.theme
+    let hits = settings_keys_matching(app.settings_ui.keys_query)
+    v.row("kq", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        chrome_field_sized(mut v, "q", "Search shortcuts", app.settings_ui.keys_query, t, .Fixed { pt: 240.0 }, 28.0, UI_PT, { move q => Msg.Settings(.KeysQuery(q)) })
+        v.space()
+        chrome_caption(mut v, "n", if hits.len() == 1 { "1 command" } else { "${hits.len()} commands" }, t.text_dim)
+    }
+    if hits.is_empty() {
+        chrome_empty(mut v, "none", Icon.Keyboard, "No commands match", "Search by name or by keys, like Ctrl+P.", t)
+        return
+    }
+    settings_draw_key_rows(app, mut v, look, "Commands", hits.view_of())
+}
+
+/// A read-only table of `COMMANDS` rows: title left, chord keycaps right.
+priv fn settings_draw_key_rows(app: App, mut v: ui.View<Msg>, look: SettingsLook, title: str, cmds: [u64]) {
+    let t = app.theme
+    v.col("keys", ui.Box { w: .Fill }) { mut v =>
+        v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            chrome_section(mut v, "l", title, t)
+        }
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            for j in 0..cmds.len() {
+                let s = COMMANDS[cmds[j]]
+                if j > 0 { v.rect("s${j}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: look.sep }) }
+                v.row_ix(j, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("l", s.title, look.label)
+                    v.space()
+                    let km = keymap_chord_for(app.keymap, s.cmd)
+                    let chord = if !km.is_empty() { km } else { command_chord_text(s) }
+                    if chord.is_empty() {
+                        chrome_caption(mut v, "none", "Unassigned", t.text_dim)
+                    } else {
+                        v.row("caps", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                            let strokes = chord.split(" ")
+                            let cap_ix: u64 = 0
+                            for st in 0..strokes.len() {
+                                if st > 0 { v.spacer("sp${st}", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 }) }
+                                let parts = strokes[st].split("+")
+                                for k in 0..parts.len() {
+                                    chrome_keycap(mut v, "k${cap_ix}", parts[k], t)
+                                    cap_ix += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_draw_about(app: App, mut v: ui.View<Msg>, look: SettingsLook) {
+    let t = app.theme
+    v.col("brand", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        chrome_logo(mut v, "logo", 56.0)
+        v.spacer("g", .Fill, .Fixed { pt: 4.0 })
+        chrome_label(mut v, "name", "brio", t.editor_foreground, 20.0, FACE_UI_MEDIUM)
+        chrome_label(mut v, "ver", "Version ${BRIO_VERSION_NUMBER}", t.text_dim, UI_SMALL_PT, FACE_UI)
+    }
+    let user_path = if app.settings_ui.user_path.is_empty() { "No user config folder (set XDG_CONFIG_HOME or HOME)" } else { app.settings_ui.user_path.clone() }
+    let project_path = std.path.join(app.root, ".brio/settings.json")
+    let trusted = app.settings_ui.trusted
+    v.col("files", ui.Box { w: .Fill }) { mut v =>
+        settings_draw_about_title(app, mut v, "Settings files")
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            settings_draw_about_row(mut v, look, "user", "User settings", user_path) { mut v =>
+                chrome_button_kind(mut v, "b", "Open settings.json", t, .Normal, Msg.Settings(.OpenUserFile))
+            }
+            v.rect("s1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: look.sep })
+            settings_draw_about_row(mut v, look, "project", "Project settings", project_path) { mut v =>
+                chrome_button_kind(mut v, "b", "Open", t, .Normal, Msg.Settings(.Run(.OpenSettings)))
+            }
+        }
+    }
+    v.col("trust", ui.Box { w: .Fill }) { mut v =>
+        settings_draw_about_title(app, mut v, "Workspace trust")
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            settings_draw_about_row(mut v, look, "folder", chrome_base_name(app.root), if trusted { "Trusted: its run configurations, plugins, tools and shell may run." } else { "Not trusted: its own programs stay off." }) { mut v =>
+                if trusted {
+                    chrome_pill(mut v, "p", "Trusted", t.git_added.with_alpha(0.16), t.git_added)
+                    chrome_button_kind(mut v, "b", "Revoke", t, .Danger, Msg.Settings(.Trust(false)))
+                } else {
+                    chrome_button_kind(mut v, "b", "Trust Folder", t, .Normal, Msg.Settings(.Trust(true)))
+                }
+            }
+        }
+    }
+    v.col("updates", ui.Box { w: .Fill }) { mut v =>
+        settings_draw_about_title(app, mut v, "Updates")
+        v.col("box", ui.Box { w: .Fill, style: look.group }) { mut v =>
+            settings_draw_about_row(mut v, look, "check", "brio ${BRIO_VERSION_NUMBER}", "Look for a newer version of brio.") { mut v =>
+                chrome_button_kind(mut v, "b", "Check for Updates", t, .Normal, Msg.Settings(.Run(.CheckForUpdates)))
+            }
+        }
+    }
+}
+
+priv fn settings_draw_about_title(app: App, mut v: ui.View<Msg>, title: str) {
+    v.row("t", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        chrome_section(mut v, "l", title, app.theme)
+    }
+}
+
+priv fn settings_draw_about_row(mut v: ui.View<Msg>, look: SettingsLook, key: str, label: str, desc: str, controls: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 54.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 7.0) }) { mut v =>
+        v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("l", label, look.label)
+            v.text("d", desc, look.desc)
+        }
+        controls(mut v)
+    }
+}

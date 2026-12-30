@@ -1,0 +1,714 @@
+/// Word wrap (visual line segmentation), indent & Markdown heading code folding (`FoldRange`,
+/// `FoldState`), sticky-scroll scope headers (`StickyHeader`), and syntax-aware rainbow bracket
+/// depth (`BracketHit`).
+namespace brio
+
+priv const STICKY_SCAN_UP: u64 = 10_000
+priv const FOLD_TAB_WIDTH: u64 = 4
+priv const BRACKET_RAINBOW_MOD: i64 = 6
+
+// ----- Word Wrap -----
+
+/// One wrapped visual segment of document line `doc_line`: bytes `[byte_start, byte_end)`.
+@derive(Copy, Eq)
+pub struct WrapSeg {
+    pub doc_line: u64
+    pub byte_start: u64
+    pub byte_end: u64
+    pub sub_row: u64
+}
+
+priv fn wrap_char_width(c: std.text.Char, col: u64, tab_size: u64) -> u64 {
+    if c == '\t' {
+        return tab_size - (col % tab_size)
+    }
+    let cp: u32 = c
+    ui.tokens.scalar_width(cp)
+}
+
+/// Line-start forbidden punctuation (Winc `no_line_start`): do not break right before `c`.
+priv fn wrap_no_line_start(c: std.text.Char) -> bool {
+    c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?'
+        || c == ')' || c == ']' || c == '}' || c == '%'
+        || c == 0xFF0C || c == 0x3002 || c == 0x3001 || c == 0xFF1B || c == 0xFF1A
+        || c == 0xFF1F || c == 0xFF01 || c == 0xFF09 || c == 0x3011 || c == 0x300D
+        || c == 0x300F || c == 0x300B || c == 0x3009 || c == 0x201D || c == 0x2019
+        || c == 0x2026 || c == 0x00B7 || c == 0xFF5E || c == 0x2030
+        || c == 0x30FC || c == 0x309D || c == 0x309E || c == 0x3005
+}
+
+/// Line-end forbidden openers (Winc `no_line_end`): do not break right after `c`.
+priv fn wrap_no_line_end(c: std.text.Char) -> bool {
+    c == '(' || c == '[' || c == '{' || c == '$' || c == '#'
+        || c == 0xFF08 || c == 0x3010 || c == 0x300C || c == 0x300E
+        || c == 0x300A || c == 0x3008 || c == 0x201C || c == 0x2018 || c == 0xFFE5
+}
+
+priv fn wrap_is_ascii_punct(c: std.text.Char) -> bool {
+    (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
+}
+
+/// Whether a soft wrap may break between adjacent scalars `a` and `b` (Winc `can_break`).
+priv fn wrap_can_break(a: std.text.Char, b: std.text.Char) -> bool {
+    if wrap_no_line_start(b) || wrap_no_line_end(a) { return false }
+    if a == ' ' || a == '\t' {
+        return b != ' ' && b != '\t'
+    }
+    let ac: u32 = a
+    let bc: u32 = b
+    if ui.tokens.scalar_width(ac) == 2 || ui.tokens.scalar_width(bc) == 2 {
+        return true
+    }
+    let after_punct = a == '-' || a == '/' || a == ',' || a == ';'
+        || a == ')' || a == ']' || a == '}' || a == '>'
+        || a == '|' || a == '&' || a == '?' || a == '!' || a == ':'
+    after_punct && !wrap_is_ascii_punct(b)
+}
+
+/// Splits `line` into visual segments fitting within `max_cols` columns (respecting tab stops
+/// of width `tab_size` and wide CJK characters). Prefers breaking after whitespace, code
+/// punctuation, or around CJK characters, falling back to hard-breaking overly long tokens.
+/// Always returns at least one segment (even for an empty line).
+pub fn wrap_line_segments(line: str, doc_line: u64, max_cols: u64, tab_size: u64) -> Vec<WrapSeg> {
+    let n = line.len()
+    if n == 0 {
+        return [WrapSeg { doc_line, byte_start: 0, byte_end: 0, sub_row: 0 }]
+    }
+    let cap = if max_cols < 1 { 1 } else { max_cols }
+    let ts = if tab_size < 1 { 4 } else { tab_size }
+    let out: Vec<WrapSeg> = []
+    let seg_start: u64 = 0
+    let sub_row: u64 = 0
+    while seg_start < n {
+        let pos = seg_start
+        let col: u64 = 0
+        let last_break: u64 = 0
+        let prev = std.text.Char(0)
+        let has_prev: bool = false
+        let saw_non_blank: bool = false
+        let cut: u64 = n
+        while pos < n {
+            let d = std.text.decode_char_bounded(line, pos, n)
+            if d.len == 0 { break }
+            let c = d.c
+            let w = wrap_char_width(c, col, ts)
+            if has_prev && col <= cap && wrap_can_break(prev, c) {
+                last_break = pos
+            }
+            // Always place at least one scalar per segment so narrow widths make progress.
+            if pos > seg_start && col + w > cap {
+                if (c == ' ' || c == '\t') && saw_non_blank {
+                    // Match Winc `RowCut::Blank`: keep trailing blanks on this row so the
+                    // next row starts cleanly at the following non-blank character.
+                    let q = pos + d.len
+                    while q < n && (line.byte(q) == ' ' || line.byte(q) == '\t') {
+                        q += 1
+                    }
+                    cut = q
+                } else if last_break > seg_start {
+                    cut = last_break
+                } else {
+                    cut = pos
+                }
+                break
+            }
+            if c != ' ' && c != '\t' { saw_non_blank = true }
+            col += w
+            prev = c
+            has_prev = true
+            pos += d.len
+        }
+        out.push(WrapSeg { doc_line, byte_start: seg_start, byte_end: cut, sub_row })
+        seg_start = cut
+        sub_row += 1
+    }
+    out
+}
+
+// ----- Code Folding -----
+
+/// A foldable range covering `start_line..=end_line` (inclusive).
+/// When collapsed, `start_line` remains visible and `start_line + 1..=end_line` are hidden.
+@derive(Copy, Eq)
+pub struct FoldRange {
+    pub start_line: u64
+    pub end_line: u64
+    pub level: u64
+}
+
+/// Active fold and line-filter state for one document view.
+pub struct FoldState {
+    pub collapsed: Vec<FoldRange>
+    pub filter_visible: Vec<u64>
+    pub filtering: bool = false
+}
+
+/// Empty fold state with no collapsed ranges and filtering disabled.
+pub fn FoldState.new() -> FoldState {
+    FoldState { collapsed: [], filter_visible: [], filtering: false }
+}
+
+@derive(Copy)
+priv struct OpenIndentFold {
+    priv start: u64
+    priv indent: u64
+    priv has_child: bool
+}
+
+@derive(Copy)
+priv struct OpenHeadingFold {
+    priv start: u64
+    priv level: u64
+}
+
+/// Measures leading indentation in cells (tabs expand to `FOLD_TAB_WIDTH`) and whether the line
+/// is blank (only spaces/tabs).
+priv fn fold_line_indent(line: str) -> (u64, bool) {
+    let n = line.len()
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' {
+            col += 1
+            i += 1
+        } else if b == '\t' {
+            col += FOLD_TAB_WIDTH - (col % FOLD_TAB_WIDTH)
+            i += 1
+        } else {
+            return (col, false)
+        }
+    }
+    (col, true)
+}
+
+/// Returns the Markdown ATX heading level (`1..=6`) when `line` starts at column 0 with
+/// `#{1,6}[ \t]+\S`, or `0` otherwise.
+priv fn fold_markdown_heading_level(line: str) -> u64 {
+    let n = line.len()
+    if n < 2 || line.byte(0) != '#' { return 0 }
+    let hashes: u64 = 0
+    while hashes < n && hashes < 7 && line.byte(hashes) == '#' {
+        hashes += 1
+    }
+    if hashes == 0 || hashes > 6 || hashes >= n { return 0 }
+    let sep = line.byte(hashes)
+    if sep != ' ' && sep != '\t' { return 0 }
+    let j = hashes + 1
+    while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t') {
+        j += 1
+    }
+    if j < n { hashes } else { 0 }
+}
+
+/// Returns `(fence_byte, fence_len)` if `line` (after leading spaces) starts a Markdown code
+/// fence of 3+ backticks or tildes; `(0, 0)` otherwise.
+priv fn fold_fence_marker(line: str) -> (u8, u64) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n { return (0, 0) }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return (0, 0) }
+    let count: u64 = 0
+    while i + count < n && line.byte(i + count) == ch { count += 1 }
+    if count >= 3 { (ch, count) } else { (0, 0) }
+}
+
+/// Computes indent-based and Markdown `#` heading fold ranges in a single O(N) pass over
+/// the first `max_lines` lines of `doc`. Returned ranges are sorted by `start_line` ascending.
+pub fn fold_compute_ranges(doc: Doc, max_lines: u64) -> Vec<FoldRange> {
+    let n = doc.line_count()
+    let lim = if max_lines < n { max_lines } else { n }
+    if lim < 2 { return [] }
+    let open_indent: Vec<OpenIndentFold> = []
+    let open_heading: Vec<OpenHeadingFold> = []
+    let indent_out: Vec<FoldRange> = []
+    let heading_out: Vec<FoldRange> = []
+    let buf = std.bytes.Bytes.new()
+    let off: u64 = 0
+    let doc_len = doc.len()
+    let prev_non_blank: u64 = 0
+    let has_non_blank: bool = false
+    let fence_ch: u8 = 0
+    let fence_len: u64 = 0
+
+    for line in 0..lim {
+        let next = doc.next_line_start(off)
+        let end = if next > off && next <= doc_len {
+            let last_b = doc.byte_at(next - 1)
+            if last_b == '\n' {
+                let e = next - 1
+                if e > off && doc.byte_at(e - 1) == '\r' { e - 1 } else { e }
+            } else if last_b == '\r' {
+                next - 1
+            } else {
+                next
+            }
+        } else {
+            next
+        }
+        buf.clear()
+        doc.read_into(off, end, mut buf)
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        off = next
+
+        let (fm_ch, fm_len) = fold_fence_marker(text)
+        if fence_ch != 0 {
+            if fm_ch == fence_ch && fm_len >= fence_len {
+                fence_ch = 0
+                fence_len = 0
+            }
+            let (_, blank_f) = fold_line_indent(text)
+            if !blank_f {
+                prev_non_blank = line
+                has_non_blank = true
+            }
+            continue
+        } else if fm_ch != 0 {
+            fence_ch = fm_ch
+            fence_len = fm_len
+        }
+
+        let (indent, blank) = fold_line_indent(text)
+        if blank { continue }
+
+        // Markdown heading folds (at column 0, outside fences).
+        let h_level = if indent == 0 { fold_markdown_heading_level(text) } else { 0 }
+        if h_level > 0 {
+            while !open_heading.is_empty() && open_heading[open_heading.len() - 1].level >= h_level {
+                let top = open_heading.pop() catch { NotFound => break }
+                if has_non_blank && prev_non_blank > top.start {
+                    heading_out.push(FoldRange { start_line: top.start, end_line: prev_non_blank, level: top.level })
+                }
+            }
+            open_heading.push(OpenHeadingFold { start: line, level: h_level })
+        }
+
+        // Indent-based folds (strictly O(N) via `prev_non_blank` propagation on pop).
+        while !open_indent.is_empty() && open_indent[open_indent.len() - 1].indent >= indent {
+            let level = open_indent.len()
+            let top = open_indent.pop() catch { NotFound => break }
+            if top.has_child && has_non_blank && prev_non_blank > top.start {
+                indent_out.push(FoldRange { start_line: top.start, end_line: prev_non_blank, level })
+            }
+        }
+        if !open_indent.is_empty() {
+            let k = open_indent.len() - 1
+            open_indent[k].has_child = true
+        }
+        open_indent.push(OpenIndentFold { start: line, indent, has_child: false })
+
+        prev_non_blank = line
+        has_non_blank = true
+    }
+
+    while !open_heading.is_empty() {
+        let top = open_heading.pop() catch { NotFound => break }
+        if has_non_blank && prev_non_blank > top.start {
+            heading_out.push(FoldRange { start_line: top.start, end_line: prev_non_blank, level: top.level })
+        }
+    }
+    while !open_indent.is_empty() {
+        let level = open_indent.len()
+        let top = open_indent.pop() catch { NotFound => break }
+        if top.has_child && has_non_blank && prev_non_blank > top.start {
+            indent_out.push(FoldRange { start_line: top.start, end_line: prev_non_blank, level })
+        }
+    }
+
+    // Merge heading and indent ranges, preferring heading ranges on duplicate `start_line`.
+    let merged: Vec<FoldRange> = []
+    let heading_starts: Set<u64> = Set.new()
+    for r in heading_out {
+        heading_starts.insert(r.start_line)
+        merged.push(r)
+    }
+    for r in indent_out {
+        if !heading_starts.contains(r.start_line) {
+            merged.push(r)
+        }
+    }
+    merged.sort_by { a, b =>
+        if a.start_line < b.start_line { Ordering.Less }
+        else if a.start_line > b.start_line { Ordering.Greater }
+        else if a.end_line > b.end_line { Ordering.Less }
+        else if a.end_line < b.end_line { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    merged
+}
+
+/// Returns sorted, merged, non-overlapping hidden line intervals `(first_hidden, last_hidden)`
+/// derived from `fs.collapsed`.
+priv fn fold_hidden_intervals(fs: FoldState) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in fs.collapsed {
+        if r.end_line <= r.start_line { continue }
+        let a = r.start_line + 1
+        let b = r.end_line
+        let n = out.len()
+        if n > 0 && a <= out[n - 1].1 + 1 {
+            if b > out[n - 1].1 {
+                out[n - 1] = (out[n - 1].0, b)
+            }
+        } else {
+            out.push((a, b))
+        }
+    }
+    out
+}
+
+/// Inserts `range` into `fs.collapsed`, keeping it sorted by `start_line` with unique starts.
+priv fn fold_insert_sorted(mut fs: FoldState, range: FoldRange) {
+    if range.end_line <= range.start_line { return }
+    let n = fs.collapsed.len()
+    let pos: u64 = 0
+    while pos < n && fs.collapsed[pos].start_line < range.start_line {
+        pos += 1
+    }
+    if pos < n && fs.collapsed[pos].start_line == range.start_line {
+        fs.collapsed[pos] = range
+        return
+    }
+    fs.collapsed.push(range)
+    let i = fs.collapsed.len() - 1
+    while i > pos {
+        fs.collapsed[i] = fs.collapsed[i - 1]
+        i -= 1
+    }
+    fs.collapsed[pos] = range
+}
+
+/// Whether a fold starting at `line` is currently collapsed.
+pub fn fold_is_collapsed(fs: FoldState, line: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = fs.collapsed.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s = fs.collapsed[mid].start_line
+        if s == line { return true }
+        if s < line { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Toggles the fold starting at `line`. Returns `true` if `line` was unfolded or folded,
+/// or `false` if no foldable range starts at `line`.
+pub fn fold_toggle_at(mut fs: FoldState, ranges: [FoldRange], line: u64) -> bool {
+    let n = fs.collapsed.len()
+    for i in 0..n {
+        if fs.collapsed[i].start_line == line {
+            let j = i
+            while j + 1 < n {
+                fs.collapsed[j] = fs.collapsed[j + 1]
+                j += 1
+            }
+            let _ = fs.collapsed.pop() catch { NotFound => FoldRange { start_line: 0, end_line: 0, level: 0 } }
+            return true
+        }
+    }
+    for r in ranges {
+        if r.start_line == line && r.end_line > r.start_line {
+            fold_insert_sorted(mut fs, r)
+            return true
+        }
+    }
+    false
+}
+
+/// Collapses all valid ranges in `ranges`.
+pub fn fold_all(mut fs: FoldState, ranges: [FoldRange]) {
+    fs.collapsed.clear()
+    for r in ranges {
+        if r.end_line > r.start_line {
+            fold_insert_sorted(mut fs, r)
+        }
+    }
+}
+
+/// Expands all collapsed folds.
+pub fn unfold_all(mut fs: FoldState) {
+    fs.collapsed.clear()
+}
+
+/// Number of visible display rows out of `total_lines` document lines.
+priv fn fold_display_count(fs: FoldState, total_lines: u64) -> u64 {
+    if total_lines == 0 { return 0 }
+    if fs.filtering {
+        let count: u64 = 0
+        for l in fs.filter_visible {
+            if l < total_lines { count += 1 }
+        }
+        return count
+    }
+    let intervals = fold_hidden_intervals(fs)
+    let hidden: u64 = 0
+    for iv in intervals {
+        if iv.0 >= total_lines { break }
+        let end = if iv.1 < total_lines { iv.1 } else { total_lines - 1 }
+        hidden += end - iv.0 + 1
+    }
+    if hidden >= total_lines { 0 } else { total_lines - hidden }
+}
+
+/// Maps visible display row `disp_row` to its document line number (`0..total_lines`).
+pub fn fold_display_to_doc(fs: FoldState, total_lines: u64, disp_row: u64) -> u64 {
+    if total_lines == 0 { return 0 }
+    if fs.filtering {
+        let n = fs.filter_visible.len()
+        if n == 0 { return 0 }
+        let l = if disp_row < n { fs.filter_visible[disp_row] } else { fs.filter_visible[n - 1] }
+        return if l < total_lines { l } else { total_lines - 1 }
+    }
+    let intervals = fold_hidden_intervals(fs)
+    let doc_line = disp_row
+    for iv in intervals {
+        if doc_line >= iv.0 {
+            doc_line += iv.1 - iv.0 + 1
+        } else {
+            break
+        }
+    }
+    if doc_line >= total_lines { total_lines - 1 } else { doc_line }
+}
+
+/// Extracts up to `count` visible document line numbers starting at display row `first_disp`,
+/// computing merged hidden fold intervals once in a single O(intervals + count) pass.
+pub fn fold_visible_lines(fs: FoldState, total_lines: u64, first_disp: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if total_lines == 0 || count == 0 { return out }
+    if fs.filtering {
+        let n = fs.filter_visible.len()
+        if first_disp >= n { return out }
+        let end = if n - first_disp > count { first_disp + count } else { n }
+        for i in first_disp..end {
+            let l = fs.filter_visible[i]
+            if l < total_lines { out.push(l) }
+        }
+        return out
+    }
+    if first_disp >= total_lines { return out }
+    let intervals = fold_hidden_intervals(fs)
+    let doc_line = first_disp
+    let iv_idx: u64 = 0
+    let iv_n = intervals.len()
+    while iv_idx < iv_n && doc_line < total_lines && doc_line >= intervals[iv_idx].0 {
+        doc_line += intervals[iv_idx].1 - intervals[iv_idx].0 + 1
+        iv_idx += 1
+    }
+    while out.len() < count && doc_line < total_lines {
+        while iv_idx < iv_n && doc_line >= intervals[iv_idx].0 {
+            if doc_line <= intervals[iv_idx].1 {
+                doc_line = intervals[iv_idx].1 + 1
+            }
+            iv_idx += 1
+        }
+        if doc_line >= total_lines { break }
+        out.push(doc_line)
+        doc_line += 1
+    }
+    out
+}
+
+// ----- Sticky Scroll -----
+
+/// One pinned enclosing scope header returned by [[sticky_headers_at]].
+pub struct StickyHeader {
+    pub doc_line: u64
+    pub text: str
+    pub indent: u64
+}
+
+/// Whether `trimmed` starts with a declaration scope opener keyword.
+priv fn sticky_is_code_opener(trimmed: str) -> bool {
+    trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("priv fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("priv async fn ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("pub struct ")
+        || trimmed.starts_with("priv struct ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("pub enum ")
+        || trimmed.starts_with("priv enum ")
+        || trimmed.starts_with("impl ")
+        || trimmed.starts_with("trait ")
+        || trimmed.starts_with("pub trait ")
+        || trimmed.starts_with("priv trait ")
+        || trimmed.starts_with("class ")
+        || trimmed.starts_with("export class ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("function ")
+        || trimmed.starts_with("async function ")
+        || trimmed.starts_with("export function ")
+        || trimmed.starts_with("export async function ")
+        || trimmed.starts_with("interface ")
+        || trimmed.starts_with("export interface ")
+        || trimmed.starts_with("module ")
+        || trimmed.starts_with("mod ")
+        || trimmed.starts_with("pub mod ")
+        || trimmed.starts_with("priv mod ")
+}
+
+/// Walks upward from `top_line` collecting up to `max_headers` enclosing scope headers
+/// (strictly decreasing indentation for code openers, strictly shallower level for Markdown
+/// `#` headings), returned outer-to-inner in ascending `doc_line` order.
+pub fn sticky_headers_at(doc: Doc, top_line: u64, max_headers: u64) -> Vec<StickyHeader> {
+    let total = doc.line_count()
+    if max_headers == 0 || total == 0 || top_line == 0 { return [] }
+    let anchor = if top_line < total { top_line } else { total - 1 }
+
+    // Determine initial indentation and heading thresholds from `anchor` (looking past blank lines).
+    let min_indent: u64 = 0
+    let min_heading: u64 = 7
+    let probe = anchor
+    let probe_end = if anchor + 64 < total { anchor + 64 } else { total }
+    while probe < probe_end {
+        let t = doc.line_text(probe)
+        let (ind, blank) = fold_line_indent(t)
+        if !blank {
+            min_indent = ind
+            if ind == 0 {
+                let hl = fold_markdown_heading_level(t)
+                if hl > 0 { min_heading = hl }
+            }
+            break
+        }
+        probe += 1
+    }
+
+    let floor = if anchor > STICKY_SCAN_UP { anchor - STICKY_SCAN_UP } else { 0 }
+    let rev: Vec<StickyHeader> = []
+    let line = anchor
+    while line > floor {
+        line -= 1
+        let text = doc.line_text(line)
+        let (ind, blank) = fold_line_indent(text)
+        if blank { continue }
+
+        let hl = if ind == 0 { fold_markdown_heading_level(text) } else { 0 }
+        if hl > 0 {
+            if hl < min_heading {
+                rev.push(StickyHeader { doc_line: line, text, indent: 0 })
+                min_heading = hl
+                min_indent = 0
+                if min_heading <= 1 { break }
+            }
+            continue
+        }
+
+        if ind < min_indent {
+            min_indent = ind
+            let trimmed = text.trim()
+            if sticky_is_code_opener(trimmed) {
+                rev.push(StickyHeader { doc_line: line, text, indent: ind })
+                if ind == 0 && min_heading == 7 { break }
+            }
+        }
+    }
+
+    // Reverse into outer-to-inner order and cap at `max_headers`.
+    let out: Vec<StickyHeader> = []
+    let k = rev.len()
+    while k > 0 && out.len() < max_headers {
+        k -= 1
+        out.push(StickyHeader {
+            doc_line: rev[k].doc_line
+            text: rev[k].text.clone()
+            indent: rev[k].indent
+        })
+    }
+    out
+}
+
+// ----- Smart String/Comment-Aware Rainbow Brackets -----
+
+/// One bracket found on a line with its byte offset, rainbow depth (`0..=5`), and unmatched flag.
+@derive(Copy, Eq)
+pub struct BracketHit {
+    pub col_byte: u64
+    pub depth: u64
+    pub unmatched: bool
+}
+
+priv fn bracket_is_ignored_tone(tone: syntax.Tone) -> bool {
+    tone is .StringLit || tone is .Comment
+}
+
+priv fn bracket_spans_sorted(spans: [syntax.Span]) -> bool {
+    let n = spans.len()
+    if n < 2 { return true }
+    for i in 1..n {
+        if spans[i].start < spans[i - 1].start { return false }
+    }
+    true
+}
+
+priv fn bracket_in_ignored_unsorted(spans: [syntax.Span], at: u64) -> bool {
+    for sp in spans {
+        if sp.start <= at && at < sp.end && bracket_is_ignored_tone(sp.tone) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bracket_mod(depth: i64) -> u64 {
+    let r = depth % BRACKET_RAINBOW_MOD
+    (if r < 0 { r + BRACKET_RAINBOW_MOD } else { r }).to_u64()
+}
+
+/// Scans `line` for `()`, `[]`, and `{}`, skipping bytes inside `.StringLit` and `.Comment`
+/// `spans`. Assigns rainbow depths in `0..=5` (`depth mod 6`). When `allow_unmatched` is `true`
+/// (true depth known from line 0), negative-depth closers are flagged `unmatched: true`; when
+/// `false` (default, e.g. scrolled mid-file), depth wraps modulo 6 without marking valid closers
+/// unmatched. Returns `(hits, end_depth)`.
+pub fn brackets_for_line(line: str, spans: [syntax.Span], start_depth: i64, allow_unmatched: bool = false) -> (Vec<BracketHit>, i64) {
+    let hits: Vec<BracketHit> = []
+    let n = line.len()
+    let depth: i64 = start_depth
+    let sorted = bracket_spans_sorted(spans)
+    let si: u64 = 0
+    let sn = spans.len()
+    let i: u64 = 0
+    while i < n {
+        if sorted {
+            while si < sn && spans[si].end <= i {
+                si += 1
+            }
+            if si < sn && spans[si].start <= i && i < spans[si].end && bracket_is_ignored_tone(spans[si].tone) {
+                i = if spans[si].end <= n { spans[si].end } else { n }
+                continue
+            }
+        }
+        let b = line.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            if sorted || !bracket_in_ignored_unsorted(spans, i) {
+                if allow_unmatched {
+                    let eff = if depth < 0 { 0 } else { depth }
+                    hits.push(BracketHit { col_byte: i, depth: bracket_mod(eff), unmatched: false })
+                    depth = eff + 1
+                } else {
+                    hits.push(BracketHit { col_byte: i, depth: bracket_mod(depth), unmatched: false })
+                    depth += 1
+                }
+            }
+        } else if b == ')' || b == ']' || b == '}' {
+            if sorted || !bracket_in_ignored_unsorted(spans, i) {
+                if allow_unmatched && depth <= 0 {
+                    hits.push(BracketHit { col_byte: i, depth: 0, unmatched: true })
+                    depth = 0
+                } else {
+                    depth -= 1
+                    hits.push(BracketHit { col_byte: i, depth: bracket_mod(depth), unmatched: false })
+                }
+            }
+        }
+        i += 1
+    }
+    (hits, depth)
+}

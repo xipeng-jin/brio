@@ -1,0 +1,269 @@
+namespace brio
+
+test "every settings page but shortcuts and about has rows, and row keys are unique" {
+    for p in SETTINGS_PAGES {
+        let n = settings_page_rows(p).len()
+        if p == SettingsPage.Keys || p == SettingsPage.About { assert n == 0 } else { assert n > 0 }
+    }
+    for i in 0..SETTINGS_ROWS.len() {
+        assert settings_row_of(SETTINGS_ROWS[i].key) == .Some(i)
+    }
+}
+
+test "rows that write a setting name a key, and choice rows have choices" {
+    for r in SETTINGS_ROWS {
+        let session_only = r.key == SettingsKey.InlayHints || r.key == SettingsKey.Setup || r.key == SettingsKey.LspRestart
+        assert r.json_key.is_empty() == session_only
+        if r.control == SettingsControl.Segments { assert settings_choices(r.key).len() >= 2 }
+        if r.control == SettingsControl.Menu && r.key != SettingsKey.Theme { assert settings_choices(r.key).len() >= 1 }
+        if r.control == SettingsControl.Stepper { assert settings_step(Settings.default(), r.key, 1).is_some() }
+    }
+}
+
+test "search matches labels and descriptions across pages, ignoring case" {
+    assert settings_rows_matching("").len() == SETTINGS_ROWS.len()
+    assert settings_rows_matching("   ").len() == SETTINGS_ROWS.len()
+    let font = settings_rows_matching("FONT SIZE")
+    assert font.len() == 3
+    assert font.map { i => SETTINGS_ROWS[i].page } == [SettingsPage.Appearance, SettingsPage.Editor, SettingsPage.Terminal]
+    let wrap = settings_rows_matching("wrap")
+    assert wrap.len() == 1 && SETTINGS_ROWS[wrap[0]].key == SettingsKey.WordWrap
+    assert settings_rows_matching("gutter").map { i => SETTINGS_ROWS[i].key } == [SettingsKey.ModuleGit]
+    assert settings_rows_matching("no such setting").is_empty()
+}
+
+test "shortcut search matches command titles and chord text" {
+    assert settings_keys_matching("").len() == COMMANDS.len()
+    let save = settings_keys_matching("file: save")
+    assert save.map { i => COMMANDS[i].cmd } == [Command.Save, Command.SaveAll]
+    if !(std.os.target() is .MacOs) {
+        assert settings_keys_matching("ctrl+shift+p").map { i => COMMANDS[i].cmd } == [Command.CommandPalette]
+    }
+}
+
+test "value labels describe the defaults" {
+    let s = Settings.default()
+    assert settings_value_label(s, .TabSize) == "4"
+    assert settings_value_label(s, .Theme) == "Dark"
+    assert settings_value_label(s, .Locale) == "English"
+    assert settings_value_label(s, .RenderWhitespace) == "Selection"
+    assert settings_value_label(s, .EditorFontSize) == "13"
+    assert settings_value_label(s, .AutoSaveDelay) == "1000 ms"
+    assert settings_value_label(s, .FilesExclude) == "8 patterns"
+    assert settings_value_label(s, .LspServers) == "None"
+    s.formatters.push(SettingsTool { lang_id: "go", command: "gofmt" })
+    assert settings_value_label(s, .Formatters) == "1 configured"
+    s.locale = "zh-CN"
+    assert settings_value_label(s, .Locale) == "简体中文"
+    s.locale = "fr"
+    assert settings_value_label(s, .Locale) == "fr"
+    assert settings_choice_json(s, .Appearance) == "\"auto\""
+    assert settings_choice_json(s, .AutoSave) == "\"off\""
+}
+
+test "steppers move by their step and stop at their bounds" {
+    let s = Settings.default()
+    assert settings_step(s, .EditorFontSize, 1) == .Some("14")
+    assert settings_step(s, .AutoSaveDelay, -1) == .Some("750")
+    s.editor_font_size = 32.0
+    assert settings_step(s, .EditorFontSize, 1).is_none()
+    s.auto_save_delay_ms = 250
+    assert settings_step(s, .AutoSaveDelay, -1).is_none()
+    assert settings_step(s, .TabSize, 1).is_none()
+}
+
+test "switching to light also picks a light theme when the color theme is dark" {
+    let s = Settings.default()
+    let themes: Vec<ThemeFile> = []
+    assert settings_appearance_writes(s, themes, .Light) == [("workbench.appearance", "\"light\""), ("workbench.lightTheme", "\"light\"")]
+    assert settings_appearance_writes(s, themes, .Dark) == [("workbench.appearance", "\"dark\"")]
+    assert settings_appearance_writes(s, themes, .Auto) == [("workbench.appearance", "\"auto\"")]
+    s.light_theme = "light"
+    assert settings_appearance_writes(s, themes, .Light) == [("workbench.appearance", "\"light\"")]
+}
+
+test "picking a theme sets the theme of its brightness and the matching appearance" {
+    let s = Settings.default()
+    let paper = ThemeFile { name: "Paper", path: "", theme: Theme.light() }
+    let themes: Vec<ThemeFile> = [paper]
+    assert settings_theme_choices(themes, true) == [("Dark", "dark")]
+    assert settings_theme_choices(themes, false) == [("Light", "light"), ("Paper", "Paper")]
+    assert settings_theme_writes(s, themes, "dark") == [("workbench.darkTheme", "\"dark\"")]
+    assert settings_theme_writes(s, themes, "Paper") == [("workbench.lightTheme", "\"Paper\""), ("workbench.appearance", "\"light\"")]
+    assert settings_theme_dark(themes, "missing").is_none()
+    assert settings_theme_label("light") == "Light" && settings_theme_label("Paper") == "Paper"
+}
+
+test "every settings row is enabled and applied" {
+    for r in SETTINGS_ROWS {
+        assert settings_key_enabled(r.key) && settings_key_applied(r.key)
+    }
+}
+
+/// `(project root, config home)` under `base`, the project folder created empty. Tests set
+/// `XDG_CONFIG_HOME` to the config home with `provide { std.sys.Env.Fixed(..) }` around all
+/// their code (a closure would keep the caller's environment and touch the real config).
+priv fn settings_ui_test_dirs(base: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(base, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    (root, std.path.join(base, "cfg"))
+}
+
+test "settings controls write the user settings file and reload" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = std.path.join(cfg, "brio/settings.json")
+            assert settings_user_path() == .Some(path.clone())
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            settings_ui_open(mut app, mut cmds)
+            assert app.settings_ui.open && !app.settings_ui.trusted
+            assert app.settings_ui.user_path == path
+            settings_ui_on(mut app, .Page(.Modules), mut cmds)
+            assert app.settings_ui.page == SettingsPage.Modules
+
+            settings_ui_on(mut app, .Toggle(.ModuleGit), mut cmds)
+            assert !app.settings.git_enabled
+            let text = std.sys.Fs.read_text(path) ?? ""
+            assert text.contains("\"modules.git\": false")
+
+            settings_ui_on(mut app, .Choose { key: .Appearance, value: "\"light\"" }, mut cmds)
+            assert app.settings.appearance == SettingsAppearance.Light && !app.theme.dark
+            settings_ui_on(mut app, .Choose { key: .Appearance, value: "\"dark\"" }, mut cmds)
+            assert app.theme.dark
+
+            settings_ui_on(mut app, .Choose { key: .TabSize, value: "2" }, mut cmds)
+            assert app.settings.tab_size == 2
+            settings_ui_on(mut app, .Step { key: .EditorFontSize, delta: 2 }, mut cmds)
+            assert app.settings.editor_font_size == 15.0
+
+            settings_ui_on(mut app, .Text { key: .TerminalShell, value: "/bin/zsh " }, mut cmds)
+            assert app.settings_ui.draft(.TerminalShell) == .Some("/bin/zsh ")
+            assert app.settings.terminal_shell != "/bin/zsh"
+            settings_ui_on(mut app, .Close, mut cmds)
+            assert !app.settings_ui.open && app.settings_ui.drafts.is_empty()
+            assert app.settings.terminal_shell == "/bin/zsh"
+            assert app.toasts.is_empty()
+        }
+    }
+}
+
+test "the theme menu lists themes with the current one checked and picks through settings" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = std.path.join(cfg, "brio/settings.json")
+            assert settings_user_path() == .Some(path.clone())
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            settings_ui_on(mut app, .Menu { key: .Theme, x: 10.0, y: 20.0 }, mut cmds)
+            let .Some(menu) = std.mem.take(mut app.menu) else {
+                assert false
+                return
+            }
+            assert menu.x == 10.0 && menu.y == 20.0
+            let labels = menu.items.map { it => it.label.clone() }
+            assert labels.len() >= 18
+            assert labels[0] == "Dark"
+            assert labels.contains("Night") && labels.contains("Day") && labels.contains("Rice Paper") && labels.contains("Paper") && labels.contains("Light")
+            assert menu.items[0].icon == .Some(Icon.Check)
+            let light_ix: Option<u64> = for k in 0..menu.items.len() { if menu.items[k].label == "Light" { break .Some(k) } } else { .None }
+            let .Some(li) = light_ix else { assert false; return }
+            assert menu.items[li].icon.is_none()
+            let items = menu.items
+            let light = items.try_remove(li) ?? MenuItem {}
+            let .Some(Msg.Settings(m)) = move light.msg else {
+                assert false
+                return
+            }
+            settings_ui_on(mut app, m, mut cmds)
+            assert !app.theme.dark && app.settings.appearance == SettingsAppearance.Light
+            assert (std.sys.Fs.read_text(path) ?? "").contains("\"workbench.lightTheme\": \"light\"")
+        }
+    }
+}
+
+test "a malformed user settings file is reported and left untouched" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = std.path.join(cfg, "brio/settings.json")
+            assert settings_user_path() == .Some(path.clone())
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "") ?? ()
+            std.sys.write_text(path, "{\"editor.tabSize\": ") ?? ()
+            settings_ui_on(mut app, .Toggle(.WordWrap), mut cmds)
+            assert app.toasts.len() == 1 && app.toasts[0].kind == ToastKind.Error
+            assert !app.settings.word_wrap
+            assert (std.sys.Fs.read_text(path) ?? "") == "{\"editor.tabSize\": "
+        }
+    }
+}
+
+test "trust buttons grant and revoke the project folder" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert settings_user_path() == .Some(std.path.join(cfg, "brio/settings.json"))
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            settings_ui_open(mut app, mut cmds)
+            settings_ui_on(mut app, .Trust(true), mut cmds)
+            assert app.settings_ui.trusted && trust_is_trusted(app.root)
+            settings_ui_on(mut app, .Trust(false), mut cmds)
+            assert !app.settings_ui.trusted && !trust_is_trusted(app.root)
+        }
+    }
+}
+
+test "every settings page, search results and a menu draw headlessly" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert settings_user_path() == .Some(std.path.join(cfg, "brio/settings.json"))
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            settings_ui_open(mut app, mut cmds)
+            app.lsps.push(LspSlotInfo { lang: "rust", program: "rust-analyzer", ready: true })
+            app.settings.formatters.push(SettingsTool { lang_id: "go", command: "gofmt", args: ["-s"] })
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            for p in SETTINGS_PAGES {
+                app.settings_ui.page = p
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+                w.invalidate()
+            }
+            settings_ui_on(mut app, .Query("font"), mut cmds)
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+            settings_ui_on(mut app, .Query("zzz"), mut cmds)
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+            settings_ui_on(mut app, .Menu { key: .TabSize, x: 900.0, y: 300.0 }, mut cmds)
+            assert app.menu.is_some()
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        }
+    }
+}

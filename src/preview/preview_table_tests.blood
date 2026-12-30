@@ -1,0 +1,91 @@
+namespace brio
+
+test "table_preview_parse handles RFC 4180 CSV with quotes commas and escaped quotes" {
+    let src = "Name,Score,Note\n\"Alice, A.\",10,\"likes \"\"quotes\"\"\"\nBob,2,plain\n"
+    let t = table_preview_parse(src, ',')
+    assert t.delimiter == ','
+    assert t.headers == ["Name", "Score", "Note"]
+    assert t.rows.len() == 2
+    assert t.rows[0] == ["Alice, A.", "10", "likes \"quotes\""]
+    assert t.rows[1] == ["Bob", "2", "plain"]
+    assert t.col_widths == [9, 5, 14]
+}
+
+test "table_preview_parse handles TSV BOM and width capping" {
+    let long_cell = "123456789012345678901234567890123456789012345678901234567890"
+    let src = "A\tLongCol\n1\t${long_cell}\n"
+    let t = table_preview_parse(src, '\t')
+    assert t.delimiter == '\t'
+    assert t.headers == ["A", "LongCol"]
+    assert t.rows.len() == 1
+    assert t.rows[0][0] == "1"
+    assert t.rows[0][1] == long_cell
+    // Minimum width is 3, maximum width is 48.
+    assert t.col_widths == [3, 48]
+
+    let empty = table_preview_parse("", ',')
+    assert empty.headers.is_empty()
+    assert empty.rows.is_empty()
+    assert empty.col_widths.is_empty()
+}
+
+test "table_preview_parse falls back gracefully on malformed CSV" {
+    let bad = "k,v\n\"unclosed,1\n"
+    let t = table_preview_parse(bad, ',')
+    assert t.headers == ["k", "v"]
+    assert t.rows.len() == 1
+}
+
+test "table_preview_visible_rows filters case-insensitively and sorts numerically" {
+    let src = "Item,Price,Qty\nWidget,10.5,2\nGadget,2.25,10\nBolt,-1.5,100\nWrench,10.5,5\n"
+    let t = table_preview_parse(src, ',')
+
+    // Default: all rows in source order.
+    assert table_preview_visible_rows(t) == [0, 1, 2, 3]
+
+    // Numeric ascending sort on Qty (col 2): 2, 5, 10, 100 (NOT lexicographic 10, 100, 2, 5!).
+    t.sort_col = .Some(2)
+    t.sort_desc = false
+    assert table_preview_visible_rows(t) == [0, 3, 1, 2]
+
+    // Numeric descending sort on Price (col 1) with stable tie-break between Widget(0) and Wrench(3).
+    t.sort_col = .Some(1)
+    t.sort_desc = true
+    assert table_preview_visible_rows(t) == [0, 3, 1, 2]
+
+    // Numeric ascending sort on Price (col 1): -1.5, 2.25, 10.5(0), 10.5(3).
+    t.sort_desc = false
+    assert table_preview_visible_rows(t) == [2, 1, 0, 3]
+
+    // Text sort on Item (col 0).
+    t.sort_col = .Some(0)
+    t.sort_desc = false
+    assert table_preview_visible_rows(t) == [2, 1, 0, 3]
+
+    // Case-insensitive substring filter across any cell + sort.
+    t.filter = "w"
+    assert table_preview_visible_rows(t) == [0, 3]
+    t.filter = "GADGET"
+    t.sort_col = .None
+    assert table_preview_visible_rows(t) == [1]
+    t.filter = "nomatch"
+    assert table_preview_visible_rows(t).is_empty()
+}
+
+test "table_preview_visible_rows handles ragged rows when sorting" {
+    let src = "A,B\nx,20\ny\nz,3\n"
+    let t = table_preview_parse(src, ',')
+    t.sort_col = .Some(1)
+    let vis = table_preview_visible_rows(t)
+    assert vis.len() == 3
+}
+
+test "table_preview_is_table_path recognizes csv and tsv case-insensitively" {
+    assert table_preview_is_table_path("data.csv")
+    assert table_preview_is_table_path("/tmp/report.CSV")
+    assert table_preview_is_table_path("dir/values.tsv")
+    assert table_preview_is_table_path("dir/VALUES.TSV")
+    assert !table_preview_is_table_path("readme.md")
+    assert !table_preview_is_table_path("data.csv.bak")
+    assert !table_preview_is_table_path("")
+}

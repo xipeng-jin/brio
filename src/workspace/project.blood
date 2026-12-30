@@ -1,0 +1,1694 @@
+/// Project model for the sidebar and pickers: the lazily loaded file tree (`ProjectTree`),
+/// quick open over a flat file list (`project_list_files`, `ProjectFileIndex`,
+/// `project_parse_goto`), project-wide search and replace (`ProjectSearchJob`, `project_search`,
+/// `project_replace_all`), and the tree's file operations (`project_create_file`,
+/// `project_rename`, `project_trash`, ...), which never act outside the project roots.
+/// Ignore rules come from `pkg/walk` (`.gitignore`, nested ignores, `.git/info/exclude`,
+/// `.ignore`) plus VS Code-style `files.exclude` globs (`(glob, enabled)` pairs from settings).
+namespace brio
+
+/// Files larger than this are never searched.
+pub const PROJECT_SEARCH_MAX_FILE: u64 = 8_388_608
+/// Longest file or folder name the file operations accept, in bytes.
+pub const PROJECT_NAME_MAX: u64 = 255
+/// Bytes probed for a NUL to classify a file as binary.
+priv const PROJECT_BINARY_PROBE: u64 = 8192
+/// Longest preview a search hit carries, in bytes (ellipses excluded).
+priv const PROJECT_PREVIEW_MAX: u64 = 240
+/// Bytes of context kept before a hit when a long line is cut.
+priv const PROJECT_PREVIEW_LEAD: u64 = 60
+/// Names tried for a trash entry or a duplicate before giving up.
+priv const PROJECT_NAME_TRIES: u64 = 1000
+/// Folder nesting a duplicated folder may have.
+priv const PROJECT_COPY_MAX_DEPTH: u64 = 64
+/// Permission bits for new files when the original's are unknown (`0o644`).
+priv const PROJECT_FILE_MODE: u32 = 420
+/// Permission bits for trash folders (`0o700`).
+priv const PROJECT_TRASH_MODE: u32 = 448
+
+/// A cheap change detector for one path: byte length, modification time and inode. A rewrite,
+/// replacement or resize changes it (within the file system's mtime granularity).
+@derive(Copy, Eq, Show)
+pub struct ProjectFileStamp {
+    pub len: u64
+    pub mtime_ns: i64
+    pub inode: u64 = 0
+}
+
+pub fn ProjectFileStamp.from_stat(st: std.sys.Stat) -> ProjectFileStamp {
+    ProjectFileStamp { len: st.len, mtime_ns: st.modified.ns, inode: st.inode }
+}
+
+/// The stamp of `path` (following symlinks); `None` when it cannot be stat'ed.
+pub fn project_file_stamp(path: str) -> Option<ProjectFileStamp> needs { std.sys.Fs } {
+    let .Some(st) = project_stat_follow(path) else { return .None }
+    .Some(ProjectFileStamp.from_stat(st))
+}
+
+/// Metadata of what `path` names, following symlinks (`std.sys.Fs.stat` is `lstat`).
+priv fn project_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+/// True when `path` no longer has `stamp` (edited, replaced or gone since it was taken).
+pub fn project_file_changed(path: str, stamp: ProjectFileStamp) -> bool needs { std.sys.Fs } {
+    project_file_stamp(path) != .Some(stamp)
+}
+
+/// Index of one node in a `ProjectTree` arena.
+@derive(Copy, Eq, Hash, Show)
+pub struct ProjectNodeId { priv raw: u32 }
+
+pub fn ProjectNodeId.from_index(i: u64) -> ProjectNodeId { ProjectNodeId { raw: i.to_u32() } }
+
+pub fn ProjectNodeId.index(id: ProjectNodeId) -> u64 { id.raw.to_u64() }
+
+/// One file or folder. `path` is absolute (as given for the root), `rel` is relative to its root
+/// folder (`""` for the root itself). Children are kept sorted: folders first, then a
+/// case-insensitive natural order. `ignored` marks entries hidden by `.gitignore`-style rules
+/// (still listed, for dimming); `files.exclude` matches are not listed at all.
+pub struct ProjectNode {
+    pub name: str
+    pub path: str
+    pub rel: str
+    pub is_dir: bool
+    pub depth: u64
+    pub parent: Option<ProjectNodeId>
+    pub root: ProjectNodeId
+    pub expanded: bool = false
+    pub children_loaded: bool = false
+    pub ignored: bool = false
+    pub children: Vec<ProjectNodeId> = []
+    /// The folder's stamp when its children were last listed (see `ProjectTree.refresh_stale`).
+    pub stamp: Option<ProjectFileStamp> = .None
+}
+
+/// One displayed tree row, in display order (see `ProjectTree.visible_rows`).
+@derive(Eq, Show)
+pub struct ProjectRow {
+    pub id: ProjectNodeId
+    pub depth: u64
+    pub name: str
+    pub is_dir: bool
+    pub expanded: bool
+    pub ignored: bool
+}
+
+/// A multi-root file tree stored as a flat arena. Nodes dropped by `refresh` stay in the arena
+/// but become unreachable from `roots`.
+pub struct ProjectTree {
+    pub nodes: Vec<ProjectNode> = []
+    pub roots: Vec<ProjectNodeId> = []
+    pub excludes: Vec<walk.Glob> = []
+}
+
+priv struct ProjectListed {
+    priv name: str
+    priv is_dir: bool
+    priv ignored: bool
+}
+
+/// Compiles enabled `files.exclude`-style `(glob, enabled)` pairs into walk globs.
+pub fn project_exclude_globs(excludes: [(str, bool)]) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = []
+    for e in excludes {
+        if e.1 && e.0.len() > 0 { out.push(walk.Glob.parse(e.0)) }
+    }
+    out
+}
+
+/// An empty tree over `roots` (nothing listed yet) with `excludes` as `files.exclude`.
+pub fn ProjectTree.new(roots: [str], excludes: [(str, bool)]) -> ProjectTree {
+    let t = ProjectTree { nodes: [], roots: [], excludes: project_exclude_globs(excludes) }
+    for r in roots {
+        let _ = t.add_root(r)
+    }
+    t
+}
+
+/// A tree over `roots` with every root folder expanded (its children listed).
+pub fn ProjectTree.open(roots: [str], excludes: [(str, bool)]) -> ProjectTree needs { std.sys.Fs } {
+    let t = ProjectTree.new(roots, excludes)
+    for i in 0..t.roots.len() {
+        let id = t.roots[i]
+        t.expand(id)
+    }
+    t
+}
+
+/// Adds another root folder (multi-root workspace); it starts collapsed.
+pub fn ProjectTree.add_root(mut t: ProjectTree, path: str) -> ProjectNodeId {
+    let p = std.path.normalize(path)
+    let name = std.path.file_name(p) ?? p.clone()
+    let id = ProjectNodeId.from_index(t.nodes.len())
+    t.nodes.push(ProjectNode { name, path: p, rel: "", is_dir: true, depth: 0, parent: .None, root: id })
+    t.roots.push(id)
+    id
+}
+
+/// Lists a folder's children (loading them once) and marks it expanded. Unreadable folders
+/// expand empty.
+pub fn ProjectTree.expand(mut t: ProjectTree, id: ProjectNodeId) needs { std.sys.Fs } {
+    let i = id.index()
+    if i >= t.nodes.len() || !t.nodes[i].is_dir { return }
+    if !t.nodes[i].children_loaded { project_tree_load(mut t, id) }
+    t.nodes[i].expanded = true
+}
+
+/// Hides a folder's children; they stay loaded.
+pub fn ProjectTree.collapse(mut t: ProjectTree, id: ProjectNodeId) {
+    let i = id.index()
+    if i < t.nodes.len() { t.nodes[i].expanded = false }
+}
+
+/// Expands a collapsed folder or collapses an expanded one; files are left alone.
+pub fn ProjectTree.toggle(mut t: ProjectTree, id: ProjectNodeId) needs { std.sys.Fs } {
+    let i = id.index()
+    if i >= t.nodes.len() || !t.nodes[i].is_dir { return }
+    if t.nodes[i].expanded { t.collapse(id) } else { t.expand(id) }
+}
+
+/// The loaded node at absolute `path`, if its ancestors are loaded.
+pub fn ProjectTree.find(t: ProjectTree, path: str) -> Option<ProjectNodeId> {
+    let p = std.path.normalize(path)
+    for r in t.roots {
+        let .Some(rel) = project_rel_under(t.nodes[r.index()].path, p) else { continue }
+        if rel.is_empty() { return .Some(r) }
+        let cur = r
+        let found = for comp in rel.split("/") {
+            match project_tree_child(t, cur, comp) {
+                .Some(c) => cur = c,
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if found { return .Some(cur) }
+    }
+    .None
+}
+
+/// Loads and expands every ancestor folder of absolute `path`, returning its node (the editor
+/// calls this to sync the tree with the active file). `None` when outside every root or missing.
+pub fn ProjectTree.reveal(mut t: ProjectTree, path: str) -> Option<ProjectNodeId> needs { std.sys.Fs } {
+    let p = std.path.normalize(path)
+    for ri in 0..t.roots.len() {
+        let r = t.roots[ri]
+        let .Some(rel) = project_rel_under(t.nodes[r.index()].path, p) else { continue }
+        let cur = r
+        if rel.is_empty() { return .Some(cur) }
+        for comp in rel.split("/") {
+            t.expand(cur)
+            match project_tree_child(t, cur, comp) {
+                .Some(c) => cur = c,
+                .None => return .None,
+            }
+        }
+        return .Some(cur)
+    }
+    .None
+}
+
+/// Re-lists the folder at absolute `path` (or the parent folder of a file) after a change on
+/// disk, keeping the ids and expansion of children that still exist. A `path` that no longer
+/// exists re-lists its parent, so deleted or moved entries disappear. Unloaded folders are
+/// left for their next expand.
+pub fn ProjectTree.refresh(mut t: ProjectTree, path: str) needs { std.sys.Fs } {
+    let gone = !(std.sys.Fs.exists(path) ?? false)
+    let direct: Option<ProjectNodeId> = if gone { .None } else { t.find(path) }
+    let target = match direct {
+        .Some(id) => id,
+        .None => {
+            let .Some(parent) = std.path.parent_view(path) else { return }
+            let .Some(pid) = t.find(parent) else { return }
+            pid
+        },
+    }
+    let i = target.index()
+    let dir_id = if t.nodes[i].is_dir {
+        target
+    } else {
+        let .Some(pid) = t.nodes[i].parent else { return }
+        pid
+    }
+    if t.nodes[dir_id.index()].children_loaded { project_tree_load(mut t, dir_id) }
+}
+
+/// Re-lists folder `id` when its children are loaded (ids and expansion of surviving children
+/// are kept); unloaded folders and files are left alone.
+pub fn ProjectTree.refresh_folder(mut t: ProjectTree, id: ProjectNodeId) needs { std.sys.Fs } {
+    let i = id.index()
+    if i >= t.nodes.len() || !t.nodes[i].is_dir || !t.nodes[i].children_loaded { return }
+    project_tree_load(mut t, id)
+}
+
+/// Re-lists only the loaded folders whose stamp changed since they were listed (one `stat` per
+/// loaded folder, nothing else is read) and returns how many were re-listed. Cheap enough to
+/// call on window focus or a slow timer when no file watcher is running. Edits inside a file do
+/// not change its folder's stamp; use `project_file_changed` for open files.
+pub fn ProjectTree.refresh_stale(mut t: ProjectTree) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let stack: Vec<ProjectNodeId> = []
+    for r in t.roots { stack.push(r) }
+    while (try stack.pop()).ok() is .Some(id) {
+        let i = id.index()
+        if !t.nodes[i].children_loaded { continue }
+        if project_file_stamp(t.nodes[i].path) != t.nodes[i].stamp {
+            project_tree_load(mut t, id)
+            n += 1
+        }
+        for c in t.nodes[i].children {
+            if t.nodes[c.index()].is_dir { stack.push(c) }
+        }
+    }
+    n
+}
+
+/// Re-lists every loaded folder (for example after a `.gitignore` or settings change).
+pub fn ProjectTree.refresh_all(mut t: ProjectTree) needs { std.sys.Fs } {
+    let stack: Vec<ProjectNodeId> = []
+    for r in t.roots { stack.push(r) }
+    while (try stack.pop()).ok() is .Some(id) {
+        if !t.nodes[id.index()].children_loaded { continue }
+        project_tree_load(mut t, id)
+        for c in t.nodes[id.index()].children {
+            if t.nodes[c.index()].is_dir { stack.push(c) }
+        }
+    }
+}
+
+/// Replaces the `files.exclude` globs and re-lists every loaded folder.
+pub fn ProjectTree.set_excludes(mut t: ProjectTree, excludes: [(str, bool)]) needs { std.sys.Fs } {
+    t.excludes = project_exclude_globs(excludes)
+    t.refresh_all()
+}
+
+/// Rows to draw, in display order. With one root folder the root itself is omitted and its
+/// children start at depth 0; with several roots each root is a depth-0 row.
+pub fn ProjectTree.visible_rows(t: ProjectTree) -> Vec<ProjectRow> {
+    let out: Vec<ProjectRow> = []
+    let stack: Vec<ProjectNodeId> = []
+    let single = t.roots.len() == 1
+    if single {
+        project_push_children_rev(t, t.roots[0], mut stack)
+    } else {
+        let k = t.roots.len()
+        while k > 0 {
+            k -= 1
+            stack.push(t.roots[k])
+        }
+    }
+    while (try stack.pop()).ok() is .Some(id) {
+        let n = t.nodes[id.index()]
+        let depth = if single { n.depth - 1 } else { n.depth }
+        out.push(ProjectRow { id, depth, name: n.name.clone(), is_dir: n.is_dir, expanded: n.expanded, ignored: n.ignored })
+        if n.is_dir && n.expanded { project_push_children_rev(t, id, mut stack) }
+    }
+    out
+}
+
+priv fn project_push_children_rev(t: ProjectTree, id: ProjectNodeId, mut stack: Vec<ProjectNodeId>) {
+    let kids = t.nodes[id.index()].children
+    let k = kids.len()
+    while k > 0 {
+        k -= 1
+        stack.push(kids[k])
+    }
+}
+
+priv fn project_tree_child(t: ProjectTree, id: ProjectNodeId, name: str) -> Option<ProjectNodeId> {
+    for c in t.nodes[id.index()].children {
+        if t.nodes[c.index()].name == name { return .Some(c) }
+    }
+    .None
+}
+
+/// `p` relative to `root` (`""` when equal), or `None` when `p` is outside `root`.
+priv fn project_rel_under(root: str, p: str) -> Option<str> {
+    if p == root { return .Some("") }
+    if root == "/" {
+        return if p.starts_with("/") { .Some(p[1..].clone()) } else { .None }
+    }
+    if p.len() > root.len() && p.starts_with(root) && p.byte(root.len()) == '/' {
+        return .Some(p[root.len() + 1..].clone())
+    }
+    .None
+}
+
+/// (Re)lists the children of folder `id`, reusing child nodes whose name and kind survive.
+priv fn project_tree_load(mut t: ProjectTree, id: ProjectNodeId) needs { std.sys.Fs } {
+    let i = id.index()
+    let dir = t.nodes[i].path.clone()
+    let rel = t.nodes[i].rel.clone()
+    let depth = t.nodes[i].depth + 1
+    let root = t.nodes[i].root
+    t.nodes[i].stamp = project_file_stamp(dir)
+    let listed = project_list_dir(dir, rel, t.excludes)
+    let old: Vec<ProjectNodeId> = std.mem.replace(mut t.nodes[i].children, [])
+    // Child names are unique within a folder, so one map lookup per entry finds its old node.
+    let old_by_name: Map<str, ProjectNodeId> = Map.new()
+    for o in old { old_by_name.insert(t.nodes[o.index()].name.clone(), o) }
+    let fresh: Vec<ProjectNodeId> = Vec.with_capacity(listed.len())
+    for e in listed {
+        let reuse: Option<ProjectNodeId> = match old_by_name.lookup(e.name) {
+            .Some(o) => if t.nodes[o.index()].is_dir == e.is_dir { .Some(o) } else { .None },
+            .None => .None,
+        }
+        match reuse {
+            .Some(o) => {
+                t.nodes[o.index()].ignored = e.ignored
+                fresh.push(o)
+            },
+            .None => {
+                let cid = ProjectNodeId.from_index(t.nodes.len())
+                let crel = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+                t.nodes.push(ProjectNode {
+                    name: e.name.clone(), path: std.path.join(dir, e.name), rel: crel, is_dir: e.is_dir,
+                    depth, parent: .Some(id), root, ignored: e.ignored,
+                })
+                fresh.push(cid)
+            },
+        }
+    }
+    t.nodes[i].children = fresh
+    t.nodes[i].children_loaded = true
+}
+
+/// One folder's entries, sorted for display, minus `excludes` matches, with gitignore verdicts
+/// taken from a one-level `walk.Walk` (which also reads ancestor ignore files).
+priv fn project_list_dir(dir: str, rel: str, excludes: Vec<walk.Glob>) -> Vec<ProjectListed> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let kept: Set<str> = []
+    let opts = walk.Options.from_strs([dir.clone()])
+    opts.hidden = true
+    opts.gitignore = .Always
+    opts.max_depth = .Some(1)
+    opts.sorted = false
+    let w = walk.Walk.new(opts)
+    while w.next() is .Some(e) {
+        let _ = kept.insert(e.name.to_str_lossy())
+    }
+    let out: Vec<ProjectListed> = []
+    for e in entries {
+        let is_dir = match e.kind {
+            .Dir => true,
+            .Symlink => {
+                let target = std.path.join(dir, e.name)
+                project_stat_follow(target) is .Some(st) && st.kind is std.sys.FileKind.Dir
+            },
+            .File | .Other => false,
+        }
+        let crel = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let kind: walk.EntryKind = if is_dir { .Dir } else { .File }
+        if walk.excluded(excludes, crel, kind) { continue }
+        out.push(ProjectListed { name: e.name.clone(), is_dir, ignored: !kept.contains(e.name) })
+    }
+    out.sort_by { a, b => project_entry_cmp(a.is_dir, a.name, b.is_dir, b.name) }
+    out
+}
+
+priv fn project_entry_cmp(a_dir: bool, a: str, b_dir: bool, b: str) -> Ordering {
+    if a_dir != b_dir { return if a_dir { .Less } else { .Greater } }
+    project_natural_cmp(a, b)
+}
+
+priv fn project_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Case-insensitive natural order: digit runs compare by value (`file2` < `file10`), other bytes
+/// by ASCII-folded value; ties fall back to plain byte order so the order is total.
+pub fn project_natural_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if project_is_digit(ca) && project_is_digit(cb) {
+            let si = i
+            while si < a.len() && a.byte(si) == '0' { si += 1 }
+            let sj = j
+            while sj < b.len() && b.byte(sj) == '0' { sj += 1 }
+            let ei = si
+            while ei < a.len() && project_is_digit(a.byte(ei)) { ei += 1 }
+            let ej = sj
+            while ej < b.len() && project_is_digit(b.byte(ej)) { ej += 1 }
+            let la = ei - si
+            let lb = ej - sj
+            if la != lb { return la.cmp(lb) }
+            for k in 0..la {
+                let da = a.byte(si + k)
+                let db = b.byte(sj + k)
+                if da != db { return da.cmp(db) }
+            }
+            i = ei
+            j = ej
+        } else {
+            let la = std.text.ascii_lower(ca)
+            let lb = std.text.ascii_lower(cb)
+            if la != lb { return la.cmp(lb) }
+            i += 1
+            j += 1
+        }
+    }
+    let ra = a.len() - i
+    let rb = b.len() - j
+    if ra != rb { return ra.cmp(rb) }
+    a.cmp(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quick open
+// ---------------------------------------------------------------------------------------------
+
+/// Every file under `root` as a root-relative path, in sorted walk order, honoring ignore files
+/// and `excludes` (pass `Settings.search_excludes()` to honor `search.exclude` too, as VS Code's
+/// quick open does); `.git` is never entered and symlinks are not followed (a symlink to a
+/// folder is left out). `limit` caps the count (`0` = no cap).
+pub fn project_list_files(root: str, excludes: [(str, bool)], limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.from_strs([root.clone()])
+    opts.hidden = true
+    opts.gitignore = .Always
+    opts.excludes = project_exclude_globs(excludes)
+    let w = walk.Walk.new(opts)
+    let out: Vec<str> = []
+    while w.next() is .Some(e) {
+        if e.kind is std.sys.FileKind.Dir { continue }
+        if e.kind is std.sys.FileKind.Symlink {
+            let target = project_stat_follow(e.path.to_str_lossy())
+            if target is .Some(st) && st.kind is std.sys.FileKind.Dir { continue }
+        }
+        out.push(e.rel.to_str_lossy())
+        if limit > 0 && out.len() >= limit { break }
+    }
+    out
+}
+
+/// One quick-open result: `path_ix` indexes the file list, `positions` are byte offsets of the
+/// matched characters inside that path (for highlighting).
+@derive(Eq, Show)
+pub struct ProjectMatch {
+    pub path_ix: u64
+    pub score: i64
+    pub positions: Vec<u64>
+}
+
+/// A file list prepared for repeated quick-open queries (basename offsets precomputed).
+pub struct ProjectFileIndex {
+    pub files: Vec<str>
+    priv name_at: Vec<u64>
+}
+
+@derive(Copy)
+priv struct ProjectRanked {
+    priv ix: u64
+    priv score: i64
+    priv from_name: bool
+    /// Position in the caller's recent list (`u64.MAX` when not recent).
+    priv recent: u64
+}
+
+/// What quick open remembers between keystrokes: the files the previous needle matched. A
+/// fuzzy match of `abc` is always a match of `ab`, so a query that extends the previous one only
+/// rescans those files. Start a fresh cache whenever the file index is rebuilt.
+pub struct ProjectQuickCache {
+    priv needle: str = ""
+    priv hits: Vec<u64> = []
+    priv files_len: u64 = 0
+    priv valid: bool = false
+}
+
+pub fn ProjectQuickCache.new() -> ProjectQuickCache { ProjectQuickCache {} }
+
+/// A quick-open input split into its file query and an optional position, both 1-based as typed:
+/// `src/a.rs:12`, `src/a.rs:12:4`, `a.rs#L12` (GitHub style, also `#L12C4` and `#L12-L20`),
+/// or `:42` (a line in the current file; `query` is empty). A trailing `:` while typing is
+/// dropped; `0` and unparsable numbers give no position.
+@derive(Eq, Show)
+pub struct ProjectGoto {
+    pub query: str
+    pub line: Option<u64> = .None
+    pub col: Option<u64> = .None
+}
+
+/// Indexes `files` (root-relative paths) for `ProjectFileIndex.query`.
+pub fn ProjectFileIndex.new(move files: Vec<str>) -> ProjectFileIndex {
+    let name_at: Vec<u64> = Vec.with_capacity(files.len())
+    for f in files { name_at.push(project_name_start(f)) }
+    ProjectFileIndex { files, name_at }
+}
+
+/// Fuzzy-ranks the files against `query`, best first, at most `limit` results (`0` = all).
+/// Whitespace in the query is ignored; a match inside the file name outranks one spread over
+/// directories. An empty query keeps the input order.
+pub fn ProjectFileIndex.query(ix: ProjectFileIndex, query: str, limit: u64) -> Vec<ProjectMatch> {
+    let cache = ProjectQuickCache.new()
+    project_rank(ix.files.view_of(), ix.name_at.view_of(), query, limit, [], mut cache)
+}
+
+/// `ProjectFileIndex.query` for typing: `recent` lists root-relative paths most recent first.
+/// An empty query lists the recent files that are in the index first (in that order), then the
+/// rest in index order; otherwise a more recent file wins ties in score. `cache` carries the
+/// previous keystroke's matches (see `ProjectQuickCache`).
+pub fn ProjectFileIndex.query_recent(ix: ProjectFileIndex, query: str, recent: [str], limit: u64, mut cache: ProjectQuickCache) -> Vec<ProjectMatch> {
+    project_rank(ix.files.view_of(), ix.name_at.view_of(), query, limit, recent, mut cache)
+}
+
+/// Splits a quick-open input into its file query and position (see `ProjectGoto`).
+pub fn project_parse_goto(text: str) -> ProjectGoto {
+    let t = text.trim()
+    let b: [u8] = t
+    let end = b.len()
+    if end > 0 && b[end - 1] == ':' { end -= 1 }
+    let d2 = project_digits_back(b, end)
+    if d2 < end && d2 > 0 && b[d2 - 1] == ':' {
+        let last = project_positive(t[d2..end])
+        let c1 = d2 - 1
+        let d1 = project_digits_back(b, c1)
+        if d1 < c1 && d1 > 0 && b[d1 - 1] == ':' {
+            return ProjectGoto { query: t[0..d1 - 1].trim(), line: project_positive(t[d1..c1]), col: last }
+        }
+        return ProjectGoto { query: t[0..c1].trim(), line: last }
+    }
+    let h = std.bytes.find(b, 0, end, b"#L")
+    if h < end {
+        let ls = h + 2
+        let le = ls
+        while le < end && project_is_digit(b[le]) { le += 1 }
+        if le > ls && (le == end || b[le] == '-' || b[le] == 'C') {
+            let col: Option<u64> = if le < end && b[le] == 'C' {
+                let cs = le + 1
+                let ce = cs
+                while ce < end && project_is_digit(b[ce]) { ce += 1 }
+                if ce > cs { project_positive(t[cs..ce]) } else { .None }
+            } else {
+                .None
+            }
+            return ProjectGoto { query: t[0..h].trim(), line: project_positive(t[ls..le]), col }
+        }
+    }
+    ProjectGoto { query: t[0..end].trim() }
+}
+
+/// Start of the run of ASCII digits ending at `end`.
+priv fn project_digits_back(b: [u8], end: u64) -> u64 {
+    let k = end
+    while k > 0 && project_is_digit(b[k - 1]) { k -= 1 }
+    k
+}
+
+priv fn project_positive(digits: str) -> Option<u64> {
+    let v = std.num.parse_u64(digits) ?? 0
+    if v == 0 { .None } else { .Some(v) }
+}
+
+priv fn project_name_start(p: str) -> u64 {
+    let k = p.len()
+    while k > 0 {
+        if p.byte(k - 1) == '/' { return k }
+        k -= 1
+    }
+    0
+}
+
+priv fn project_better(a: ProjectRanked, b: ProjectRanked, files: [str]) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.recent != b.recent { return a.recent < b.recent }
+    let la = files[a.ix].len()
+    let lb = files[b.ix].len()
+    if la != lb { return la < lb }
+    a.ix < b.ix
+}
+
+priv fn project_rank(files: [str], name_at: [u64], query: str, limit: u64, recent: [str], mut cache: ProjectQuickCache) -> Vec<ProjectMatch> {
+    let needle: str = ""
+    for p in std.text.split_whitespace(query) { needle.push(p) }
+    let ranks: Map<str, u64> = Map.new()
+    for k in 0..recent.len() {
+        if !ranks.contains(recent[k]) { ranks.insert(recent[k].clone(), k) }
+    }
+    let out: Vec<ProjectMatch> = []
+    if needle.is_empty() {
+        cache.valid = false
+        let firsts: Vec<(u64, u64)> = []
+        if ranks.len() > 0 {
+            for i in 0..files.len() {
+                if ranks.lookup(files[i]) is .Some(rk) { firsts.push((rk, i)) }
+            }
+            firsts.sort_by { a, b => a.0.cmp(b.0) }
+        }
+        for f in firsts {
+            if limit > 0 && out.len() >= limit { return out }
+            out.push(ProjectMatch { path_ix: f.1, score: 0, positions: [] })
+        }
+        for i in 0..files.len() {
+            if limit > 0 && out.len() >= limit { break }
+            if ranks.len() > 0 && ranks.contains(files[i]) { continue }
+            out.push(ProjectMatch { path_ix: i, score: 0, positions: [] })
+        }
+        return out
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let name_bonus: i64 = 16 + 4 * needle.len().to_i64()
+    let top: Vec<ProjectRanked> = []
+    let narrow = cache.valid && cache.files_len == files.len() && needle.starts_with(cache.needle)
+    let prev: Vec<u64> = if narrow { std.mem.take(mut cache.hits) } else { [] }
+    let matched: Vec<u64> = []
+    let count = if narrow { prev.len() } else { files.len() }
+    for k in 0..count {
+        let i = if narrow { prev[k] } else { k }
+        if i >= files.len() || i >= name_at.len() { continue }
+        let f = files[i]
+        let .Some(path_score) = m.score_only(needle, f) else { continue }
+        matched.push(i)
+        let rk = if ranks.len() > 0 { ranks.lookup(f) ?? std.u64.MAX } else { std.u64.MAX }
+        let cand = ProjectRanked { ix: i, score: path_score, from_name: false, recent: rk }
+        let at = name_at[i]
+        if at > 0 {
+            let name: view str = f[at..]
+            if m.score_only(needle, name) is .Some(ns) && ns + name_bonus > path_score {
+                cand = ProjectRanked { ix: i, score: ns + name_bonus, from_name: true, recent: rk }
+            }
+        } else {
+            cand = ProjectRanked { ix: i, score: path_score + name_bonus, from_name: false, recent: rk }
+        }
+        if limit > 0 && top.len() >= limit && !project_better(cand, top[top.len() - 1], files) { continue }
+        // Insertion step: append, then bubble up past every worse entry.
+        top.push(cand)
+        let pos = top.len() - 1
+        while pos > 0 && project_better(cand, top[pos - 1], files) {
+            top[pos] = top[pos - 1]
+            pos -= 1
+        }
+        top[pos] = cand
+        if limit > 0 && top.len() > limit { top.truncate(limit) }
+    }
+    cache.needle = needle.clone()
+    cache.hits = matched
+    cache.files_len = files.len()
+    cache.valid = true
+    for r in top {
+        let f = files[r.ix]
+        let positions: Vec<u64> = []
+        if r.from_name {
+            let at = name_at[r.ix]
+            let name: view str = f[at..]
+            if m.match_indices(needle, name) is .Some(hit) {
+                for p in hit.positions { positions.push(p + at) }
+            }
+        } else if m.match_indices(needle, f) is .Some(hit) {
+            positions = hit.positions
+        }
+        out.push(ProjectMatch { path_ix: r.ix, score: r.score, positions })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Project search
+// ---------------------------------------------------------------------------------------------
+
+/// A find-in-files request. `include_glob` / `exclude_glob` are comma-separated globs matched
+/// against root-relative paths (a bare name such as `src` also matches everything below it).
+pub struct ProjectSearchQuery {
+    pub pattern: str
+    pub regex: bool = false
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub include_glob: str = ""
+    pub exclude_glob: str = ""
+}
+
+/// One match. `line` is 0-based; `col_start`/`col_end` are byte columns in the original line
+/// (clipped to the line for multi-line matches) and `start`/`end` the match's byte offsets in the
+/// file (what `project_replace_spans` replaces). `preview` is the line text (leading indentation
+/// trimmed, long lines cut around the match with `…`, invalid UTF-8 shown as U+FFFD), and
+/// `preview_start`/`preview_end` locate the match inside `preview` (always on char boundaries).
+@derive(Eq, Show)
+pub struct ProjectSearchHit {
+    pub path: str
+    pub rel: str
+    pub line: u64
+    pub col_start: u64
+    pub col_end: u64
+    pub preview: str
+    pub preview_start: u64
+    pub preview_end: u64
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// One file with hits: its stamp when it was read (`None` when the text came from an open
+/// buffer, see `ProjectSearchJob.with_buffers`).
+@derive(Eq, Show)
+pub struct ProjectSearchFile {
+    pub path: str
+    pub rel: str
+    pub stamp: Option<ProjectFileStamp> = .None
+}
+
+/// Hits in walk order (files sorted per folder, hits in file order). `files` lists each file
+/// with hits once, in the same order. `truncated` is set when `max_hits` stopped the search early.
+pub struct ProjectSearchResult {
+    pub hits: Vec<ProjectSearchHit> = []
+    pub files: Vec<ProjectSearchFile> = []
+    pub files_searched: u64 = 0
+    pub files_matched: u64 = 0
+    pub truncated: bool = false
+}
+
+/// One row of the grouped search view: a folder, a file (`count` hits below it), or a hit
+/// (`hit_ix` into `ProjectSearchResult.hits`, `label` is its preview).
+@derive(Eq, Show)
+pub struct ProjectSearchTreeRow {
+    pub depth: u64
+    pub label: str
+    pub path: str
+    pub is_dir: bool
+    pub hit_ix: Option<u64>
+    pub count: u64
+}
+
+priv enum ProjectFinder {
+    Literal(str),
+    Regex(regex.Matcher),
+}
+
+/// The query's matcher: plain byte search for case-sensitive literals, otherwise a compiled
+/// `pkg/regex` matcher (escaped literal, `(?i)` for case folding, `word` for whole words).
+priv fn project_finder(q: ProjectSearchQuery) -> ProjectFinder fails { regex.Refused } {
+    if !q.regex && q.case_sensitive && !q.whole_word { return .Literal(q.pattern.clone()) }
+    let pat: str = if q.case_sensitive { "" } else { "(?i)" }
+    if q.regex { pat.push(q.pattern) } else { pat.push(project_regex_escape(q.pattern)) }
+    .Regex(regex.Matcher.compile(pat, regex.CompileOptions { word: q.whole_word, budget: .Runtime })?)
+}
+
+/// `s` with every regex metacharacter backslash-escaped.
+pub fn project_regex_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let meta: str = "\\.+*?()|[]{}^$#&-~ "
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.find_byte_in(meta, 0, meta.len(), c) < meta.len() { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Non-empty match spans of `f` in `data`, in order, appended to `out` (also used by the in-file
+/// find bar in `update.blood`).
+priv fn project_find_spans(f: ProjectFinder, data: [u8], mut out: Vec<(u64, u64)>) {
+    project_find_spans_capped(f, data, 0, mut out)
+}
+
+/// `project_find_spans` that stops once `out` holds `limit` spans (`0` = no cap), so a pattern
+/// like `.` on a large file allocates only what the hit cap can use.
+priv fn project_find_spans_capped(f: ProjectFinder, data: [u8], limit: u64, mut out: Vec<(u64, u64)>) {
+    let n = data.len()
+    match f {
+        .Literal(needle) => {
+            let k = needle.len()
+            if k == 0 { return }
+            let from: u64 = 0
+            while from + k <= n {
+                let at = std.bytes.find(data, from, n, needle)
+                if at >= n { break }
+                out.push((at, at + k))
+                if limit > 0 && out.len() >= limit { return }
+                from = at + k
+            }
+        },
+        .Regex(m) => {
+            let from: u64 = 0
+            while from <= n {
+                let .Some(sp) = m.find_bytes_at(data, from) else { break }
+                if sp.hi > sp.lo {
+                    out.push((sp.lo, sp.hi))
+                    if limit > 0 && out.len() >= limit { return }
+                    from = sp.hi
+                } else {
+                    from = sp.lo + 1
+                }
+            }
+        },
+    }
+}
+
+priv fn project_split_globs(text: str) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = []
+    for part in text.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        out.push(walk.Glob.parse(p))
+        let meta = std.text.find_byte_from(p, 0) { c => c == '*' || c == '?' || c == '[' || c == '{' }
+        if meta is .None && !p.ends_with("/") { out.push(walk.Glob.parse("$p/**")) }
+    }
+    out
+}
+
+priv fn project_glob_any(globs: Vec<walk.Glob>, rel: str) -> bool {
+    for g in globs {
+        if g.matches(rel, .File) { return true }
+    }
+    false
+}
+
+/// An incremental find-in-files run over one root: `start` compiles the query and each `step`
+/// searches a bounded number of files, so a UI can spread a search of a huge tree over several
+/// frames (or cancel it by dropping the job). The walk honors ignore files, `files.exclude` /
+/// `search.exclude` and the query's globs, never follows symlinks, and skips files over
+/// `PROJECT_SEARCH_MAX_FILE`, non-regular files, and files with a NUL in their first 8 KiB.
+pub struct ProjectSearchJob {
+    pub result: ProjectSearchResult = ProjectSearchResult {}
+    pub done: bool = false
+    priv finder: ProjectFinder
+    priv walk: walk.Walk
+    priv includes: Vec<walk.Glob> = []
+    priv max_hits: u64 = 0
+    priv buffers: Map<str, str> = Map.new()
+    priv spans: Vec<(u64, u64)> = []
+}
+
+/// A job for `query` under `root`; `max_hits` caps the hits (`0` = no cap). Fails only when a
+/// regex pattern does not compile. An empty pattern gives a finished job with no hits.
+pub fn ProjectSearchJob.start(root: str, query: ProjectSearchQuery, excludes: [(str, bool)], max_hits: u64) -> ProjectSearchJob fails { regex.Refused } {
+    if query.pattern.is_empty() {
+        return ProjectSearchJob { finder: .Literal(""), walk: walk.Walk.new(walk.Options.from_strs([])), done: true }
+    }
+    let finder = project_finder(query)?
+    let globs = project_exclude_globs(excludes)
+    globs.append_move(project_split_globs(query.exclude_glob))
+    let opts = walk.Options.from_strs([root.clone()])
+    opts.hidden = true
+    opts.gitignore = .Always
+    opts.excludes = globs
+    ProjectSearchJob { finder, walk: walk.Walk.new(opts), includes: project_split_globs(query.include_glob), max_hits }
+}
+
+/// Searches the text of open buffers instead of the disk copy for these `(absolute path, text)`
+/// pairs (files the walk reaches; their `ProjectSearchFile.stamp` is `None`).
+pub fn ProjectSearchJob.with_buffers(move job: ProjectSearchJob, buffers: [(str, str)]) -> ProjectSearchJob {
+    for b in buffers { job.buffers.insert(std.path.normalize(b.0), b.1.clone()) }
+    job
+}
+
+/// Searches up to `max_files` more files (`0` = every remaining file); returns `true` once the
+/// job is finished (walk exhausted or `max_hits` reached).
+pub fn ProjectSearchJob.step(mut job: ProjectSearchJob, max_files: u64) -> bool needs { std.sys.Fs } {
+    if job.done { return true }
+    let budget = max_files
+    while job.walk.next() is .Some(e) {
+        if !(e.kind is std.sys.FileKind.File) { continue }
+        let rel = e.rel.to_str_lossy()
+        if job.includes.len() > 0 && !project_glob_any(job.includes, rel) { continue }
+        let path = e.path.to_str_lossy()
+        if project_search_file(job.finder, job.buffers, path, rel, job.max_hits, mut job.spans, mut job.result) {
+            job.result.truncated = true
+            job.done = true
+            return true
+        }
+        if max_files > 0 {
+            budget -= 1
+            if budget == 0 { return false }
+        }
+    }
+    job.done = true
+    true
+}
+
+/// Searches every file under `root` at once (see `ProjectSearchJob`). Fails only when a regex
+/// pattern does not compile.
+pub fn project_search(
+    root: str, query: ProjectSearchQuery, excludes: [(str, bool)], max_hits: u64,
+) -> ProjectSearchResult needs { std.sys.Fs } fails { regex.Refused } {
+    let job = ProjectSearchJob.start(root, query, excludes, max_hits)?
+    let _ = job.step(0)
+    std.mem.replace(mut job.result, ProjectSearchResult {})
+}
+
+/// Searches one file into `res`; returns `true` when `max_hits` stopped the search.
+priv fn project_search_file(
+    f: ProjectFinder, buffers: Map<str, str>, path: str, rel: str, max_hits: u64,
+    mut spans: Vec<(u64, u64)>, mut res: ProjectSearchResult,
+) -> bool needs { std.sys.Fs } {
+    let stamp: Option<ProjectFileStamp> = .None
+    let data = std.bytes.Bytes.new()
+    match buffers.get_view(path) {
+        .Some(text) => data.push_str(text),
+        .None => {
+            let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+            if !(st.kind is std.sys.FileKind.File) || st.len > PROJECT_SEARCH_MAX_FILE { return false }
+            let .Some(bytes) = (try std.sys.Fs.read_regular_bounded(path, PROJECT_SEARCH_MAX_FILE)).ok() else { return false }
+            data = bytes
+            stamp = .Some(ProjectFileStamp.from_stat(st))
+        },
+    }
+    let view = data.view_of()
+    let probe = std.num.min(view.len(), PROJECT_BINARY_PROBE)
+    if std.bytes.find_byte(view, 0, probe, 0) < probe { return false }
+    res.files_searched += 1
+    spans.clear()
+    // One span past the cap tells `project_collect_hits` the result is truncated.
+    let room = if max_hits == 0 { 0 } else if res.hits.len() >= max_hits { 1 } else { max_hits - res.hits.len() + 1 }
+    project_find_spans_capped(f, view, room, mut spans)
+    if spans.is_empty() { return false }
+    res.files_matched += 1
+    res.files.push(ProjectSearchFile { path: path.clone(), rel: rel.clone(), stamp })
+    project_collect_hits(view, spans, path, rel, max_hits, mut res.hits)
+}
+
+/// Turns spans into hits; returns `true` when `max_hits` cut the list short.
+priv fn project_collect_hits(
+    data: [u8], spans: Vec<(u64, u64)>, path: str, rel: str, max_hits: u64, mut hits: Vec<ProjectSearchHit>,
+) -> bool {
+    let n = data.len()
+    let line: u64 = 0
+    let ls: u64 = 0
+    let le = std.bytes.find_byte(data, 0, n, '\n')
+    for sp in spans {
+        if max_hits > 0 && hits.len() >= max_hits { return true }
+        let lo = sp.0
+        while lo > le && le < n {
+            ls = le + 1
+            le = std.bytes.find_byte(data, ls, n, '\n')
+            line += 1
+        }
+        let text_end = if le > ls && data[le - 1] == '\r' { le - 1 } else { le }
+        let hi = std.num.min(sp.1, text_end)
+        let cs = std.num.min(lo, text_end) - ls
+        let ce = std.num.max(hi, ls + cs) - ls
+        let (preview, ps, pe) = project_preview(data[ls..text_end], cs, ce)
+        hits.push(ProjectSearchHit {
+            path: path.clone(), rel: rel.clone(), line, col_start: cs, col_end: ce,
+            preview, preview_start: ps, preview_end: pe, start: lo, end: sp.1,
+        })
+    }
+    false
+}
+
+priv fn project_is_cont(c: u8) -> bool { c >= 0x80 && c < 0xC0 }
+
+/// The preview text for one line and the match's span inside it. The text before, inside and
+/// after the match is decoded separately, so invalid UTF-8 (shown as U+FFFD, which is wider than
+/// the byte it replaces) never shifts the span off a char boundary.
+priv fn project_preview(line: [u8], cs: u64, ce: u64) -> (str, u64, u64) {
+    let start: u64 = 0
+    while start < cs && (line[start] == ' ' || line[start] == '\t') { start += 1 }
+    let end = line.len()
+    let ws = start
+    let we = end
+    if end - start > PROJECT_PREVIEW_MAX {
+        if cs > start + PROJECT_PREVIEW_LEAD { ws = cs - PROJECT_PREVIEW_LEAD }
+        while ws > start && project_is_cont(line[ws]) { ws -= 1 }
+        we = std.num.min(end, ws + PROJECT_PREVIEW_MAX)
+        while we < end && we > ws && project_is_cont(line[we]) { we -= 1 }
+    }
+    let ms = std.num.clamp(cs, ws, we)
+    let me = std.num.clamp(ce, ms, we)
+    let out: str = ""
+    if ws > start { out.push("…") }
+    out.push(std.text.from_utf8_lossy(line[ws..ms]))
+    let ps = out.len()
+    out.push(std.text.from_utf8_lossy(line[ms..me]))
+    let pe = out.len()
+    out.push(std.text.from_utf8_lossy(line[me..we]))
+    if we < end { out.push("…") }
+    (out, ps, pe)
+}
+
+/// Replaces every non-empty match of `query` in `text` with `replacement` (regex mode expands
+/// `$1` / `${name}` capture templates), returning the new text and the replacement count. Use
+/// `project_replace_spans` to replace only the matches a search showed.
+pub fn project_replace_in_file(text: str, query: ProjectSearchQuery, replacement: str) -> (str, u64) fails { regex.Refused } {
+    if query.pattern.is_empty() { return (text.clone(), 0) }
+    let finder = project_finder(query)?
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let count: u64 = 0
+    let prev: u64 = 0
+    let n = text.len()
+    match finder {
+        .Literal(needle) => {
+            let spans: Vec<(u64, u64)> = []
+            project_find_spans(.Literal(needle), text, mut spans)
+            for sp in spans {
+                project_push_range(mut out, text, prev, sp.0)
+                out.push_str(replacement)
+                count += 1
+                prev = sp.1
+            }
+        },
+        .Regex(m) => {
+            let templated = query.regex && regex.template_needs_captures(replacement)
+            let from: u64 = 0
+            while from <= n {
+                let .Some(caps) = m.captures_at(text, from) else { break }
+                let .Some((lo, hi)) = caps.group(0) else { break }
+                if hi == lo {
+                    from = lo + 1
+                    while from < n && !text.is_char_boundary(from) { from += 1 }
+                    continue
+                }
+                project_push_range(mut out, text, prev, lo)
+                if templated {
+                    regex.expand_template_into(replacement, text, caps, mut out)
+                } else {
+                    out.push_str(replacement)
+                }
+                count += 1
+                prev = hi
+                from = hi
+            }
+        },
+    }
+    project_push_range(mut out, text, prev, n)
+    (out.to_str() ?? std.text.from_utf8_lossy(out.view_of()), count)
+}
+
+priv fn project_push_range(mut out: std.bytes.Bytes, data: [u8], from: u64, to: u64) {
+    if to > from { out.push_bytes(data[from..to]) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replace in files
+// ---------------------------------------------------------------------------------------------
+
+/// Why `project_replace_file` left a file untouched.
+@derive(Copy, Eq)
+pub enum ProjectReplaceError {
+    /// The file's stamp differs from the one the search recorded (edited, replaced or gone), or
+    /// the search read it from an open buffer.
+    Changed
+    /// A recorded match is no longer a match at its offset.
+    Stale
+    /// The file is not valid UTF-8.
+    NotText
+    /// The pattern does not compile.
+    BadPattern
+    /// Reading or writing failed.
+    Io { kind: std.sys.IoKind }
+}
+
+/// What `project_replace_all` did to one file.
+@derive(Eq)
+pub struct ProjectReplaceOutcome {
+    pub path: str
+    pub replaced: u64 = 0
+    pub error: Option<ProjectReplaceError> = .None
+}
+
+/// Replaces exactly the matches at `spans` (`(start, end)` byte offsets as recorded in
+/// `ProjectSearchHit.start`/`end`, in any order) of `text`, first checking that each span is
+/// still a match of `query` there. Regex queries expand `$1` / `${name}` templates. Line breaks
+/// in the inserted text follow the text's own style (CRLF when its first line break is `\r\n`),
+/// and nothing outside the spans changes. Returns the new text and the count, or `None` when a
+/// span is no longer a match (the text changed since the search).
+pub fn project_replace_spans(text: str, spans: [(u64, u64)], query: ProjectSearchQuery, replacement: str) -> Option<(str, u64)> fails { regex.Refused } {
+    let finder = project_finder(query)?
+    let sorted: Vec<(u64, u64)> = []
+    for sp in spans { sorted.push(sp) }
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    let rep = project_with_eol(replacement, project_uses_crlf(text))
+    let templated = query.regex && regex.template_needs_captures(rep)
+    let n = text.len()
+    let tb: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev: u64 = 0
+    let count: u64 = 0
+    let last_lo: u64 = 0
+    let last_hi: u64 = 0
+    for sp in sorted {
+        let (lo, hi) = sp
+        if count > 0 && lo == last_lo && hi == last_hi { continue }
+        if lo < prev || hi > n || hi <= lo { return .None }
+        match finder {
+            .Literal(needle) => {
+                let want: [u8] = needle
+                if !tb[lo..hi].eq(want) { return .None }
+                project_push_range(mut out, text, prev, lo)
+                out.push_str(rep)
+            },
+            .Regex(m) => {
+                if !text.is_char_boundary(lo) { return .None }
+                let .Some(caps) = m.captures_at(text, lo) else { return .None }
+                let .Some((glo, ghi)) = caps.group(0) else { return .None }
+                if glo != lo || ghi != hi { return .None }
+                project_push_range(mut out, text, prev, lo)
+                if templated {
+                    regex.expand_template_into(rep, text, caps, mut out)
+                } else {
+                    out.push_str(rep)
+                }
+            },
+        }
+        count += 1
+        prev = hi
+        last_lo = lo
+        last_hi = hi
+    }
+    project_push_range(mut out, text, prev, n)
+    .Some((out.to_str() ?? std.text.from_utf8_lossy(out.view_of()), count))
+}
+
+/// True when the first line break in `data` is `\r\n`.
+priv fn project_uses_crlf(data: [u8]) -> bool {
+    let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+    nl < data.len() && nl > 0 && data[nl - 1] == '\r'
+}
+
+/// `s` with its line breaks written as `\r\n` (when `crlf`) or `\n`.
+priv fn project_with_eol(s: str, crlf: bool) -> str {
+    let b: [u8] = s
+    if std.bytes.find_byte(b, 0, b.len(), '\n') >= b.len() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { continue }
+        if c == '\n' && crlf { out.push_byte('\r') }
+        out.push_byte(c)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Replaces the given hits of one file on disk, all or nothing: fails `Changed` when the file's
+/// current stamp is not `stamp`, `Stale` when a hit is no longer a match, and otherwise writes
+/// atomically with `project_write_atomic` (permission bits kept). `hits` are this file's hits;
+/// returns the number of replacements.
+pub fn project_replace_file(
+    path: str, stamp: ProjectFileStamp, hits: [ProjectSearchHit], query: ProjectSearchQuery, replacement: str,
+) -> u64 needs { std.sys.Fs } fails { ProjectReplaceError } {
+    if project_file_changed(path, stamp) { fail .Changed }
+    let bytes = std.sys.Fs.read_regular_bounded(path, PROJECT_SEARCH_MAX_FILE) catch {
+        e => fail ProjectReplaceError.Io { kind: e.kind },
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail ProjectReplaceError.NotText,
+    }
+    let spans: Vec<(u64, u64)> = []
+    for h in hits { spans.push((h.start, h.end)) }
+    let done = project_replace_spans(text, spans, query, replacement) catch {
+        regex.Refused { .. } => fail ProjectReplaceError.BadPattern,
+    }
+    let .Some((out, n)) = done else { fail .Stale }
+    if n == 0 { return 0 }
+    project_write_atomic(path, std.bytes.of_str(out).view_of()) catch {
+        e => fail ProjectReplaceError.Io { kind: e.kind },
+    }
+    n
+}
+
+/// Replaces every hit of `res` on disk, file by file (each all or nothing, see
+/// `project_replace_file`), skipping the files in `skip` (open buffers, which the caller edits
+/// with `project_replace_spans` and `ProjectSearchResult.spans_of`). Files the search read from
+/// a buffer and were not skipped fail `Changed`. Returns one outcome per file, in result order.
+pub fn project_replace_all(res: ProjectSearchResult, query: ProjectSearchQuery, replacement: str, skip: [str]) -> Vec<ProjectReplaceOutcome> needs { std.sys.Fs } {
+    let out: Vec<ProjectReplaceOutcome> = []
+    let n = res.hits.len()
+    let i: u64 = 0
+    while i < n {
+        let path = res.hits[i].path.clone()
+        let j = i + 1
+        while j < n && res.hits[j].path == path { j += 1 }
+        if !(skip.any { s => s == path }) {
+            let outcome = ProjectReplaceOutcome { path: path.clone() }
+            match res.stamp_of(path) {
+                .Some(stamp) => {
+                    let r = try project_replace_file(path, stamp, res.hits.view_of()[i..j], query, replacement)
+                    match r {
+                        .Ok(k) => outcome.replaced = k,
+                        .Err(e) => outcome.error = .Some(e),
+                    }
+                },
+                .None => outcome.error = .Some(.Changed),
+            }
+            out.push(outcome)
+        }
+        i = j
+    }
+    out
+}
+
+/// The stamp the search recorded for `path` (`None` for buffer text or unknown paths).
+pub fn ProjectSearchResult.stamp_of(r: ProjectSearchResult, path: str) -> Option<ProjectFileStamp> {
+    for f in r.files {
+        if f.path == path { return f.stamp }
+    }
+    .None
+}
+
+/// The `(start, end)` match spans of the hits in `path`, for `project_replace_spans`.
+pub fn ProjectSearchResult.spans_of(r: ProjectSearchResult, path: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for h in r.hits {
+        if h.path == path { out.push((h.start, h.end)) }
+    }
+    out
+}
+
+/// Atomically replaces `path` with `bytes` keeping its permission bits (an executable script
+/// stays executable): stages a sibling temp file created exclusively with the original's mode,
+/// then renames it over the file. A symlink is written through (its target is replaced and the
+/// link kept). A missing `path` is created with mode `0o644`. Any failure before the rename
+/// leaves the original untouched.
+pub fn project_write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_link = (try std.sys.Fs.lstat(path)).ok() is .Some(l) && l.kind is std.sys.FileKind.Symlink
+    let target = if is_link { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let mode: u32 = match project_stat_follow(target) {
+        .Some(st) => if st.mode == 0 { PROJECT_FILE_MODE } else { (st.mode & 4095).to_u32() },
+        .None => PROJECT_FILE_MODE,
+    }
+    let f = std.sys.AtomicFile.create(target, mode)?
+    let wrote = try f.write_all(bytes)
+    match wrote {
+        .Ok(_) => f.commit()?,
+        .Err(e) => {
+            f.abort()
+            fail e
+        },
+    }
+}
+
+priv fn project_dir_of(rel: str) -> str {
+    let at = project_name_start(rel)
+    if at == 0 { "" } else { rel[0..at - 1].clone() }
+}
+
+/// Hits grouped for the tree view: folder rows (one per path component, `count` = hits below),
+/// file rows (`count` = hits in the file), then one row per hit. Folders and files appear in
+/// the order the walk found them. Linear in the number of rows.
+pub fn ProjectSearchResult.as_tree(r: ProjectSearchResult) -> Vec<ProjectSearchTreeRow> {
+    let out: Vec<ProjectSearchTreeRow> = []
+    // The folder chain of the previous file: (component, its row in `out`).
+    let open: Vec<(str, u64)> = []
+    let n = r.hits.len()
+    let i: u64 = 0
+    while i < n {
+        let rel = r.hits[i].rel.clone()
+        let j = i + 1
+        while j < n && r.hits[j].rel == rel { j += 1 }
+        let count = j - i
+        let dir = project_dir_of(rel)
+        let comps: Vec<str> = if dir.is_empty() { [] } else { dir.split("/") }
+        let keep: u64 = 0
+        while keep < open.len() && keep < comps.len() && open[keep].0 == comps[keep] { keep += 1 }
+        open.truncate(keep)
+        let prefix: str = ""
+        for c in 0..comps.len() {
+            if c > 0 { prefix.push("/") }
+            prefix.push(comps[c])
+            if c < keep { continue }
+            open.push((comps[c].clone(), out.len()))
+            out.push(ProjectSearchTreeRow { depth: c, label: comps[c].clone(), path: prefix.clone(), is_dir: true, hit_ix: .None, count: 0 })
+        }
+        for o in open { out[o.1].count += count }
+        let depth = comps.len()
+        let name = rel[project_name_start(rel)..].clone()
+        out.push(ProjectSearchTreeRow { depth, label: name, path: rel.clone(), is_dir: false, hit_ix: .None, count })
+        for h in i..j {
+            out.push(ProjectSearchTreeRow {
+                depth: depth + 1, label: r.hits[h].preview.clone(), path: rel.clone(), is_dir: false, hit_ix: .Some(h), count: 1,
+            })
+        }
+        i = j
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// File operations (tree context menu)
+// ---------------------------------------------------------------------------------------------
+
+/// Why a file operation was refused.
+@derive(Copy, Eq, Show)
+pub enum ProjectFsError.Kind {
+    /// The path lies outside every project root, lexically or through a symlink.
+    OutsideRoots
+    /// The name is empty, `.` or `..`, holds `/` or NUL, or is over `PROJECT_NAME_MAX` bytes.
+    InvalidName
+    /// Something (even a dangling symlink) already exists at the target path.
+    Exists
+    /// The source path does not exist.
+    NotFound
+    /// The operation would rename, move, duplicate or delete a project root itself.
+    IsRoot
+    /// A folder cannot be moved into itself or one of its descendants.
+    IntoItself
+    /// There is no usable trash: no home folder, or the item is on another file system than the
+    /// trash. The item is left in place (it is never deleted outright).
+    NoTrash
+    /// Any other I/O failure (`io` holds the OS reason).
+    Io
+}
+
+/// A refused file operation: why, and the path it concerns.
+@derive(Eq)
+pub struct ProjectFsError {
+    pub kind: ProjectFsError.Kind
+    pub path: str
+    pub io: Option<std.sys.IoKind> = .None
+}
+
+/// A one-line message for the status bar or a dialog.
+pub fn ProjectFsError.message(e: ProjectFsError) -> str {
+    let name = std.path.file_name(e.path) ?? e.path.clone()
+    match e.kind {
+        .OutsideRoots => "${e.path} is outside the project",
+        .InvalidName => "\"${name}\" is not a valid file or folder name",
+        .Exists => "${name} already exists",
+        .NotFound => "${name} no longer exists",
+        .IsRoot => "a project folder cannot be changed from the tree",
+        .IntoItself => "a folder cannot be moved into itself",
+        .NoTrash => "cannot move ${name} to the trash",
+        .Io => if e.io is .Some(k) { "cannot change ${name}: ${k}" } else { "cannot change ${name}" },
+    }
+}
+
+priv fn project_fs_error(kind: ProjectFsError.Kind, path: str) -> ProjectFsError {
+    ProjectFsError { kind, path: path.clone() }
+}
+
+priv fn project_fs_io(e: std.sys.IoError, path: str) -> ProjectFsError {
+    let kind: ProjectFsError.Kind = match e.kind {
+        .NotFound => .NotFound,
+        .Exists => .Exists,
+        _ => .Io,
+    }
+    ProjectFsError { kind, path: path.clone(), io: .Some(e.kind) }
+}
+
+/// True for a usable new file or folder name: not empty, `.` or `..`, no `/` or NUL, at most
+/// `PROJECT_NAME_MAX` bytes.
+pub fn project_valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > PROJECT_NAME_MAX { return false }
+    let b: [u8] = name
+    for c in b {
+        if c == '/' || c == 0 { return false }
+    }
+    true
+}
+
+/// True when something (a dangling symlink included) exists at `path`; unknown counts as yes.
+priv fn project_lexists(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(_) => true,
+        .Err(e) => !(e.kind is .NotFound),
+    }
+}
+
+/// `dir` normalized, after checking it lies inside a root both lexically and once symlinks are
+/// resolved (so `root/link-to-etc/x` is refused).
+priv fn project_check_dir(roots: [str], dir: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    let d = std.path.normalize(dir)
+    let lexical = roots.any { r => project_rel_under(std.path.normalize(r), d) is .Some(_) }
+    if !lexical { fail project_fs_error(.OutsideRoots, d) }
+    let real = std.sys.Fs.resolve(d) catch { e => fail project_fs_io(e, d) }
+    for r in roots {
+        let nr = std.path.normalize(r)
+        let rr = (try std.sys.Fs.resolve(nr)).ok() ?? nr.clone()
+        if project_rel_under(rr, real) is .Some(_) { return d }
+    }
+    fail project_fs_error(.OutsideRoots, d)
+}
+
+/// `path` normalized, after checking it is not a root and its folder is inside a root.
+priv fn project_check_entry(roots: [str], path: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    let p = std.path.normalize(path)
+    let is_root = roots.any { r => std.path.normalize(r) == p }
+    if is_root { fail project_fs_error(.IsRoot, p) }
+    let parent = std.path.parent(p) catch { NotFound { .. } => fail project_fs_error(.OutsideRoots, p) }
+    let _ = project_check_dir(roots, parent)?
+    if !project_lexists(p) { fail project_fs_error(.NotFound, p) }
+    p
+}
+
+/// Creates an empty file `name` in folder `dir`, refusing to overwrite anything (`O_EXCL`).
+/// Returns its path.
+pub fn project_create_file(roots: [str], dir: str, name: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    if !project_valid_name(name) { fail project_fs_error(.InvalidName, name) }
+    let d = project_check_dir(roots, dir)?
+    let path = std.path.join(d, name)
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail project_fs_io(e, path) }
+    std.sys.Fs.close(move fd) catch { e => fail project_fs_io(e, path) }
+    path
+}
+
+/// Creates folder `name` in folder `dir` (failing `Exists` when anything is there). Returns its
+/// path.
+pub fn project_create_folder(roots: [str], dir: str, name: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    if !project_valid_name(name) { fail project_fs_error(.InvalidName, name) }
+    let d = project_check_dir(roots, dir)?
+    let path = std.path.join(d, name)
+    std.sys.Fs.create_dir(path) catch { e => fail project_fs_io(e, path) }
+    path
+}
+
+/// Renames `path` to `new_name` in the same folder, refusing to replace an existing entry (a
+/// case-only rename of the same file is allowed). Symlinks are renamed, not followed. Returns
+/// the new path.
+pub fn project_rename(roots: [str], path: str, new_name: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    if !project_valid_name(new_name) { fail project_fs_error(.InvalidName, new_name) }
+    let p = project_check_entry(roots, path)?
+    let parent = std.path.parent(p) catch { NotFound { .. } => fail project_fs_error(.OutsideRoots, p) }
+    let target = std.path.join(parent, new_name)
+    if target == p { return target }
+    let src = std.sys.Fs.lstat(p) catch { e => fail project_fs_io(e, p) }
+    let there = try std.sys.Fs.lstat(target)
+    match there {
+        .Ok(st) => if st.inode != src.inode || st.dev != src.dev { fail project_fs_error(.Exists, target) },
+        .Err(e) => if !(e.kind is .NotFound) { fail project_fs_io(e, target) },
+    }
+    std.sys.Fs.rename(p, target) catch { e => fail project_fs_io(e, target) }
+    target
+}
+
+/// Moves `path` into folder `dest_dir` keeping its name (drag and drop, cut and paste),
+/// refusing to replace an existing entry or to move a folder into itself. Moving across file
+/// systems fails `Io` rather than copying. Returns the new path.
+pub fn project_move(roots: [str], path: str, dest_dir: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    let p = project_check_entry(roots, path)?
+    let d = project_check_dir(roots, dest_dir)?
+    if d == p || project_rel_under(p, d) is .Some(_) { fail project_fs_error(.IntoItself, d) }
+    let real_p = (try std.sys.Fs.resolve(p)).ok() ?? p.clone()
+    let real_d = (try std.sys.Fs.resolve(d)).ok() ?? d.clone()
+    let src = std.sys.Fs.lstat(p) catch { e => fail project_fs_io(e, p) }
+    if src.kind is std.sys.FileKind.Dir && (real_d == real_p || project_rel_under(real_p, real_d) is .Some(_)) {
+        fail project_fs_error(.IntoItself, d)
+    }
+    let name = std.path.file_name(p) ?? p.clone()
+    let target = std.path.join(d, name)
+    if target == p { return target }
+    if project_lexists(target) { fail project_fs_error(.Exists, target) }
+    std.sys.Fs.rename(p, target) catch { e => fail project_fs_io(e, target) }
+    target
+}
+
+/// The name of copy number `n` (from 1) of `name`, VS Code style: `a copy.txt`, `a copy 2.txt`;
+/// folders and dotfiles keep their whole name as the stem (`src copy`, `.env copy`).
+pub fn project_copy_name(name: str, is_dir: bool, n: u64) -> str {
+    let b: [u8] = name
+    let dot = b.len()
+    if !is_dir {
+        let k = b.len()
+        while k > 1 {
+            k -= 1
+            if b[k] == '.' {
+                dot = k
+                break
+            }
+        }
+    }
+    let suffix = if n <= 1 { " copy" } else { " copy $n" }
+    "${name[0..dot]}${suffix}${name[dot..]}"
+}
+
+/// Copies `path` (a file, a symlink as a link, or a folder recursively) next to itself under
+/// the first free `project_copy_name`; never overwrites. A failure part-way leaves the partial
+/// copy. Returns the new path.
+pub fn project_duplicate(roots: [str], path: str) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    let p = project_check_entry(roots, path)?
+    let parent = std.path.parent(p) catch { NotFound { .. } => fail project_fs_error(.OutsideRoots, p) }
+    let st = std.sys.Fs.lstat(p) catch { e => fail project_fs_io(e, p) }
+    let is_dir = st.kind is std.sys.FileKind.Dir
+    let name = std.path.file_name(p) ?? p.clone()
+    for n in 1..PROJECT_NAME_TRIES {
+        let cand = project_copy_name(name, is_dir, n)
+        if cand.len() > PROJECT_NAME_MAX { break }
+        let target = std.path.join(parent, cand)
+        if project_lexists(target) { continue }
+        project_copy_entry(p, target, st.kind, 0)?
+        return target
+    }
+    fail project_fs_error(.Exists, p)
+}
+
+priv fn project_copy_entry(src: str, dst: str, kind: std.sys.FileKind, depth: u64) needs { std.sys.Fs } fails { ProjectFsError } {
+    match kind {
+        .Dir => {
+            if depth >= PROJECT_COPY_MAX_DEPTH { fail project_fs_error(.Io, src) }
+            std.sys.Fs.create_dir(dst) catch { e => fail project_fs_io(e, dst) }
+            let entries = std.sys.Fs.list(src) catch { e => fail project_fs_io(e, src) }
+            for e in entries {
+                project_copy_entry(std.path.join(src, e.name), std.path.join(dst, e.name), e.kind, depth + 1)?
+            }
+        },
+        .Symlink => {
+            let target = std.sys.Fs.read_link(src) catch { e => fail project_fs_io(e, src) }
+            std.sys.Fs.symlink(target, dst) catch { e => fail project_fs_io(e, dst) }
+        },
+        .File => {
+            let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+                e => fail project_fs_io(e, dst),
+            }
+        },
+        .Other => {},
+    }
+}
+
+/// The XDG trash folder: `$XDG_DATA_HOME/Trash` when that is an absolute path, else
+/// `$HOME/.local/share/Trash`; `None` without an absolute `$HOME`.
+pub fn project_trash_dir() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if std.path.is_abs(xdg) { return .Some(std.path.join(std.path.normalize(xdg), "Trash")) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) { return .None }
+    .Some(std.path.join(std.path.normalize(home), ".local/share/Trash"))
+}
+
+/// The local date and time now, for `project_trash` (UTC when the zone is unknown).
+pub fn project_trash_now() -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+/// The `.trashinfo` text for `path` deleted at local time `deleted` (FreeDesktop trash spec:
+/// the path percent-encoded, keeping `/` and unreserved characters).
+pub fn project_trash_info(path: str, deleted: std.time.DateTime) -> str {
+    let out: str = "[Trash Info]\nPath="
+    let hex: str = "0123456789ABCDEF"
+    let b: [u8] = path
+    let enc = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || project_is_digit(c)
+            || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            enc.push_byte(c)
+        } else {
+            enc.push_byte('%')
+            enc.push_byte(hex.byte((c >> 4).to_u64()))
+            enc.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.push(enc.to_str() ?? "")
+    out.push("\nDeletionDate=")
+    out.push(std.time.format_civil(deleted, "%Y-%m-%dT%H:%M:%S"))
+    out.push("\n")
+    out
+}
+
+/// The name of trash entry number `n` (from 1) for `name`: `a.txt`, `a.2.txt`, `a.3.txt`, ...
+priv fn project_trash_name(name: str, n: u64) -> str {
+    if n <= 1 { return name.clone() }
+    let b: [u8] = name
+    let dot = b.len()
+    let k = b.len()
+    while k > 1 {
+        k -= 1
+        if b[k] == '.' {
+            dot = k
+            break
+        }
+    }
+    "${name[0..dot]}.${n}${name[dot..]}"
+}
+
+/// Moves `path` into the XDG trash at `trash_dir` (see `project_trash_dir`): reserves a unique
+/// `info/<name>.trashinfo` (created exclusively; Path and DeletionDate from `deleted`, see
+/// `project_trash_now`), then renames the item to `files/<name>`. Creates the trash folders with
+/// mode `0o700` as needed. When the rename fails (for example across file systems: `NoTrash`) the
+/// info file is removed and the item stays where it was; nothing is ever deleted outright.
+/// Returns the item's path inside the trash.
+pub fn project_trash(roots: [str], path: str, trash_dir: str, deleted: std.time.DateTime) -> str needs { std.sys.Fs } fails { ProjectFsError } {
+    let p = project_check_entry(roots, path)?
+    if !std.path.is_abs(trash_dir) { fail project_fs_error(.NoTrash, p) }
+    let files = std.path.join(trash_dir, "files")
+    let info = std.path.join(trash_dir, "info")
+    let up = std.path.parent(trash_dir) ?? ""
+    if !up.is_empty() {
+        std.sys.Fs.make_dir_all(up) catch { e => fail project_fs_io(e, up) }
+    }
+    for dir in [trash_dir.clone(), files.clone(), info.clone()] {
+        if !project_lexists(dir) {
+            let made = try std.sys.Fs.create_dir_mode(dir, PROJECT_TRASH_MODE)
+            match made {
+                .Ok(_) => {},
+                .Err(e) => if !(e.kind is .Exists) { fail project_fs_io(e, dir) },
+            }
+        }
+    }
+    let name = std.path.file_name(p) ?? p.clone()
+    let body = project_trash_info(p, deleted)
+    for n in 1..PROJECT_NAME_TRIES {
+        let cand = project_trash_name(name, n)
+        if cand.len() + 10 > PROJECT_NAME_MAX { break }
+        let info_path = std.path.join(info, "${cand}.trashinfo")
+        let opened = try std.sys.Fs.open(info_path, .CreateNew)
+        let fd = match move opened {
+            .Ok(fd) => fd,
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                fail project_fs_io(e, info_path)
+            },
+        }
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())
+        let closed = try std.sys.Fs.close(move fd)
+        // Removing a reserved info file is best effort below: a leftover one only shows a broken
+        // entry in the trash, and the error that matters is the one reported.
+        if wrote.is_err() || closed.is_err() {
+            let _ = try std.sys.Fs.remove(info_path)
+            fail project_fs_error(.NoTrash, p)
+        }
+        let target = std.path.join(files, cand)
+        if project_lexists(target) {
+            let _ = try std.sys.Fs.remove(info_path)
+            continue
+        }
+        let moved = try std.sys.Fs.rename(p, target)
+        match moved {
+            .Ok(_) => return target,
+            .Err(e) => {
+                let _ = try std.sys.Fs.remove(info_path)
+                if e.kind is .Other { .. } { fail ProjectFsError { kind: .NoTrash, path: p.clone(), io: .Some(e.kind) } }
+                fail project_fs_io(e, p)
+            },
+        }
+    }
+    fail project_fs_error(.NoTrash, p)
+}
+
+
+/// The deepest root containing `path` (normalized), if any.
+priv fn project_root_of(roots: [str], path: str) -> Option<str> {
+    let p = std.path.normalize(path)
+    let best: Option<str> = .None
+    for r in roots {
+        let nr = std.path.normalize(r)
+        if project_rel_under(nr, p) is .Some(_) {
+            let longer = match best {
+                .Some(b) => nr.len() > b.len(),
+                .None => true,
+            }
+            if longer { best = .Some(nr) }
+        }
+    }
+    best
+}
+
+/// "Copy Relative Path": `path` relative to the deepest root containing it (`.` for the root
+/// itself); the normalized `path` when it is outside every root.
+pub fn project_relative_path(roots: [str], path: str) -> str {
+    let p = std.path.normalize(path)
+    let .Some(root) = project_root_of(roots, p) else { return p }
+    let rel = project_rel_under(root, p) ?? ""
+    if rel.is_empty() { "." } else { rel }
+}
+
+/// "Copy Path": the normalized absolute path.
+pub fn project_absolute_path(path: str) -> str { std.path.normalize(path) }

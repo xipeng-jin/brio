@@ -1,0 +1,1274 @@
+/// Code intelligence without a language server: per-language outlines from cheap line patterns
+/// (`LangTable.symbols`), identifier bounds (`symbol_word_at`), and whole-word usages outside
+/// comments and strings (`LangTable.find_usages`). Comments and strings are skipped by running the
+/// highlighter, so a commented-out `fn` is never a definition.
+namespace brio
+
+/// Largest file a project-wide definition or usage scan reads (`symbol_read_source`).
+pub const SYMBOL_SCAN_MAX_BYTES: u64 = 2_097_152
+
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Function,
+    Method,
+    Struct,
+    Class,
+    Enum,
+    Variant,
+    Trait,
+    Interface,
+    Impl,
+    TypeAlias,
+    Const,
+    Var,
+    Field,
+    Module,
+    Macro,
+    Test,
+    Heading,
+    Service,
+    Layer,
+}
+
+/// One definition. `line` is 0-based; `col` is the byte offset of the name in its line.
+pub struct SymbolDef {
+    pub name: str
+    pub kind: SymbolKind
+    pub line: u64
+    pub col: u64
+    /// The owner (`Server` for a Go method, the impl type for a Rust method), a heading level
+    /// (`h2`), or the INI section of a key.
+    pub detail: Option<str> = .None
+}
+
+/// One whole-word occurrence outside comments and strings; `col` and `len` are bytes.
+@derive(Copy, Eq, Show)
+pub struct SymbolHit {
+    pub line: u64
+    pub col: u64
+    pub len: u64
+    pub is_definition: bool
+}
+
+/// The half-open byte bounds of the identifier at or just before `byte_col` (ASCII letters,
+/// digits, `_` and any non-ASCII UTF-8); `.None` off an identifier or on a number.
+pub fn symbol_word_at(line: str, byte_col: u64) -> Option<(u64, u64)> {
+    let n: u64 = line.len()
+    let c: u64 = if byte_col > n { n } else { byte_col }
+    let at: u64 = if c < n && highlight_is_ident(line.byte(c)) {
+        c
+    } else if c > 0 && highlight_is_ident(line.byte(c - 1)) {
+        c - 1
+    } else {
+        return .None
+    }
+    let start: u64 = at
+    while start > 0 && highlight_is_ident(line.byte(start - 1)) { start -= 1 }
+    let end: u64 = at + 1
+    while end < n && highlight_is_ident(line.byte(end)) { end += 1 }
+    if highlight_is_digit(line.byte(start)) { return .None }
+    .Some((start, end))
+}
+
+/// The outline of `text` in language `id`, in source order.
+pub fn LangTable.symbols(t: LangTable, id: LangId, text: str) -> Vec<SymbolDef> {
+    let out: Vec<SymbolDef> = []
+    let row: u64 = highlight_row_index(t, id)
+    let outline: LangOutline = t.rows[row].spec.outline
+    if outline is .Plain { return out }
+    if outline is .Markdown {
+        symbol_markdown(text, mut out)
+        return out
+    }
+    if outline is .Make {
+        symbol_make(text, mut out)
+        return out
+    }
+    if outline is .Latex {
+        symbol_latex(text, mut out)
+        return out
+    }
+    let st = t.start_state(id)
+    let spans: Vec<syntax.Span> = []
+    let toks: Vec<SymbolTok> = []
+    let scan = SymbolScan { scopes: [] }
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    loop {
+        let end: u64 = text.find_from("\n", pos) ?? text.len()
+        let e: u64 = if end > pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: view str = text[pos..e]
+        t.highlight_line(id, mut st, line, mut spans)
+        symbol_tokens(line, spans, mut toks)
+        if toks.len() > 0 {
+            symbol_line(outline, line, toks, line_no, mut scan, mut out)
+            symbol_track(outline, line, toks, mut scan)
+        }
+        if end >= text.len() { break }
+        pos = end + 1
+        line_no += 1
+    }
+    out
+}
+
+/// The definitions of `name` in `text` (a filter of `symbols`).
+pub fn LangTable.find_definitions(t: LangTable, id: LangId, text: str, name: str) -> Vec<SymbolDef> {
+    let all = t.symbols(id, text)
+    let out: Vec<SymbolDef> = []
+    for d in move all {
+        if d.name == name { out.push(move d) }
+    }
+    out
+}
+
+/// Every whole-word occurrence of `name` outside comments and strings, marking definitions.
+/// One highlighting pass finds both the occurrences and the definitions among them.
+pub fn LangTable.find_usages(t: LangTable, id: LangId, text: str, name: str) -> Vec<SymbolHit> {
+    let out: Vec<SymbolHit> = []
+    if name.is_empty() { return out }
+    let outline: LangOutline = t.rows[highlight_row_index(t, id)].spec.outline
+    let structured: bool = !(outline is .Plain | .Markdown | .Make | .Latex)
+    // Raw-line outlines are not token-driven; match against their definitions afterwards.
+    let raw_defs: Vec<SymbolDef> = if structured || outline is .Plain { [] } else { t.find_definitions(id, text, name) }
+    let st = t.start_state(id)
+    let spans: Vec<syntax.Span> = []
+    let toks: Vec<SymbolTok> = []
+    let scan = SymbolScan { scopes: [] }
+    let line_defs: Vec<SymbolDef> = []
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    loop {
+        let end: u64 = text.find_from("\n", pos) ?? text.len()
+        let e: u64 = if end > pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: view str = text[pos..e]
+        let has: bool = line.contains(name)
+        t.highlight_line(id, mut st, line, mut spans)
+        line_defs.clear()
+        if has || structured {
+            symbol_tokens(line, spans, mut toks)
+            if structured && toks.len() > 0 {
+                symbol_line(outline, line, toks, line_no, mut scan, mut line_defs)
+                symbol_track(outline, line, toks, mut scan)
+            }
+        }
+        if has {
+            for tok in toks {
+                if tok.kind is .Word && symbol_is(line, tok, name) {
+                    let is_def: bool = false
+                    for d in line_defs {
+                        if d.col == tok.start && d.name == name { is_def = true }
+                    }
+                    for d in raw_defs {
+                        if d.line == line_no && d.col == tok.start { is_def = true }
+                    }
+                    out.push(SymbolHit { line: line_no, col: tok.start, len: tok.end - tok.start, is_definition: is_def })
+                }
+            }
+        }
+        if end >= text.len() { break }
+        pos = end + 1
+        line_no += 1
+    }
+    out
+}
+
+/// The text of `path` for a project-wide definition or usage scan, or `.None` when the file is
+/// larger than `SYMBOL_SCAN_MAX_BYTES`, unreadable, or binary (a NUL byte in its first 8 KiB, or
+/// invalid UTF-8). The size is checked before reading.
+pub fn symbol_read_source(path: str) -> Option<str> needs { std.sys.Fs } {
+    let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => std.u64.MAX }
+    if size > SYMBOL_SCAN_MAX_BYTES { return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > SYMBOL_SCAN_MAX_BYTES { return .None }
+    let head: u64 = if bytes.len() > 8192 { 8192 } else { bytes.len() }
+    if std.bytes.find_byte(bytes.view_of(), 0, head, 0) < head { return .None }
+    let text: str = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+// ---- tokens ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum SymbolTokKind { Word, Punct, Str }
+
+@derive(Copy)
+priv struct SymbolTok {
+    priv start: u64
+    priv end: u64
+    priv kind: SymbolTokKind
+}
+
+/// Splits the code (non-comment) spans of `line` into words, single punctuation bytes and
+/// whole string literals, reusing `toks`.
+priv fn symbol_tokens(line: str, spans: Vec<syntax.Span>, mut toks: Vec<SymbolTok>) {
+    toks.clear()
+    for s in spans {
+        if s.tone is .Comment | .Space { continue }
+        let quoted_key: bool = s.tone is .Property && s.end - s.start >= 2 && line.byte(s.start) == '"' && line.byte(s.end - 1) == '"'
+        if s.tone is .StringLit || quoted_key {
+            let n: u64 = toks.len()
+            if n > 0 && toks[n - 1].kind is .Str && toks[n - 1].end == s.start {
+                toks[n - 1].end = s.end
+            } else {
+                toks.push(SymbolTok { start: s.start, end: s.end, kind: .Str })
+            }
+            continue
+        }
+        let i: u64 = s.start
+        while i < s.end {
+            let c: u8 = line.byte(i)
+            if highlight_is_space(c) {
+                i += 1
+            } else if highlight_is_ident_start(c) {
+                let j: u64 = i + 1
+                while j < s.end && highlight_is_ident(line.byte(j)) { j += 1 }
+                let n: u64 = toks.len()
+                if n > 0 && toks[n - 1].kind is .Word && toks[n - 1].end == i {
+                    toks[n - 1].end = j
+                } else {
+                    toks.push(SymbolTok { start: i, end: j, kind: .Word })
+                }
+                i = j
+            } else if highlight_is_digit(c) {
+                let j: u64 = i + 1
+                while j < s.end && highlight_is_ident(line.byte(j)) { j += 1 }
+                i = j
+            } else {
+                toks.push(SymbolTok { start: i, end: i + 1, kind: .Punct })
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn symbol_is(line: str, tok: SymbolTok, word: str) -> bool {
+    tok.end - tok.start == word.len() && std.text.matches_at(line, tok.start, word)
+}
+
+/// Whether token `k` exists and is the word or punctuation `word`.
+priv fn symbol_at(line: str, toks: [SymbolTok], k: u64, word: str) -> bool {
+    k < toks.len() && !(toks[k].kind is .Str) && symbol_is(line, toks[k], word)
+}
+
+priv fn symbol_is_word(toks: [SymbolTok], k: u64) -> bool { k < toks.len() && toks[k].kind is .Word }
+
+/// The text of `tok` (without quotes for a string token).
+priv fn symbol_text(line: str, tok: SymbolTok) -> str {
+    let a: u64 = tok.start
+    let b: u64 = tok.end
+    if tok.kind is .Str && b - a >= 2 {
+        a += 1
+        b -= 1
+    }
+    if !line.is_char_boundary(a) || !line.is_char_boundary(b) { return "" }
+    let v: view str = line[a..b]
+    v.to_owned()
+}
+
+priv fn symbol_push(mut out: Vec<SymbolDef>, line: str, tok: SymbolTok, kind: SymbolKind, line_no: u64, move detail: Option<str>) {
+    let name = symbol_text(line, tok)
+    if name.is_empty() { return }
+    let col: u64 = if tok.kind is .Str { tok.start + 1 } else { tok.start }
+    out.push(SymbolDef { name, kind, line: line_no, col, detail })
+}
+
+/// The index of the token after a balanced group opened by `open` at `k` (`k` when no group).
+priv fn symbol_skip_group(line: str, toks: [SymbolTok], k: u64, open: str, close: str) -> u64 {
+    if !symbol_at(line, toks, k, open) { return k }
+    let depth: u64 = 0
+    let j: u64 = k
+    while j < toks.len() {
+        if symbol_at(line, toks, j, open) { depth += 1 }
+        if symbol_at(line, toks, j, close) {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    toks.len()
+}
+
+priv const SYMBOL_MODIFIERS: [str; 44] = [
+    "pub", "priv", "export", "default", "async", "static", "public", "private", "protected",
+    "internal", "abstract", "final", "open", "override", "inline", "extern", "unsafe", "declare",
+    "sealed", "data", "suspend", "operator", "infix", "tailrec", "external", "virtual", "readonly",
+    "local", "linear", "comptime", "noinline", "partial", "mutating", "nonmutating", "fileprivate",
+    "lateinit", "inner", "value", "annotation", "companion", "synchronized", "native", "strictfp", "constexpr",
+]
+
+/// Skips modifiers, `@attributes(...)`, `pub(crate)`, `extern "C"` and Rust `#[...]` at `k`.
+priv fn symbol_skip_mods(line: str, toks: [SymbolTok], k: u64) -> u64 {
+    let j: u64 = k
+    while j < toks.len() {
+        if symbol_at(line, toks, j, "@") && symbol_is_word(toks, j + 1) {
+            j = symbol_skip_group(line, toks, j + 2, "(", ")")
+            continue
+        }
+        if symbol_at(line, toks, j, "#") && symbol_at(line, toks, j + 1, "[") {
+            j = symbol_skip_group(line, toks, j + 1, "[", "]")
+            continue
+        }
+        if toks[j].kind is .Word {
+            let is_mod: bool = for m in SYMBOL_MODIFIERS {
+                if symbol_is(line, toks[j], m) { break true }
+            } else {
+                false
+            }
+            if is_mod {
+                j = symbol_skip_group(line, toks, j + 1, "(", ")")
+                if j < toks.len() && toks[j].kind is .Str { j += 1 }
+                continue
+            }
+        }
+        break
+    }
+    j
+}
+
+/// The index of the last word of a path (`a::b::C`, `a.b.C`) starting at `k`.
+priv fn symbol_path_last(line: str, toks: [SymbolTok], k: u64) -> u64 {
+    let j: u64 = k
+    loop {
+        if symbol_at(line, toks, j + 1, ":") && symbol_at(line, toks, j + 2, ":") && symbol_is_word(toks, j + 3) {
+            j += 3
+            continue
+        }
+        if symbol_at(line, toks, j + 1, ".") && symbol_is_word(toks, j + 2) {
+            j += 2
+            continue
+        }
+        break j
+    }
+}
+
+priv fn symbol_has(line: str, toks: [SymbolTok], from: u64, word: str) -> bool {
+    for j in from..toks.len() {
+        if symbol_at(line, toks, j, word) { return true }
+    }
+    false
+}
+
+priv fn symbol_indent(line: str) -> u64 {
+    let j: u64 = 0
+    while j < line.len() && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1 }
+    j
+}
+
+// ---- per-file scan state -----------------------------------------------------------------------
+
+priv struct SymbolScope {
+    priv name: str
+    priv kind: SymbolKind
+    /// Brace depth inside the body; for indentation languages, the header's indent.
+    priv depth: u64
+}
+
+priv struct SymbolScan {
+    priv depth: u64 = 0
+    priv paren: u64 = 0
+    priv scopes: Vec<SymbolScope>
+    /// A container seen on this or an earlier line whose `{` has not appeared yet.
+    priv pending: Option<SymbolScope> = .None
+    /// Go `const (`/`var (`/`type (` group kind, and the paren depth inside it.
+    priv group: Option<SymbolKind> = .None
+    priv group_paren: u64 = 0
+    priv section: str = ""
+}
+
+/// The innermost container whose body directly holds this line, if any.
+priv fn symbol_scope_here(scan: SymbolScan) -> Option<view SymbolScope> from { scan } {
+    let n: u64 = scan.scopes.len()
+    if n > 0 && scan.scopes[n - 1].depth == scan.depth { return scan.scopes.get_view(n - 1) }
+    .None
+}
+
+priv fn symbol_scope_name(scan: SymbolScan) -> Option<str> {
+    if symbol_scope_here(scan) is .Some(s) { return .Some(s.name.clone()) }
+    .None
+}
+
+priv fn symbol_in_scope_kind(scan: SymbolScan, a: SymbolKind, b: SymbolKind) -> bool {
+    if symbol_scope_here(scan) is .Some(s) { return s.kind == a || s.kind == b }
+    false
+}
+
+/// Whether the line sits directly in a body that holds methods (impl, trait, class, ...).
+priv fn symbol_in_methods(scan: SymbolScan) -> bool {
+    if symbol_scope_here(scan) is .Some(s) {
+        return s.kind is .Impl | .Trait | .Class | .Interface | .Service | .Layer | .Struct | .Enum
+    }
+    false
+}
+
+/// Records `def` (just pushed to `out`) as a container whose body opens at the next `{`.
+priv fn symbol_open(mut scan: SymbolScan, name: str, kind: SymbolKind) {
+    scan.pending = .Some(SymbolScope { name: name.clone(), kind, depth: 0 })
+}
+
+/// Updates brace depth, opens pending containers at their `{` and closes finished ones.
+priv fn symbol_track(outline: LangOutline, line: str, toks: [SymbolTok], mut scan: SymbolScan) {
+    if outline is .Python | .Yaml | .Sections | .Shell { return }
+    let brackets: bool = outline is .Json
+    for tok in toks {
+        if !(tok.kind is .Punct) { continue }
+        let c: u8 = line.byte(tok.start)
+        if c == '{' || (brackets && c == '[') {
+            scan.depth += 1
+            if scan.pending is .Some(p) {
+                scan.scopes.push(SymbolScope { name: p.name.clone(), kind: p.kind, depth: scan.depth })
+                scan.pending = .None
+            }
+        } else if c == '}' || (brackets && c == ']') {
+            if scan.depth > 0 { scan.depth -= 1 }
+            let keep: u64 = scan.scopes.len()
+            while keep > 0 && scan.scopes[keep - 1].depth > scan.depth { keep -= 1 }
+            scan.scopes.truncate(keep)
+        } else if c == ';' {
+            scan.pending = .None
+        } else if c == '(' {
+            scan.paren += 1
+        } else if c == ')' {
+            if scan.paren > 0 { scan.paren -= 1 }
+            if scan.group is .Some(_) && scan.paren < scan.group_paren { scan.group = .None }
+        }
+    }
+}
+
+// ---- per-language line patterns ----------------------------------------------------------------
+
+priv fn symbol_line(outline: LangOutline, line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    match outline {
+        .Blood => symbol_blood(line, toks, line_no, mut scan, mut out),
+        .Rust => symbol_rust(line, toks, line_no, mut scan, mut out),
+        .Go => symbol_go(line, toks, line_no, mut scan, mut out),
+        .Python => symbol_python(line, toks, line_no, mut scan, mut out),
+        .CFamily => symbol_c(line, toks, line_no, mut scan, mut out),
+        .Script => symbol_script(line, toks, line_no, mut scan, mut out),
+        .Classes => symbol_classes(line, toks, line_no, mut scan, mut out),
+        .Ruby => symbol_ruby(line, toks, line_no, mut scan, mut out),
+        .Lua => symbol_lua(line, toks, line_no, mut out),
+        .Zig => symbol_zig(line, toks, line_no, mut scan, mut out),
+        .Shell => symbol_shell(line, toks, line_no, mut out),
+        .Sections => symbol_sections(line, toks, line_no, mut scan, mut out),
+        .Yaml => symbol_yaml(line, toks, line_no, mut out),
+        .Json => symbol_json(line, toks, line_no, scan, mut out),
+        .Sql => symbol_sql(line, toks, line_no, mut out),
+        .Generic => symbol_generic(line, toks, line_no, mut out),
+        .Plain | .Markdown | .Make | .Latex => (),
+    }
+}
+
+/// A field (`[pub] name:`) or an enum variant (`Name`, `Name(..)`, `Name { .. }`) directly inside
+/// a struct or enum body. Returns whether the line was one.
+priv fn symbol_member(line: str, toks: [SymbolTok], line_no: u64, scan: SymbolScan, mut out: Vec<SymbolDef>) -> bool {
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if !symbol_is_word(toks, k) { return false }
+    if symbol_in_scope_kind(scan, .Struct, .Struct) && symbol_at(line, toks, k + 1, ":") && !symbol_at(line, toks, k + 2, ":") {
+        symbol_push(mut out, line, toks[k], .Field, line_no, symbol_scope_name(scan))
+        return true
+    }
+    if symbol_in_scope_kind(scan, .Enum, .Enum) && highlight_is_upper(line.byte(toks[k].start)) {
+        let next_ok: bool = k + 1 >= toks.len() || symbol_at(line, toks, k + 1, ",") || symbol_at(line, toks, k + 1, "(")
+            || symbol_at(line, toks, k + 1, "{") || symbol_at(line, toks, k + 1, "=")
+        if next_ok {
+            symbol_push(mut out, line, toks[k], .Variant, line_no, symbol_scope_name(scan))
+            return true
+        }
+    }
+    false
+}
+
+priv fn symbol_blood(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    if symbol_member(line, toks, line_no, scan, mut out) { return }
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if !symbol_is_word(toks, k) { return }
+    let kw: SymbolTok = toks[k]
+    if symbol_is(line, kw, "test") && k + 1 < toks.len() && toks[k + 1].kind is .Str {
+        symbol_push(mut out, line, toks[k + 1], .Test, line_no, .None)
+        return
+    }
+    if symbol_is(line, kw, "impl") {
+        symbol_impl(line, toks, k, line_no, mut scan, mut out)
+        return
+    }
+    if !symbol_is_word(toks, k + 1) { return }
+    let kind: SymbolKind = if symbol_is(line, kw, "fn") {
+        .Function
+    } else if symbol_is(line, kw, "struct") {
+        .Struct
+    } else if symbol_is(line, kw, "enum") {
+        .Enum
+    } else if symbol_is(line, kw, "trait") {
+        .Trait
+    } else if symbol_is(line, kw, "service") {
+        .Service
+    } else if symbol_is(line, kw, "layer") {
+        .Layer
+    } else if symbol_is(line, kw, "const") {
+        .Const
+    } else if symbol_is(line, kw, "type") {
+        .TypeAlias
+    } else if symbol_is(line, kw, "namespace") || symbol_is(line, kw, "bundle") {
+        .Module
+    } else {
+        return
+    }
+    let last: u64 = symbol_path_last(line, toks, k + 1)
+    let owner: Option<str> = if last > k + 1 { .Some(symbol_text(line, toks[last - 2])) } else { .None }
+    if kind is .Module {
+        let name: view str = line[toks[k + 1].start..toks[last].end]
+        out.push(SymbolDef { name: name.to_owned(), kind, line: line_no, col: toks[k + 1].start })
+        return
+    }
+    if kind is .Function && owner is .Some(_) {
+        symbol_push(mut out, line, toks[last], .Method, line_no, move owner)
+        return
+    }
+    if kind is .Function && symbol_in_methods(scan) {
+        symbol_push(mut out, line, toks[last], .Method, line_no, symbol_scope_name(scan))
+        return
+    }
+    symbol_push(mut out, line, toks[last], kind, line_no, move owner)
+    if kind is .Struct | .Enum | .Trait | .Service | .Layer {
+        let owner_name = symbol_text(line, toks[last])
+        symbol_inline_members(line, toks, last + 1, kind, owner_name, line_no, mut out)
+        symbol_open(mut scan, owner_name, kind)
+    }
+}
+
+/// `impl [<..>] [Trait for] Type {` (Blood and Rust): records the impl under the type's name and
+/// opens it so the `fn`s in its body become that type's methods.
+priv fn symbol_impl(line: str, toks: [SymbolTok], k: u64, line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let j: u64 = symbol_skip_group(line, toks, k + 1, "<", ">")
+    let target: u64 = j
+    for f in j..toks.len() {
+        if symbol_at(line, toks, f, "for") && symbol_is_word(toks, f + 1) {
+            target = f + 1
+            break
+        }
+        if symbol_at(line, toks, f, "{") || symbol_at(line, toks, f, "where") { break }
+    }
+    while symbol_at(line, toks, target, "dyn") || symbol_at(line, toks, target, "mut") { target += 1 }
+    if !symbol_is_word(toks, target) { return }
+    let last: u64 = symbol_path_last(line, toks, target)
+    symbol_push(mut out, line, toks[last], .Impl, line_no, .None)
+    symbol_open(mut scan, symbol_text(line, toks[last]), .Impl)
+}
+
+/// Fields (`name:`) or variants (`Name`, `Name(..)`, `Name { .. }`) written on the declaration's
+/// own line after its `{` (`enum Dir { Up, Down }`), searched from token `from`.
+priv fn symbol_inline_members(line: str, toks: [SymbolTok], from: u64, kind: SymbolKind, owner: str, line_no: u64, mut out: Vec<SymbolDef>) {
+    if !(kind is .Struct | .Enum) { return }
+    let open: u64 = from
+    while open < toks.len() && !symbol_at(line, toks, open, "{") {
+        if symbol_at(line, toks, open, ";") || symbol_at(line, toks, open, "(") { return }
+        open += 1
+    }
+    let depth: u64 = 0
+    let start: bool = true
+    for j in open..toks.len() {
+        let t: SymbolTok = toks[j]
+        if t.kind is .Punct {
+            let c: u8 = line.byte(t.start)
+            if c == '{' || c == '(' || c == '[' { depth += 1 }
+            if c == '}' || c == ')' || c == ']' {
+                if depth <= 1 { return }
+                depth -= 1
+            }
+            if depth == 1 && (c == ',' || c == '{') { start = true }
+            continue
+        }
+        if depth != 1 || !start || !(t.kind is .Word) { continue }
+        let s: u64 = symbol_skip_mods(line, toks, j)
+        if s != j { continue }
+        start = false
+        if kind is .Struct && symbol_at(line, toks, j + 1, ":") && !symbol_at(line, toks, j + 2, ":") {
+            symbol_push(mut out, line, t, .Field, line_no, .Some(owner.clone()))
+        } else if kind is .Enum && highlight_is_upper(line.byte(t.start)) {
+            symbol_push(mut out, line, t, .Variant, line_no, .Some(owner.clone()))
+        }
+    }
+}
+
+priv fn symbol_rust(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    if symbol_member(line, toks, line_no, scan, mut out) { return }
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if symbol_at(line, toks, k, "const") && symbol_at(line, toks, k + 1, "fn") { k += 1 }
+    if !symbol_is_word(toks, k) { return }
+    if k > 0 && symbol_at(line, toks, k - 1, "static") {
+        let name: u64 = if symbol_at(line, toks, k, "mut") { k + 1 } else { k }
+        if symbol_is_word(toks, name) && symbol_at(line, toks, name + 1, ":") { symbol_push(mut out, line, toks[name], .Var, line_no, .None) }
+        return
+    }
+    let kw: SymbolTok = toks[k]
+    if symbol_is(line, kw, "macro_rules") && symbol_at(line, toks, k + 1, "!") && symbol_is_word(toks, k + 2) {
+        symbol_push(mut out, line, toks[k + 2], .Macro, line_no, .None)
+        return
+    }
+    if symbol_is(line, kw, "impl") {
+        symbol_impl(line, toks, k, line_no, mut scan, mut out)
+        return
+    }
+    if !symbol_is_word(toks, k + 1) { return }
+    let kind: SymbolKind = if symbol_is(line, kw, "fn") {
+        if symbol_in_methods(scan) { .Method } else { .Function }
+    } else if symbol_is(line, kw, "struct") || symbol_is(line, kw, "union") {
+        .Struct
+    } else if symbol_is(line, kw, "enum") {
+        .Enum
+    } else if symbol_is(line, kw, "trait") {
+        .Trait
+    } else if symbol_is(line, kw, "mod") {
+        .Module
+    } else if symbol_is(line, kw, "const") {
+        .Const
+    } else if symbol_is(line, kw, "type") {
+        .TypeAlias
+    } else {
+        return
+    }
+    let name: u64 = k + 1
+    let detail: Option<str> = if kind is .Method { symbol_scope_name(scan) } else { .None }
+    symbol_push(mut out, line, toks[name], kind, line_no, move detail)
+    if kind is .Struct | .Enum | .Trait | .Module {
+        let owner_name = symbol_text(line, toks[name])
+        symbol_inline_members(line, toks, name + 1, kind, owner_name, line_no, mut out)
+        symbol_open(mut scan, owner_name, kind)
+    }
+}
+
+priv fn symbol_go(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    if scan.group is .Some(g) && scan.paren == scan.group_paren && symbol_is_word(toks, 0) {
+        let kind: SymbolKind = if g is .TypeAlias { symbol_go_type_kind(line, toks, 1) } else { g }
+        symbol_push(mut out, line, toks[0], kind, line_no, .None)
+        if kind is .Struct | .Interface { symbol_open(mut scan, symbol_text(line, toks[0]), kind) }
+        return
+    }
+    if symbol_in_scope_kind(scan, .Struct, .Struct) && symbol_is_word(toks, 0) && toks.len() >= 2 {
+        if toks[1].kind is .Word || symbol_at(line, toks, 1, "*") || symbol_at(line, toks, 1, "[") || symbol_at(line, toks, 1, ",") {
+            symbol_push(mut out, line, toks[0], .Field, line_no, symbol_scope_name(scan))
+            // `X, Y int` declares every listed name.
+            let j: u64 = 1
+            while symbol_at(line, toks, j, ",") && symbol_is_word(toks, j + 1) {
+                symbol_push(mut out, line, toks[j + 1], .Field, line_no, symbol_scope_name(scan))
+                j += 2
+            }
+        }
+        return
+    }
+    if symbol_in_scope_kind(scan, .Interface, .Interface) && symbol_is_word(toks, 0) && symbol_at(line, toks, 1, "(") {
+        symbol_push(mut out, line, toks[0], .Method, line_no, symbol_scope_name(scan))
+        return
+    }
+    if !symbol_is_word(toks, 0) { return }
+    let kw: SymbolTok = toks[0]
+    if symbol_is(line, kw, "func") {
+        if symbol_at(line, toks, 1, "(") {
+            let after: u64 = symbol_skip_group(line, toks, 1, "(", ")")
+            let recv: u64 = after - 2
+            while recv > 1 && !(toks[recv].kind is .Word) { recv -= 1 }
+            if symbol_at(line, toks, recv + 1, "]") || symbol_at(line, toks, recv + 1, ",") {
+                let b: u64 = recv
+                while b > 1 && !symbol_at(line, toks, b, "[") { b -= 1 }
+                if b > 1 { recv = b - 1 }
+            }
+            if symbol_is_word(toks, after) && recv >= 2 {
+                symbol_push(mut out, line, toks[after], .Method, line_no, .Some(symbol_text(line, toks[recv])))
+            }
+            return
+        }
+        if symbol_is_word(toks, 1) { symbol_push(mut out, line, toks[1], .Function, line_no, .None) }
+        return
+    }
+    let kind: SymbolKind = if symbol_is(line, kw, "type") {
+        .TypeAlias
+    } else if symbol_is(line, kw, "const") {
+        .Const
+    } else if symbol_is(line, kw, "var") {
+        .Var
+    } else if symbol_is(line, kw, "package") {
+        .Module
+    } else {
+        return
+    }
+    if symbol_at(line, toks, 1, "(") {
+        scan.group = .Some(kind)
+        scan.group_paren = scan.paren + 1
+        return
+    }
+    if !symbol_is_word(toks, 1) { return }
+    let real: SymbolKind = if kind is .TypeAlias { symbol_go_type_kind(line, toks, 2) } else { kind }
+    symbol_push(mut out, line, toks[1], real, line_no, .None)
+    if real is .Struct | .Interface { symbol_open(mut scan, symbol_text(line, toks[1]), real) }
+}
+
+/// `struct`, `interface` or another type after a Go type name (skipping `[T any]` parameters).
+priv fn symbol_go_type_kind(line: str, toks: [SymbolTok], k: u64) -> SymbolKind {
+    let j: u64 = symbol_skip_group(line, toks, k, "[", "]")
+    if symbol_at(line, toks, j, "struct") { return .Struct }
+    if symbol_at(line, toks, j, "interface") { return .Interface }
+    .TypeAlias
+}
+
+priv fn symbol_python(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let indent: u64 = symbol_indent(line)
+    let keep: u64 = scan.scopes.len()
+    while keep > 0 && scan.scopes[keep - 1].depth >= indent { keep -= 1 }
+    scan.scopes.truncate(keep)
+    let k: u64 = if symbol_at(line, toks, 0, "async") { 1 } else { 0 }
+    if !symbol_is_word(toks, k + 1) {
+        if indent == 0 && symbol_is_word(toks, 0) && symbol_at(line, toks, 1, "=") && !symbol_at(line, toks, 2, "=") {
+            symbol_push(mut out, line, toks[0], .Var, line_no, .None)
+        }
+        return
+    }
+    let owner: Option<str> = if scan.scopes.len() > 0 { .Some(scan.scopes[scan.scopes.len() - 1].name.clone()) } else { .None }
+    if symbol_at(line, toks, k, "def") {
+        let kind: SymbolKind = if owner is .Some(_) { .Method } else { .Function }
+        symbol_push(mut out, line, toks[k + 1], kind, line_no, move owner)
+        return
+    }
+    if symbol_at(line, toks, k, "class") {
+        symbol_push(mut out, line, toks[k + 1], .Class, line_no, move owner)
+        scan.scopes.push(SymbolScope { name: symbol_text(line, toks[k + 1]), kind: .Class, depth: indent })
+        return
+    }
+    if indent == 0 && symbol_is_word(toks, 0) && symbol_at(line, toks, 1, "=") && !symbol_at(line, toks, 2, "=") {
+        symbol_push(mut out, line, toks[0], .Var, line_no, .None)
+    }
+}
+
+priv const SYMBOL_C_CONTROL: [str; 16] = [
+    "if", "for", "while", "switch", "return", "else", "do", "case", "sizeof", "using", "goto",
+    "delete", "new", "throw", "catch", "co_return",
+]
+
+priv fn symbol_c(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    if symbol_at(line, toks, 0, "#") {
+        if symbol_at(line, toks, 1, "define") && symbol_is_word(toks, 2) { symbol_push(mut out, line, toks[2], .Macro, line_no, .None) }
+        return
+    }
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if symbol_at(line, toks, k, "template") { k = symbol_skip_group(line, toks, k + 1, "<", ">") }
+    if symbol_at(line, toks, k, "typedef") {
+        let n: u64 = toks.len()
+        if n >= 2 && symbol_at(line, toks, n - 1, ";") && symbol_is_word(toks, n - 2) && !symbol_has(line, toks, k, "{") {
+            symbol_push(mut out, line, toks[n - 2], .TypeAlias, line_no, .None)
+        }
+        return
+    }
+    if symbol_at(line, toks, k, "namespace") {
+        if symbol_is_word(toks, k + 1) {
+            symbol_push(mut out, line, toks[k + 1], .Module, line_no, .None)
+            symbol_open(mut scan, symbol_text(line, toks[k + 1]), .Module)
+        }
+        return
+    }
+    let container: Option<SymbolKind> = if symbol_at(line, toks, k, "struct") || symbol_at(line, toks, k, "union") {
+        .Some(.Struct)
+    } else if symbol_at(line, toks, k, "class") {
+        .Some(.Class)
+    } else if symbol_at(line, toks, k, "enum") {
+        .Some(.Enum)
+    } else {
+        .None
+    }
+    if container is .Some(kind) {
+        let name: u64 = if symbol_at(line, toks, k + 1, "class") || symbol_at(line, toks, k + 1, "struct") { k + 2 } else { k + 1 }
+        let next_ok: bool = name + 1 >= toks.len() || symbol_at(line, toks, name + 1, "{") || symbol_at(line, toks, name + 1, ":")
+        if symbol_is_word(toks, name) && next_ok {
+            symbol_push(mut out, line, toks[name], kind, line_no, .None)
+            symbol_open(mut scan, symbol_text(line, toks[name]), kind)
+        }
+        return
+    }
+    let in_class: bool = symbol_in_scope_kind(scan, .Class, .Struct)
+    let at_top: bool = scan.scopes.len() == 0 && scan.depth == 0 || symbol_in_scope_kind(scan, .Module, .Module)
+    if !at_top && !in_class { return }
+    if !symbol_is_word(toks, k) { return }
+    for c in SYMBOL_C_CONTROL {
+        if symbol_is(line, toks[k], c) { return }
+    }
+    let n: u64 = toks.len()
+    if symbol_at(line, toks, n - 1, ";") || symbol_at(line, toks, n - 1, ",") { return }
+    let p: u64 = k
+    while p < n && !symbol_at(line, toks, p, "(") {
+        if symbol_at(line, toks, p, "=") || symbol_at(line, toks, p, ";") { return }
+        p += 1
+    }
+    if p >= n || p == 0 || !symbol_is_word(toks, p - 1) { return }
+    let name: u64 = p - 1
+    let qualified: bool = name >= 3 && symbol_at(line, toks, name - 1, ":") && symbol_at(line, toks, name - 2, ":") && symbol_is_word(toks, name - 3)
+    if qualified {
+        let owner: str = symbol_text(line, toks[name - 3])
+        symbol_push(mut out, line, toks[name], .Method, line_no, .Some(owner))
+        return
+    }
+    if name == k && !in_class { return }
+    if in_class {
+        symbol_push(mut out, line, toks[name], .Method, line_no, symbol_scope_name(scan))
+    } else {
+        symbol_push(mut out, line, toks[name], .Function, line_no, .None)
+    }
+}
+
+priv const SYMBOL_SCRIPT_CONTROL: [str; 12] = [
+    "if", "for", "while", "switch", "catch", "return", "function", "else", "do", "new", "await", "throw",
+]
+
+priv fn symbol_script(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if !symbol_is_word(toks, k) {
+        return
+    }
+    let kw: SymbolTok = toks[k]
+    if symbol_is(line, kw, "function") {
+        let name: u64 = if symbol_at(line, toks, k + 1, "*") { k + 2 } else { k + 1 }
+        if symbol_is_word(toks, name) {
+            let kind: SymbolKind = if symbol_in_methods(scan) { .Method } else { .Function }
+            symbol_push(mut out, line, toks[name], kind, line_no, if kind is .Method { symbol_scope_name(scan) } else { .None })
+        }
+        return
+    }
+    let container: Option<SymbolKind> = if symbol_is(line, kw, "class") {
+        .Some(.Class)
+    } else if symbol_is(line, kw, "interface") {
+        .Some(.Interface)
+    } else if symbol_is(line, kw, "enum") {
+        .Some(.Enum)
+    } else if symbol_is(line, kw, "trait") {
+        .Some(.Trait)
+    } else if symbol_is(line, kw, "namespace") || symbol_is(line, kw, "module") {
+        .Some(.Module)
+    } else {
+        .None
+    }
+    if container is .Some(kind) {
+        if symbol_is_word(toks, k + 1) {
+            symbol_push(mut out, line, toks[k + 1], kind, line_no, .None)
+            symbol_open(mut scan, symbol_text(line, toks[k + 1]), if kind is .Enum { .Module } else { .Class })
+        }
+        return
+    }
+    if symbol_is(line, kw, "type") && symbol_is_word(toks, k + 1) && (symbol_at(line, toks, k + 2, "=") || symbol_at(line, toks, k + 2, "<")) {
+        symbol_push(mut out, line, toks[k + 1], .TypeAlias, line_no, .None)
+        return
+    }
+    if (symbol_is(line, kw, "const") || symbol_is(line, kw, "let") || symbol_is(line, kw, "var")) && scan.depth == 0 {
+        if symbol_is_word(toks, k + 1) {
+            let arrow: bool = symbol_has(line, toks, k + 2, "function") || symbol_script_has_arrow(line, toks, k + 2)
+            let kind: SymbolKind = if arrow { .Function } else if symbol_is(line, kw, "const") { .Const } else { .Var }
+            symbol_push(mut out, line, toks[k + 1], kind, line_no, .None)
+        }
+        return
+    }
+    if symbol_in_methods(scan) {
+        let name: u64 = k
+        while symbol_at(line, toks, name, "get") || symbol_at(line, toks, name, "set") || symbol_at(line, toks, name, "*") { name += 1 }
+        if !symbol_is_word(toks, name) { return }
+        for c in SYMBOL_SCRIPT_CONTROL {
+            if symbol_is(line, toks[name], c) { return }
+        }
+        let callish: bool = symbol_at(line, toks, name + 1, "(") || symbol_at(line, toks, name + 1, "<")
+        let field_fn: bool = symbol_at(line, toks, name + 1, "=") && symbol_script_has_arrow(line, toks, name + 2)
+        if (callish && symbol_has(line, toks, name, "{")) || field_fn {
+            symbol_push(mut out, line, toks[name], .Method, line_no, symbol_scope_name(scan))
+        }
+    }
+}
+
+priv fn symbol_script_has_arrow(line: str, toks: [SymbolTok], from: u64) -> bool {
+    let j: u64 = from
+    while j + 1 < toks.len() {
+        if symbol_at(line, toks, j, "=") && symbol_at(line, toks, j + 1, ">") && toks[j].end == toks[j + 1].start { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn symbol_classes(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    let enum_class: bool = symbol_at(line, toks, k, "enum") && symbol_at(line, toks, k + 1, "class")
+    if enum_class { k += 1 }
+    if !symbol_is_word(toks, k) { return }
+    let kw: SymbolTok = toks[k]
+    let container: Option<SymbolKind> = if enum_class || symbol_is(line, kw, "enum") {
+        .Some(.Enum)
+    } else if symbol_is(line, kw, "class") || symbol_is(line, kw, "object") || symbol_is(line, kw, "record") || symbol_is(line, kw, "actor") {
+        .Some(.Class)
+    } else if symbol_is(line, kw, "struct") {
+        .Some(.Struct)
+    } else if symbol_is(line, kw, "interface") || symbol_is(line, kw, "protocol") {
+        .Some(.Interface)
+    } else if symbol_is(line, kw, "trait") {
+        .Some(.Trait)
+    } else if symbol_is(line, kw, "extension") {
+        .Some(.Impl)
+    } else {
+        .None
+    }
+    if container is .Some(kind) {
+        if symbol_is_word(toks, k + 1) {
+            symbol_push(mut out, line, toks[k + 1], kind, line_no, .None)
+            symbol_open(mut scan, symbol_text(line, toks[k + 1]), .Class)
+        }
+        return
+    }
+    let in_class: bool = symbol_in_methods(scan)
+    if symbol_is(line, kw, "fun") || symbol_is(line, kw, "func") || symbol_is(line, kw, "def") {
+        let start: u64 = symbol_skip_group(line, toks, k + 1, "<", ">")
+        if !symbol_is_word(toks, start) { return }
+        let last: u64 = symbol_path_last(line, toks, start)
+        if last > start {
+            symbol_push(mut out, line, toks[last], .Method, line_no, .Some(symbol_text(line, toks[last - 2])))
+        } else if in_class {
+            symbol_push(mut out, line, toks[last], .Method, line_no, symbol_scope_name(scan))
+        } else {
+            symbol_push(mut out, line, toks[last], .Function, line_no, .None)
+        }
+        return
+    }
+    if symbol_is(line, kw, "typealias") && symbol_is_word(toks, k + 1) {
+        symbol_push(mut out, line, toks[k + 1], .TypeAlias, line_no, .None)
+        return
+    }
+    if (symbol_is(line, kw, "val") || symbol_is(line, kw, "var") || symbol_is(line, kw, "let")) && symbol_is_word(toks, k + 1) {
+        if in_class {
+            symbol_push(mut out, line, toks[k + 1], .Field, line_no, symbol_scope_name(scan))
+        } else if scan.depth == 0 {
+            symbol_push(mut out, line, toks[k + 1], if symbol_is(line, kw, "var") { .Var } else { .Const }, line_no, .None)
+        }
+        return
+    }
+    if !in_class { return }
+    let n: u64 = toks.len()
+    if symbol_at(line, toks, n - 1, ";") { return }
+    let p: u64 = k
+    while p < n && !symbol_at(line, toks, p, "(") {
+        if symbol_at(line, toks, p, "=") { return }
+        p += 1
+    }
+    if p >= n || p == 0 || !symbol_is_word(toks, p - 1) { return }
+    for c in SYMBOL_C_CONTROL {
+        if symbol_is(line, toks[k], c) { return }
+    }
+    let is_ctor: bool = if symbol_scope_here(scan) is .Some(s) { symbol_is(line, toks[p - 1], s.name) } else { false }
+    if p - 1 > k || is_ctor {
+        symbol_push(mut out, line, toks[p - 1], .Method, line_no, symbol_scope_name(scan))
+    }
+}
+
+priv fn symbol_ruby(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let indent: u64 = symbol_indent(line)
+    if symbol_at(line, toks, 0, "class") || symbol_at(line, toks, 0, "module") {
+        if symbol_is_word(toks, 1) {
+            let last: u64 = symbol_path_last(line, toks, 1)
+            let kind: SymbolKind = if symbol_at(line, toks, 0, "class") { .Class } else { .Module }
+            symbol_push(mut out, line, toks[last], kind, line_no, .None)
+            scan.section = symbol_text(line, toks[last])
+        }
+        return
+    }
+    if symbol_at(line, toks, 0, "def") && symbol_is_word(toks, 1) {
+        let last: u64 = symbol_path_last(line, toks, 1)
+        let owned: bool = indent > 0 && !scan.section.is_empty()
+        let detail: Option<str> = if last > 1 { .Some(symbol_text(line, toks[1])) } else if owned { .Some(scan.section.clone()) } else { .None }
+        symbol_push(mut out, line, toks[last], if owned || last > 1 { .Method } else { .Function }, line_no, move detail)
+    }
+}
+
+priv fn symbol_lua(line: str, toks: [SymbolTok], line_no: u64, mut out: Vec<SymbolDef>) {
+    let k: u64 = if symbol_at(line, toks, 0, "local") { 1 } else { 0 }
+    if symbol_at(line, toks, k, "function") && symbol_is_word(toks, k + 1) {
+        let last: u64 = k + 1
+        while (symbol_at(line, toks, last + 1, ".") || symbol_at(line, toks, last + 1, ":")) && symbol_is_word(toks, last + 2) { last += 2 }
+        if last > k + 1 {
+            symbol_push(mut out, line, toks[last], .Method, line_no, .Some(symbol_text(line, toks[last - 2])))
+        } else {
+            symbol_push(mut out, line, toks[last], .Function, line_no, .None)
+        }
+        return
+    }
+    if symbol_is_word(toks, k) && symbol_at(line, toks, k + 1, "=") && symbol_at(line, toks, k + 2, "function") {
+        symbol_push(mut out, line, toks[k], .Function, line_no, .None)
+    }
+}
+
+priv fn symbol_zig(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if symbol_at(line, toks, k, "test") && k + 1 < toks.len() && toks[k + 1].kind is .Str {
+        symbol_push(mut out, line, toks[k + 1], .Test, line_no, .None)
+        return
+    }
+    if symbol_at(line, toks, k, "fn") && symbol_is_word(toks, k + 1) {
+        let method: bool = symbol_in_methods(scan)
+        symbol_push(mut out, line, toks[k + 1], if method { .Method } else { .Function }, line_no, if method { symbol_scope_name(scan) } else { .None })
+        return
+    }
+    let is_const: bool = symbol_at(line, toks, k, "const")
+    if (is_const || symbol_at(line, toks, k, "var")) && symbol_is_word(toks, k + 1) {
+        let v: u64 = k + 3
+        let packed: u64 = if symbol_at(line, toks, v, "packed") || symbol_at(line, toks, v, "extern") { v + 1 } else { v }
+        let kind: SymbolKind = if symbol_at(line, toks, packed, "struct") {
+            .Struct
+        } else if symbol_at(line, toks, packed, "enum") || symbol_at(line, toks, packed, "union") {
+            .Enum
+        } else if symbol_at(line, toks, v, "@") && symbol_at(line, toks, v + 1, "import") {
+            .Module
+        } else if is_const {
+            .Const
+        } else {
+            .Var
+        }
+        symbol_push(mut out, line, toks[k + 1], kind, line_no, .None)
+        if kind is .Struct | .Enum { symbol_open(mut scan, symbol_text(line, toks[k + 1]), .Struct) }
+    }
+}
+
+priv fn symbol_shell(line: str, toks: [SymbolTok], line_no: u64, mut out: Vec<SymbolDef>) {
+    if symbol_at(line, toks, 0, "function") && symbol_is_word(toks, 1) {
+        symbol_push(mut out, line, toks[1], .Function, line_no, .None)
+        return
+    }
+    if symbol_is_word(toks, 0) && symbol_at(line, toks, 1, "(") && symbol_at(line, toks, 2, ")") {
+        symbol_push(mut out, line, toks[0], .Function, line_no, .None)
+    }
+}
+
+priv fn symbol_sections(line: str, toks: [SymbolTok], line_no: u64, mut scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    let lead: u64 = symbol_indent(line)
+    if lead < line.len() && line.byte(lead) == '[' {
+        let a: u64 = lead
+        while a < line.len() && line.byte(a) == '[' { a += 1 }
+        let b: u64 = a
+        while b < line.len() && line.byte(b) != ']' { b += 1 }
+        let name: view str = line[a..b]
+        let trimmed: str = name.trim()
+        if !trimmed.is_empty() {
+            scan.section = trimmed.clone()
+            out.push(SymbolDef { name: trimmed, kind: .Module, line: line_no, col: a })
+        }
+        return
+    }
+    if symbol_is_word(toks, 0) && (symbol_at(line, toks, 1, "=") || symbol_at(line, toks, 1, ":")) {
+        let detail: Option<str> = if scan.section.is_empty() { .None } else { .Some(scan.section.clone()) }
+        symbol_push(mut out, line, toks[0], .Field, line_no, move detail)
+    }
+}
+
+priv fn symbol_yaml(line: str, toks: [SymbolTok], line_no: u64, mut out: Vec<SymbolDef>) {
+    if symbol_indent(line) != 0 { return }
+    if (symbol_is_word(toks, 0) || toks[0].kind is .Str) && symbol_at(line, toks, 1, ":") {
+        symbol_push(mut out, line, toks[0], .Field, line_no, .None)
+    }
+}
+
+priv fn symbol_json(line: str, toks: [SymbolTok], line_no: u64, scan: SymbolScan, mut out: Vec<SymbolDef>) {
+    if scan.depth != 1 { return }
+    if toks[0].kind is .Str && symbol_at(line, toks, 1, ":") {
+        symbol_push(mut out, line, toks[0], .Field, line_no, .None)
+    }
+}
+
+priv fn symbol_sql(line: str, toks: [SymbolTok], line_no: u64, mut out: Vec<SymbolDef>) {
+    if !(symbol_is_word(toks, 0) && lang_eq_ci(symbol_text(line, toks[0]), "create")) { return }
+    let k: u64 = 1
+    while symbol_is_word(toks, k) && symbol_sql_is_any(line, toks[k], ["or", "replace", "temp", "temporary", "unique", "materialized", "virtual", "global", "local"]) { k += 1 }
+    if !symbol_is_word(toks, k) { return }
+    let what: str = symbol_text(line, toks[k])
+    let kind: SymbolKind = if lang_eq_ci(what, "table") || lang_eq_ci(what, "view") {
+        .Struct
+    } else if lang_eq_ci(what, "function") || lang_eq_ci(what, "procedure") || lang_eq_ci(what, "trigger") {
+        .Function
+    } else if lang_eq_ci(what, "type") {
+        .TypeAlias
+    } else if lang_eq_ci(what, "schema") {
+        .Module
+    } else if lang_eq_ci(what, "index") || lang_eq_ci(what, "sequence") {
+        .Var
+    } else {
+        return
+    }
+    k += 1
+    while symbol_is_word(toks, k) && symbol_sql_is_any(line, toks[k], ["if", "not", "exists"]) { k += 1 }
+    if !(symbol_is_word(toks, k) || (k < toks.len() && toks[k].kind is .Str)) { return }
+    let last: u64 = symbol_path_last(line, toks, k)
+    symbol_push(mut out, line, toks[last], kind, line_no, .None)
+}
+
+priv fn symbol_sql_is_any(line: str, tok: SymbolTok, words: [str]) -> bool {
+    let text: str = symbol_text(line, tok)
+    for w in words {
+        if lang_eq_ci(text, w) { return true }
+    }
+    false
+}
+
+priv fn symbol_generic(line: str, toks: [SymbolTok], line_no: u64, mut out: Vec<SymbolDef>) {
+    let k: u64 = symbol_skip_mods(line, toks, 0)
+    if !symbol_is_word(toks, k) || !symbol_is_word(toks, k + 1) { return }
+    let kw: SymbolTok = toks[k]
+    let kind: SymbolKind = if symbol_is(line, kw, "function") || symbol_is(line, kw, "func") || symbol_is(line, kw, "fn")
+        || symbol_is(line, kw, "def") || symbol_is(line, kw, "sub") || symbol_is(line, kw, "proc") || symbol_is(line, kw, "fun") {
+        .Function
+    } else if symbol_is(line, kw, "class") || symbol_is(line, kw, "object") {
+        .Class
+    } else if symbol_is(line, kw, "struct") || symbol_is(line, kw, "record") {
+        .Struct
+    } else if symbol_is(line, kw, "interface") || symbol_is(line, kw, "protocol") {
+        .Interface
+    } else if symbol_is(line, kw, "trait") {
+        .Trait
+    } else if symbol_is(line, kw, "enum") {
+        .Enum
+    } else if symbol_is(line, kw, "type") {
+        .TypeAlias
+    } else if symbol_is(line, kw, "module") || symbol_is(line, kw, "namespace") || symbol_is(line, kw, "package") {
+        .Module
+    } else if symbol_is(line, kw, "macro") || symbol_is(line, kw, "template") {
+        .Macro
+    } else {
+        return
+    }
+    symbol_push(mut out, line, toks[k + 1], kind, line_no, .None)
+}
+
+// ---- raw-line outlines (Markdown, Makefile, LaTeX) ---------------------------------------------
+
+priv fn symbol_heading(mut out: Vec<SymbolDef>, line: str, from: u64, to: u64, level: u64, line_no: u64) {
+    let a: u64 = highlight_skip_space(line, from, to)
+    let b: u64 = to
+    while b > a && (highlight_is_space(line.byte(b - 1)) || line.byte(b - 1) == '#') { b -= 1 }
+    if b <= a { return }
+    let text: view str = line[a..b]
+    let detail: str = "h"
+    std.text.push_u64(mut detail, level)
+    out.push(SymbolDef { name: text.to_owned(), kind: .Heading, line: line_no, col: a, detail: .Some(detail) })
+}
+
+priv fn symbol_markdown(text: str, mut out: Vec<SymbolDef>) {
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    let fence: u8 = 0
+    let prev_text: bool = false
+    let prev_start: u64 = 0
+    let prev_end: u64 = 0
+    loop {
+        let end: u64 = text.find_from("\n", pos) ?? text.len()
+        let e: u64 = if end > pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: view str = text[pos..e]
+        let n: u64 = line.len()
+        let lead: u64 = highlight_skip_space(line, 0, n)
+        let c: u8 = if lead < n { line.byte(lead) } else { 0 }
+        let is_text: bool = false
+        if (c == '`' || c == '~') && highlight_md_run(line, lead, n, c) >= 3 {
+            fence = if fence == 0 { c } else if fence == c { 0 } else { fence }
+        } else if fence != 0 || lead >= n {
+            is_text = false
+        } else if c == '#' {
+            let run: u64 = highlight_md_run(line, lead, n, '#')
+            if run <= 6 && (lead + run == n || highlight_is_space(line.byte(lead + run))) {
+                symbol_heading(mut out, line, lead + run, n, run, line_no)
+            }
+        } else if prev_text && (c == '=' || c == '-') && highlight_md_run(line, lead, n, c) == n - lead && line_no > 0 {
+            let prev: view str = text[prev_start..prev_end]
+            symbol_heading(mut out, prev, 0, prev.len(), if c == '=' { 1 } else { 2 }, line_no - 1)
+        } else {
+            is_text = c != '-' && c != '*' && c != '>' && c != '|'
+        }
+        prev_text = is_text
+        prev_start = pos
+        prev_end = e
+        if end >= text.len() { break }
+        pos = end + 1
+        line_no += 1
+    }
+}
+
+priv fn symbol_make(text: str, mut out: Vec<SymbolDef>) {
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    loop {
+        let end: u64 = text.find_from("\n", pos) ?? text.len()
+        let e: u64 = if end > pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: view str = text[pos..e]
+        let n: u64 = line.len()
+        if n > 0 && highlight_is_ident_start(line.byte(0)) {
+            let split: u64 = highlight_make_split(line, 0, n)
+            if split < n && line.byte(split) != '#' {
+                let assign: bool = line.byte(split) == '=' || (split + 1 < n && line.byte(split + 1) == '=')
+                let name_end: u64 = split
+                while name_end > 0 && (highlight_is_space(line.byte(name_end - 1)) || highlight_has_byte("?+!", line.byte(name_end - 1))) { name_end -= 1 }
+                if assign {
+                    let name: view str = line[0..name_end]
+                    if !name.contains(" ") { out.push(SymbolDef { name: name.to_owned(), kind: .Var, line: line_no, col: 0 }) }
+                } else {
+                    let a: u64 = 0
+                    while a < name_end {
+                        let b: u64 = a
+                        while b < name_end && !highlight_is_space(line.byte(b)) { b += 1 }
+                        let target: view str = line[a..b]
+                        if !target.contains("$") { out.push(SymbolDef { name: target.to_owned(), kind: .Function, line: line_no, col: a }) }
+                        a = highlight_skip_space(line, b, name_end)
+                    }
+                }
+            }
+        }
+        if end >= text.len() { break }
+        pos = end + 1
+        line_no += 1
+    }
+}
+
+priv const SYMBOL_LATEX_HEADINGS: [str; 7] = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph"]
+
+priv fn symbol_latex(text: str, mut out: Vec<SymbolDef>) {
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    loop {
+        let end: u64 = text.find_from("\n", pos) ?? text.len()
+        let e: u64 = if end > pos && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: view str = text[pos..e]
+        let n: u64 = line.len()
+        let i: u64 = 0
+        while i < n {
+            let c: u8 = line.byte(i)
+            if c == '%' { break }
+            if c != '\\' || i + 1 >= n || !highlight_is_alpha(line.byte(i + 1)) {
+                i += 1
+                continue
+            }
+            let j: u64 = i + 1
+            while j < n && highlight_is_alpha(line.byte(j)) { j += 1 }
+            let cmd_end: u64 = j
+            if j < n && line.byte(j) == '*' { j += 1 }
+            if j < n && line.byte(j) == '{' {
+                let close: u64 = j + 1
+                while close < n && line.byte(close) != '}' { close += 1 }
+                let cmd: view str = line[i + 1..cmd_end]
+                let arg: view str = line[j + 1..close]
+                let level: u64 = 0
+                for h in 0..SYMBOL_LATEX_HEADINGS.len() {
+                    if cmd == SYMBOL_LATEX_HEADINGS[h] { level = h + 1 }
+                }
+                if level > 0 {
+                    let detail: str = "h"
+                    std.text.push_u64(mut detail, level)
+                    out.push(SymbolDef { name: arg.to_owned(), kind: .Heading, line: line_no, col: j + 1, detail: .Some(detail) })
+                } else if cmd == "label" {
+                    out.push(SymbolDef { name: arg.to_owned(), kind: .Const, line: line_no, col: j + 1 })
+                } else if cmd == "newcommand" || cmd == "renewcommand" || cmd == "newenvironment" {
+                    let a: u64 = if j + 1 < close && line.byte(j + 1) == '\\' { j + 2 } else { j + 1 }
+                    let name: view str = line[a..close]
+                    out.push(SymbolDef { name: name.to_owned(), kind: .Macro, line: line_no, col: a })
+                }
+                i = close
+                continue
+            }
+            i = j
+        }
+        if end >= text.len() { break }
+        pos = end + 1
+        line_no += 1
+    }
+}

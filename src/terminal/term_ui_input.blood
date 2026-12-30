@@ -1,0 +1,231 @@
+/// Terminal input: which keys a terminal pane owns, and `ui.InputEvent` -> `ui.terminal.PaneInput`.
+///
+/// Key routing (`term_ui_key_route`). On Linux and Windows `ui.Mods.cmd` is Ctrl, which the shell
+/// needs, so a pane keeps every plain Ctrl+key (Ctrl+C/D/R/P/N/W/B, ...) except the window chords
+/// Ctrl+` (toggle terminal), Ctrl+J (toggle panel), Ctrl+= / Ctrl+- / Ctrl+0 (zoom), and Ctrl+,
+/// (settings). Ctrl+Shift+C / V / F / Up / Down are the pane's copy, paste, find, and prompt
+/// jumps; every other Ctrl+Shift chord (Ctrl+Shift+P palette, Ctrl+Shift+` new terminal,
+/// Ctrl+Shift+5 split, ...), Ctrl+Alt chords, and Super chords reach the window. On macOS the pane
+/// keeps Cmd+C / V / F / Up / Down and passes every other Cmd chord; Ctrl and Alt chords go to
+/// the shell. Unmodified keys (Escape, Tab, arrows, F-keys) and Alt chords always go to the pane;
+/// printable characters arrive as `Text` events, so their key presses are swallowed.
+namespace brio
+
+/// Where a key press goes.
+@derive(Copy, Eq, Show)
+pub enum TermUiKeyRoute {
+    /// The terminal pane encodes it.
+    Pane
+    /// Window shortcuts and toolkit defaults handle it.
+    Window
+    /// Consumed without effect (the matching `Text` event carries the character).
+    Drop
+}
+
+/// The lowercase ASCII letter or symbol `key` names (`0` for named keys); Ctrl-encoded C0
+/// controls `1..=26` read as their letters.
+pub fn term_ui_key_char(key: ui.KeyIn) -> u8 {
+    match key {
+        .Char { ch } => {
+            if ch >= 1 && ch <= 26 { return (ch + 96).to_u8() }
+            if ch >= 'A' && ch <= 'Z' { return (ch + 32).to_u8() }
+            if ch < 128 { ch.to_u8() } else { 0 }
+        }
+        .Space => ' '
+        _ => 0
+    }
+}
+
+pub fn term_ui_key_route(key: ui.KeyIn, mods: ui.Mods, platform: ui.terminal.HostPlatform) -> TermUiKeyRoute {
+    if key is .Hotkey { .. } { return .Window }
+    let c = term_ui_key_char(key)
+    let pane_shortcut = c == 'c' || c == 'v' || c == 'f' || key is .Up | .Down
+    if platform is .MacOs {
+        if mods.cmd {
+            return if !mods.ctrl && !mods.opt && !mods.shift && pane_shortcut { .Pane } else { .Window }
+        }
+        if !mods.ctrl && !mods.opt && key is .Char { .. } { return .Drop }
+        return .Pane
+    }
+    if mods.ctrl { return .Window }
+    if mods.cmd {
+        if mods.opt { return .Window }
+        if mods.shift { return if pane_shortcut { .Pane } else { .Window } }
+        let window_chord = c == '`' || c == 'j' || c == '=' || c == '-' || c == '0' || c == ','
+        return if window_chord { .Window } else { .Pane }
+    }
+    if !mods.opt && key is .Char { .. } { return .Drop }
+    .Pane
+}
+
+/// The host key code (`ui.engine.HOST_KEY_*` or a code point) for `key`.
+pub fn term_ui_host_code(key: ui.KeyIn) -> Option<i32> {
+    match key {
+        .Tab => .Some(ui.engine.HOST_KEY_TAB)
+        .Enter => .Some(ui.engine.HOST_KEY_ENTER)
+        .Escape => .Some(ui.engine.HOST_KEY_ESCAPE)
+        .Backspace => .Some(ui.engine.HOST_KEY_BACKSPACE)
+        .Space => .Some(ui.engine.HOST_KEY_SPACE)
+        .Insert => .Some(ui.engine.HOST_KEY_INSERT)
+        .Delete => .Some(ui.engine.HOST_KEY_DELETE)
+        .Home => .Some(ui.engine.HOST_KEY_HOME)
+        .End => .Some(ui.engine.HOST_KEY_END)
+        .PageUp => .Some(ui.engine.HOST_KEY_PAGE_UP)
+        .PageDown => .Some(ui.engine.HOST_KEY_PAGE_DOWN)
+        .Left => .Some(ui.engine.HOST_KEY_LEFT)
+        .Right => .Some(ui.engine.HOST_KEY_RIGHT)
+        .Up => .Some(ui.engine.HOST_KEY_UP)
+        .Down => .Some(ui.engine.HOST_KEY_DOWN)
+        .F { n } => if n >= 1 && n <= 12 { .Some(ui.engine.HOST_KEY_F1 + n.to_i32() - 1) } else { .None }
+        .Char { ch } => if ch > 0 && ch <= 0x10FFFF { .Some(ch.to_i32()) } else { .None }
+        .Hotkey { .. } => .None
+    }
+}
+
+/// `mods` as terminal key modifiers for `platform`.
+pub fn term_ui_vt_mods(mods: ui.Mods, platform: ui.terminal.HostPlatform) -> vt.KeyMods {
+    ui.terminal.mods_from_host_for(ui.engine.mac_mod_bits(mods), platform)
+}
+
+/// A key press for the pane: a pane shortcut (copy, paste, find, prompt jump) or an encoded key.
+pub fn term_ui_key_input(key: ui.KeyIn, mods: ui.Mods, repeat: bool, context: ui.terminal.InputContext) -> Option<ui.terminal.PaneInput> {
+    let .Some(code) = term_ui_host_code(key) else { return .None }
+    let vm = term_ui_vt_mods(mods, context.platform)
+    if ui.terminal.shortcut_from_host(code, vm, context) is .Some(sc) { return .Some(sc) }
+    let .Some(k) = ui.terminal.key_from_host(code, vm) else { return .None }
+    let chord = vm.ctrl || vm.alt || vm.super_key
+    let text: str = if !chord && key is .Space { " " } else { "" }
+    .Some(.Key(vt.KeyEvent { key: k, mods: vm, action: if repeat { .Repeat } else { .Press }, text }))
+}
+
+/// Typed text for the pane. Off macOS, a single character typed with Alt held (and no Ctrl or
+/// Super) becomes an Alt key event, which the encoder sends with the ESC prefix shells expect for
+/// Meta (`Alt+b` -> `ESC b`); a plain commit would drop the Alt. On macOS Option composes
+/// characters, so its text is sent as typed.
+pub fn term_ui_text_input(text: str, vm: vt.KeyMods, platform: ui.terminal.HostPlatform) -> Option<ui.terminal.PaneInput> {
+    if text.is_empty() { return .None }
+    if vm.alt && !vm.ctrl && !vm.super_key && !(platform is .MacOs) {
+        let d: std.text.Decoded = std.text.decode_char(text, 0)
+        let cp: u32 = d.c
+        if d.len == text.len() && cp >= 32 && cp != 127 {
+            return .Some(.Key(vt.KeyEvent { key: vt.Key.Char(cp), mods: vm, action: .Press, text: "" }))
+        }
+    }
+    .Some(.Commit { text: text.clone(), composed: false })
+}
+
+priv fn term_ui_button(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+/// Wheel lines for `dy` points (`+dy` scrolls toward newer lines, which the pane counts as
+/// negative), carrying the fraction in `acc`.
+pub fn term_ui_wheel_lines(dy: f32, precise: bool, cell_h: f32, mut acc: f32) -> i64 {
+    let step = if cell_h >= 1.0 { cell_h } else { 18.0 }
+    let lines = if precise { dy / step } else { dy / step * 3.0 }
+    if !std.f32.is_finite(lines) { return 0 }
+    acc -= lines
+    if !std.f32.is_finite(acc) { acc = 0.0 }
+    let whole = if acc > 0.0 { acc.floor() } else { acc.ceil() }
+    acc -= whole
+    whole.to_i64()
+}
+
+/// Translates one input event on a pane of grid `size` (event coordinates are pane-relative).
+pub fn term_ui_translate(ev: ui.InputEvent, metrics: ui.terminal.CellMetrics, size: vt.GridSize, context: ui.terminal.InputContext, mut scroll_acc: f32) -> Option<ui.terminal.PaneInput> {
+    let vm = term_ui_vt_mods(ev.mods, context.platform)
+    let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
+    match ev.kind {
+        .Key { key, repeat } => term_ui_key_input(key, ev.mods, repeat, context)
+        .Text { text } => term_ui_text_input(text, vm, context.platform)
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Down { button, clicks } => {
+            let kind: ui.terminal.ClickKind = if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }
+            .Some(.PointerDown { button: term_ui_button(button), col, row, x_pt: ev.x, y_pt: ev.y, clicks: kind, mods: vm })
+        }
+        .Move => .Some(.PointerMove { col, row, x_pt: ev.x, y_pt: ev.y, mods: vm })
+        .Up { button } => .Some(.PointerUp { button: term_ui_button(button), col, row, x_pt: ev.x, y_pt: ev.y, mods: vm })
+        .Wheel { dy, precise, .. } => {
+            let n = term_ui_wheel_lines(dy, precise, metrics.cell_h, mut scroll_acc)
+            if n == 0 { .None } else { .Some(.Scroll { delta_lines: n, mods: vm, col, row, x_pt: ev.x, y_pt: ev.y }) }
+        }
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}
+
+/// The reply a pane's `on_input` gives: keys per `term_ui_key_route`, moves only while a button
+/// is held on the pane, everything else to `term_ui_on`.
+pub fn term_ui_reply(id: u64, pressed: bool, platform: ui.terminal.HostPlatform, move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Key { key, .. } => {
+            match term_ui_key_route(key, ev.mods, platform) {
+                .Pane => .Send(Msg.Term(TermMsg.Input { id, ev: move ev }))
+                .Window => .Pass
+                .Drop => .Take
+            }
+        }
+        .Move => if pressed { .Send(Msg.Term(TermMsg.Input { id, ev: move ev })) } else { .Pass }
+        .Leave | .Mods | .KeyUp { .. } => .Pass
+        _ => .Send(Msg.Term(TermMsg.Input { id, ev: move ev }))
+    }
+}
+
+/// `TermMsg.Input` on pane `id`: focus and pointer bookkeeping, then the pane's own handling.
+priv fn term_ui_input(mut app: App, id: u64, move ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
+    let .Some((gi, pi)) = term_ui_find(app.term, id) else { return }
+    let now = app.now_ns
+    match ev.kind {
+        .Down { .. } => {
+            app.term.active = gi
+            app.term.groups[gi].focus = pi
+            app.term.groups[gi].panes[pi].pressed = true
+        }
+        .Up { .. } | .Cancel => app.term.groups[gi].panes[pi].pressed = false
+        .Focus => {
+            app.term.has_focus = true
+            app.term.active = gi
+            app.term.groups[gi].focus = pi
+        }
+        .Blur => app.term.has_focus = false
+        _ => ()
+    }
+    // The real layout wins over the computed one when they disagree.
+    let rw = ev.rect.w
+    let rh = ev.rect.h
+    let p0 = app.term.groups[gi].panes[pi]
+    if rw > 20.0 && rh > 10.0 && ((rw - p0.width).abs() > 1.0 || (rh - p0.height).abs() > 1.0) {
+        term_ui_resize_pane(mut app.term.groups[gi].panes[pi], rw, rh, now)
+    }
+    if ev.kind is .Cancel {
+        app.term.groups[gi].panes[pi].state.cancel_pointer()
+        return
+    }
+    if !app.term.groups[gi].panes[pi].alive {
+        if ev.kind is .Key { key: .Enter | .Space | .Escape, .. } {
+            term_ui_close_pane(mut app.term, id)
+            term_ui_sync(mut app, now)
+            term_ui_focus_active(app, mut cmds)
+            return
+        }
+        if ev.kind is .Key { .. } | .Text { .. } | .Composing { .. } { return }
+    }
+    let platform = ui.terminal.HostPlatform.current()
+    let st = app.term.groups[gi].panes[pi].state
+    let context = ui.terminal.InputContext {
+        overlay_open: !(st.overlay is ui.terminal.Overlay.None)
+        has_selection: st.selection.is_some()
+        platform
+    }
+    let size = st.term.size()
+    let metrics = app.term.metrics
+    let .Some(input) = term_ui_translate(ev, metrics, size, context, mut app.term.groups[gi].panes[pi].scroll_acc) else { return }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    app.term.groups[gi].panes[pi].state.handle_input(input, now, mut acts)
+    term_ui_send_all(mut cmds, term_ui_dispatch(mut app, id, move acts))
+}

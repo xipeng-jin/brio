@@ -1,0 +1,169 @@
+/// Interface localization for Brio (`en`, `zh-CN`, `zh-TW`).
+namespace brio
+
+/// Supported UI languages.
+@derive(Copy, Eq, Hash, Show)
+pub enum Locale {
+    En
+    ZhCn
+    ZhTw
+}
+
+/// Normalizes a locale tag to lowercase ASCII with `'-'` separators.
+priv fn locale_normalize(raw: str) -> str {
+    let trimmed = raw.trim()
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else if b == '_' {
+            buf.push_byte('-')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? trimmed
+}
+
+/// Parses a BCP-47 or POSIX locale code (`"zh-CN"`, `"zh_TW"`, `"zh-Hant"`, `"zh"`, `"en"`, ...)
+/// into a `Locale`, defaulting to `.En`.
+pub fn locale_from_code(code: str) -> Locale {
+    let norm = locale_normalize(code)
+    if norm == "zh-tw" || norm == "zh-hant" || norm == "zh-hk" || norm == "zh-mo"
+        || norm.starts_with("zh-hant-")
+    {
+        return .ZhTw
+    }
+    if norm == "zh" || norm == "zh-cn" || norm == "zh-hans" || norm == "zh-sg"
+        || norm.starts_with("zh-hans-") || norm.starts_with("zh-cn-")
+    {
+        return .ZhCn
+    }
+    .En
+}
+
+/// Canonical BCP-47 code for `loc`.
+priv fn locale_code(loc: Locale) -> str {
+    match loc {
+        .En => "en"
+        .ZhCn => "zh-CN"
+        .ZhTw => "zh-TW"
+    }
+}
+
+/// Native display name for `loc`.
+priv fn locale_label(loc: Locale) -> str {
+    match loc {
+        .En => "English"
+        .ZhCn => "简体中文"
+        .ZhTw => "繁體中文"
+    }
+}
+
+/// `(key, en, zh-CN, zh-TW)` UI translation table.
+priv const TR_TABLE: [(str, str, str, str); 80] = [
+    // Sidebar tabs & settings pages
+    ("files", "Files", "文件", "檔案"),
+    ("search", "Search", "搜索", "搜尋"),
+    ("git", "Git", "Git", "Git"),
+    ("outline", "Outline", "大纲", "大綱"),
+    ("plugins", "Plugins", "插件", "外掛"),
+    // Start page actions
+    ("new_file", "New File", "新建文件", "新增檔案"),
+    ("open_file", "Open File", "打开文件", "開啟檔案"),
+    ("open_folder", "Open Folder", "打开目录", "開啟資料夾"),
+    ("quick_open", "Quick Open", "快速打开", "快速開啟"),
+    ("command_palette", "Command Palette", "命令面板", "命令面板"),
+    ("settings", "Settings", "设置", "設定"),
+    ("clone_repo", "Clone Repository", "克隆仓库", "複製儲存庫"),
+    ("recent", "Recent", "最近", "最近開啟"),
+    ("start", "Start", "开始", "開始"),
+    // Settings pages
+    ("general", "General", "通用", "一般"),
+    ("appearance", "Appearance", "外观", "外觀"),
+    ("editor", "Editor", "编辑器", "編輯器"),
+    ("modules", "Modules", "模块", "模組"),
+    ("lsp", "Language Servers", "语言服务器", "語言伺服器"),
+    ("format", "Formatting", "格式化", "格式化"),
+    ("terminal", "Terminal", "终端", "終端機"),
+    ("keys", "Shortcuts", "快捷键", "快速鍵"),
+    ("about", "About", "关于", "關於"),
+    // Status bar labels
+    ("spaces", "Spaces", "空格", "空格"),
+    ("tabs", "Tabs", "制表符", "定位字元"),
+    ("problems", "Problems", "问题", "問題"),
+    ("read_only", "Read-Only", "只读", "唯讀"),
+    ("words", "Words", "词数", "字數"),
+    // Dialogs
+    ("save", "Save", "保存", "儲存"),
+    ("dont_save", "Don't Save", "不保存", "不要儲存"),
+    ("cancel", "Cancel", "取消", "取消"),
+    ("discard", "Discard", "丢弃", "捨棄"),
+    ("reload", "Reload", "重新加载", "重新載入"),
+    ("keep_mine", "Keep Mine", "保留我的", "保留我的變更"),
+    ("compare", "Compare", "比较", "比較"),
+    // Context menus
+    ("cut", "Cut", "剪切", "剪下"),
+    ("copy", "Copy", "复制", "複製"),
+    ("paste", "Paste", "粘贴", "貼上"),
+    ("select_all", "Select All", "全选", "全選"),
+    ("rename", "Rename", "重命名", "重新命名"),
+    ("delete", "Delete", "删除", "刪除"),
+    ("new_folder", "New Folder", "新建目录", "新增資料夾"),
+    ("copy_path", "Copy Path", "复制路径", "複製路徑"),
+    ("copy_relative_path", "Copy Relative Path", "复制相对路径", "複製相對路徑"),
+    ("reveal_in_tree", "Reveal in File Tree", "在文件树中显示", "在檔案樹中顯示"),
+    ("open_in_terminal", "Open in Terminal", "在终端中打开", "在終端機中開啟"),
+    ("close", "Close", "关闭", "關閉"),
+    ("close_others", "Close Other Tabs", "关闭其他标签页", "關閉其他分頁"),
+    ("close_all", "Close All Tabs", "关闭所有标签页", "關閉所有分頁"),
+    ("close_right", "Close Tabs to the Right", "关闭右侧标签页", "關閉右側分頁"),
+    ("close_saved", "Close Saved Tabs", "关闭已保存的标签页", "關閉已儲存的分頁"),
+    ("go_to_definition", "Go to Definition", "转到定义", "前往定義"),
+    ("find_references", "Find References", "查找引用", "尋找參考"),
+    ("format_document", "Format Document", "格式化文档", "格式化文件"),
+    // Find & replace
+    ("find", "Find", "查找", "尋找"),
+    ("replace", "Replace", "替换", "取代"),
+    ("replace_all", "Replace All", "全部替换", "全部取代"),
+    ("no_results", "No results", "无结果", "沒有結果"),
+    ("match_case", "Match Case", "区分大小写", "區分大小寫"),
+    ("whole_word", "Whole Word", "全字匹配", "全字拼寫須相符"),
+    ("use_regex", "Use Regular Expression", "使用正则表达式", "使用正規表示式"),
+    ("previous_match", "Previous Match", "上一个匹配项", "上一個符合項目"),
+    ("next_match", "Next Match", "下一个匹配项", "下一個符合項目"),
+    // Git
+    ("commit", "Commit", "提交", "提交"),
+    ("commit_all", "Commit All", "全部提交", "全部提交"),
+    ("stage", "Stage", "暂存", "暫存"),
+    ("unstage", "Unstage", "取消暂存", "取消暫存"),
+    ("stage_all", "Stage All", "全部暂存", "全部暫存"),
+    ("unstage_all", "Unstage All", "全部取消暂存", "全部取消暫存"),
+    ("discard_changes", "Discard Changes", "丢弃更改", "捨棄變更"),
+    ("push", "Push", "推送", "推送"),
+    ("pull", "Pull", "拉取", "拉取"),
+    ("fetch", "Fetch", "获取", "擷取"),
+    ("stash", "Stash", "储藏", "儲藏"),
+    ("branches", "Branches", "分支", "分支"),
+    // Terminal
+    ("new_terminal", "New Terminal", "新建终端", "新增終端機"),
+    ("split_terminal", "Split Terminal", "拆分终端", "分割終端機"),
+    ("clear", "Clear", "清除", "清除"),
+    ("close_terminal", "Close Terminal", "关闭终端", "關閉終端機"),
+    ("restart_terminal", "Restart Terminal", "重新启动终端", "重新啟動終端機"),
+]
+
+/// Translates `key` into `loc`, falling back to `key` when unknown.
+pub fn tr(loc: Locale, key: str) -> str {
+    for row in TR_TABLE {
+        if row.0 == key {
+            return match loc {
+                .En => row.1.clone()
+                .ZhCn => row.2.clone()
+                .ZhTw => row.3.clone()
+            }
+        }
+    }
+    key.clone()
+}

@@ -1,0 +1,569 @@
+namespace brio
+
+priv fn editor_test_cfg() -> EditorConfig { EditorConfig { line_comment: "//" } }
+
+test "typing inserts at the caret and merges undo" {
+    let d = Doc.from_str("fn main() {}\n")
+    let e = EditorView.new(0)
+    e.set_caret(2)
+    editor_type(mut d, mut e, "x", editor_test_cfg(), 1)
+    editor_type(mut d, mut e, "y", editor_test_cfg(), 2)
+    assert d.line_text(0) == "fnxy main() {}"
+    assert e.caret() == 4
+    editor_undo(mut d, mut e)
+    assert d.line_text(0) == "fn main() {}"
+    assert e.caret() == 2
+}
+
+test "brackets auto-close and type over" {
+    let d = Doc.from_str("")
+    let e = EditorView.new(0)
+    editor_type(mut d, mut e, "(", editor_test_cfg(), 1)
+    assert d.to_text() == "()"
+    assert e.caret() == 1
+    editor_type(mut d, mut e, ")", editor_test_cfg(), 2)
+    assert d.to_text() == "()"
+    assert e.caret() == 2
+}
+
+test "enter between braces opens an indented line" {
+    let d = Doc.from_str("fn f() {}")
+    let e = EditorView.new(0)
+    e.set_caret(8)
+    editor_newline(mut d, mut e, editor_test_cfg(), 1)
+    assert d.to_text() == "fn f() {\n    \n}"
+    assert e.caret() == 13
+}
+
+test "backspace removes an indent unit and empty pairs" {
+    let d = Doc.from_str("        x")
+    let e = EditorView.new(0)
+    e.set_caret(8)
+    editor_backspace(mut d, mut e, false, editor_test_cfg(), 1)
+    assert d.to_text() == "    x"
+    let p = Doc.from_str("()")
+    let f = EditorView.new(0)
+    f.set_caret(1)
+    editor_backspace(mut p, mut f, false, editor_test_cfg(), 1)
+    assert p.to_text() == ""
+}
+
+test "vertical movement keeps the goal column" {
+    let d = Doc.from_str("abcdef\nab\nabcdef")
+    let e = EditorView.new(0)
+    e.set_caret(5)
+    editor_move(d, mut e, .Down, false, 4)
+    assert e.caret() == 9
+    editor_move(d, mut e, .Down, false, 4)
+    assert e.caret() == 15
+}
+
+test "word movement skips words and punctuation" {
+    let d = Doc.from_str("let foo_bar = baz(1)")
+    let e = EditorView.new(0)
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 3
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 11
+    editor_move(d, mut e, .WordLeft, false, 4)
+    assert e.caret() == 4
+}
+
+test "toggle comment adds and removes line comments" {
+    let d = Doc.from_str("a\n  b\n")
+    let e = EditorView.new(0)
+    e.set_sel(DocSel { anchor: 0, head: 5 })
+    editor_toggle_comment(mut d, mut e, editor_test_cfg(), 1)
+    assert d.to_text() == "// a\n//   b\n"
+    editor_toggle_comment(mut d, mut e, editor_test_cfg(), 2)
+    assert d.to_text() == "a\n  b\n"
+}
+
+test "multiple carets type in every place" {
+    let d = Doc.from_str("a\nb\nc")
+    let e = EditorView.new(0)
+    e.set_caret(0)
+    editor_add_caret_vertical(d, mut e, true, 4)
+    editor_add_caret_vertical(d, mut e, true, 4)
+    assert e.sels.len() == 3
+    editor_type(mut d, mut e, "-", editor_test_cfg(), 1)
+    assert d.to_text() == "-a\n-b\n-c"
+}
+
+test "ctrl-d selects the word then the next occurrence" {
+    let d = Doc.from_str("foo bar foo")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_add_next_occurrence(d, mut e)
+    assert e.primary() == DocSel { anchor: 0, head: 3 }
+    editor_add_next_occurrence(d, mut e)
+    assert e.sels.len() == 2
+    assert e.primary() == DocSel { anchor: 8, head: 11 }
+}
+
+test "line moves and duplicates" {
+    let d = Doc.from_str("one\ntwo\nthree")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_move_lines(mut d, mut e, true, 1)
+    assert d.to_text() == "two\none\nthree"
+    assert e.caret() == 5
+    editor_duplicate_lines(mut d, mut e, 2)
+    assert d.to_text() == "two\none\none\nthree"
+}
+
+test "display columns expand tabs and wide characters" {
+    let line: Vec<u8> = []
+    line.push_str("\tx中y")
+    assert editor_display_col(line.view_of(), 1, 4) == 4
+    assert editor_display_col(line.view_of(), 5, 4) == 7
+    assert editor_byte_col(line.view_of(), 7, 4) == 5
+}
+
+test "adjacent occurrences stay separate selections" {
+    let d = Doc.from_str("aaaa")
+    let e = EditorView.new(0)
+    e.set_sel(DocSel { anchor: 0, head: 2 })
+    editor_select_all_occurrences(d, mut e)
+    assert e.sels.len() == 2
+    editor_type(mut d, mut e, "b", editor_test_cfg(), 1)
+    assert d.to_text() == "bb"
+}
+
+test "several carets keep their own columns across short lines" {
+    let d = Doc.from_str("abcdef\nab\nabcdef\nabcdef")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(1), DocSel.caret(5)]
+    editor_move(d, mut e, .Down, false, 4)
+    editor_move(d, mut e, .Down, false, 4)
+    assert e.sels.len() == 2
+    assert e.sels[0] == DocSel.caret(11)
+    assert e.primary() == DocSel.caret(15)
+    editor_move(d, mut e, .Down, false, 4)
+    assert e.sels[0] == DocSel.caret(18)
+    assert e.primary() == DocSel.caret(22)
+}
+
+test "a zero tab size never traps backspace or indent" {
+    let d = Doc.from_str("    x")
+    let e = EditorView.new(0)
+    e.set_caret(4)
+    let cfg = EditorConfig { tab_size: 0, line_comment: "//" }
+    editor_backspace(mut d, mut e, false, cfg, 1)
+    assert d.to_text() == "x"
+    editor_indent_lines(mut d, mut e, false, cfg, 2)
+    assert d.to_text() == "    x"
+}
+
+test "enter inside the indentation keeps only the caret's indent" {
+    let d = Doc.from_str("    foo")
+    let e = EditorView.new(0)
+    e.set_caret(2)
+    editor_newline(mut d, mut e, editor_test_cfg(), 1)
+    assert d.to_text() == "  \n    foo"
+    assert e.caret() == 5
+}
+
+test "enter between braces undoes in one step" {
+    let d = Doc.from_str("f() {}")
+    let e = EditorView.new(0)
+    e.set_caret(5)
+    editor_newline(mut d, mut e, editor_test_cfg(), 1)
+    assert d.to_text() == "f() {\n    \n}"
+    editor_undo(mut d, mut e)
+    assert d.to_text() == "f() {}"
+    assert e.caret() == 5
+}
+
+test "auto-close decides per caret and skips lifetimes and words" {
+    let d = Doc.from_str("a \nb x")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(2), DocSel.caret(5)]
+    editor_type(mut d, mut e, "(", editor_test_cfg(), 1)
+    assert d.to_text() == "a ()\nb (x"
+    let r = Doc.from_str("x: &")
+    let f = EditorView.new(0)
+    f.set_caret(4)
+    editor_type(mut r, mut f, "'", editor_test_cfg(), 1)
+    assert r.to_text() == "x: &'"
+    let q = Doc.from_str(" \"abc\"")
+    let g = EditorView.new(0)
+    g.set_caret(1)
+    editor_type(mut q, mut g, "\"", editor_test_cfg(), 1)
+    assert q.to_text() == " \"\"abc\""
+}
+
+test "several carets type over their closers together" {
+    let d = Doc.from_str("f()\ng()")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(2), DocSel.caret(6)]
+    editor_type(mut d, mut e, ")", editor_test_cfg(), 1)
+    assert d.to_text() == "f()\ng()"
+    assert e.sels[0] == DocSel.caret(3)
+    assert e.primary() == DocSel.caret(7)
+}
+
+test "wrapping a selection in brackets keeps the text selected" {
+    let d = Doc.from_str("ab")
+    let e = EditorView.new(0)
+    e.set_sel(DocSel { anchor: 0, head: 2 })
+    editor_type(mut d, mut e, "[", editor_test_cfg(), 1)
+    assert d.to_text() == "[ab]"
+    assert e.primary() == DocSel { anchor: 1, head: 3 }
+}
+
+test "block comments wrap a caret's line and unwrap again" {
+    let d = Doc.from_str("  <b>x</b>  \nnext")
+    let e = EditorView.new(0)
+    e.set_caret(5)
+    let cfg = EditorConfig { block_open: "<!--", block_close: "-->" }
+    editor_toggle_comment(mut d, mut e, cfg, 1)
+    assert d.line_text(0) == "  <!-- <b>x</b> -->  "
+    assert e.caret() == 10
+    editor_toggle_comment(mut d, mut e, cfg, 2)
+    assert d.line_text(0) == "  <b>x</b>  "
+    assert e.caret() == 5
+}
+
+test "line moves stop at the document edges and keep crlf breaks" {
+    let d = Doc.from_str("one\r\ntwo\r\nthree")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_move_lines(mut d, mut e, false, 1)
+    assert d.to_text() == "one\r\ntwo\r\nthree"
+    e.set_caret(12)
+    editor_move_lines(mut d, mut e, true, 2)
+    assert d.to_text() == "one\r\ntwo\r\nthree"
+    editor_move_lines(mut d, mut e, false, 3)
+    assert d.to_text() == "one\r\nthree\r\ntwo"
+    assert e.caret() == 7
+}
+
+test "several carets move and duplicate their own lines" {
+    let d = Doc.from_str("a\nb\nc\nd")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(0), DocSel.caret(4)]
+    editor_move_lines(mut d, mut e, true, 1)
+    assert d.to_text() == "b\na\nd\nc"
+    assert e.sels[0] == DocSel.caret(2)
+    assert e.primary() == DocSel.caret(6)
+    editor_duplicate_lines(mut d, mut e, 2)
+    assert d.to_text() == "b\na\na\nd\nc\nc"
+    assert e.sels[0] == DocSel.caret(4)
+    assert e.primary() == DocSel.caret(10)
+}
+
+test "several carets delete their lines" {
+    let d = Doc.from_str("a\nb\nc\nd")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(0), DocSel.caret(6)]
+    editor_delete_lines(mut d, mut e, 1)
+    assert d.to_text() == "b\nc"
+}
+
+test "word movement stops at unicode punctuation and keeps marks in words" {
+    let d = Doc.from_str("你好，世界 cafe\u{301}!")
+    let e = EditorView.new(0)
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 6
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 9
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 15
+    editor_move(d, mut e, .WordRight, false, 4)
+    assert e.caret() == 22
+    let (a, b) = editor_word_bounds(d, 17)
+    assert a == 16
+    assert b == 22
+}
+
+test "ctrl-d on a whole word skips longer words" {
+    let d = Doc.from_str("foo foobar foo")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_add_next_occurrence(d, mut e)
+    editor_add_next_occurrence(d, mut e)
+    assert e.primary() == DocSel { anchor: 11, head: 14 }
+}
+
+test "occurrences keep byte offsets in invalid utf-8 documents" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xFF)
+    b.push_byte(0xFE)
+    b.push_str(" ab ab")
+    let d = Doc.from_bytes(move b)
+    let e = EditorView.new(0)
+    e.set_caret(4)
+    editor_select_all_occurrences(d, mut e)
+    assert e.sels.len() == 2
+    assert e.sels[0] == DocSel { anchor: 6, head: 8 }
+    assert e.primary() == DocSel { anchor: 3, head: 5 }
+}
+
+test "pasting one line per caret tolerates a trailing newline" {
+    let d = Doc.from_str("a\nb")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(3), DocSel.caret(1)]
+    editor_paste(mut d, mut e, "1\n2\n", 1)
+    assert d.to_text() == "a1\nb2"
+}
+
+test "copying with several empty carets copies each line" {
+    let d = Doc.from_str("one\ntwo\nthree")
+    let e = EditorView.new(0)
+    e.sels = [DocSel.caret(9), DocSel.caret(1)]
+    assert editor_copy_text(d, e) == "one\nthree\n"
+}
+
+test "outdent goes to the previous tab stop and indent round-trips" {
+    let d = Doc.from_str("      x\ny\n\nz")
+    let e = EditorView.new(0)
+    editor_select_all(d, mut e)
+    editor_indent_lines(mut d, mut e, true, editor_test_cfg(), 1)
+    assert d.to_text() == "    x\ny\n\nz"
+    editor_indent_lines(mut d, mut e, false, editor_test_cfg(), 2)
+    assert d.to_text() == "        x\n    y\n\n    z"
+    editor_toggle_comment(mut d, mut e, editor_test_cfg(), 3)
+    assert d.to_text() == "    //     x\n    // y\n\n    // z"
+}
+
+test "invalid lead bytes are one column and never swallow ascii" {
+    let line: Vec<u8> = [0xE9, 'a', 'b']
+    assert editor_display_col(line.view_of(), 3, 4) == 3
+    assert editor_byte_col(line.view_of(), 2, 4) == 2
+}
+
+test "bracket matching finds the partner" {
+    let d = Doc.from_str("f(a[1], {b})")
+    assert editor_match_bracket(d, 1) == .Some((1, 11))
+    assert editor_match_bracket(d, 12) == .Some((11, 1))
+}
+
+test "cursor undo and redo track selection history, skip duplicates, clamp, and bound to 100" {
+    let d = Doc.from_str("0123456789abcdef")
+    let e = EditorView.new(0)
+    assert !editor_cursor_undo(mut e, d)
+    assert !editor_cursor_redo(mut e, d)
+    e.set_caret(2)
+    editor_push_cursor_undo(mut e)
+    editor_push_cursor_undo(mut e)
+    assert e.cursor_undo.len() == 1
+    e.set_caret(8)
+    editor_push_cursor_undo(mut e)
+    e.set_sel(DocSel { anchor: 10, head: 14 })
+    assert editor_cursor_undo(mut e, d)
+    assert e.caret() == 8
+    assert editor_cursor_undo(mut e, d)
+    assert e.caret() == 2
+    assert !editor_cursor_undo(mut e, d)
+    assert editor_cursor_redo(mut e, d)
+    assert e.caret() == 8
+    assert editor_cursor_redo(mut e, d)
+    assert e.primary() == DocSel { anchor: 10, head: 14 }
+    assert !editor_cursor_redo(mut e, d)
+    // Clamping when doc is shorter than saved offsets.
+    let short = Doc.from_str("abc")
+    assert editor_cursor_undo(mut e, short)
+    assert e.caret() == 3
+    // Bounded to 100 entries.
+    let f = EditorView.new(0)
+    for i in 0..120u64 {
+        f.set_caret(i)
+        editor_push_cursor_undo(mut f)
+    }
+    assert f.cursor_undo.len() == 100
+    assert f.cursor_undo[0][0] == DocSel.caret(20)
+}
+
+test "column select creates clamped selections per line and preserves direction" {
+    let d = Doc.from_str("abcdef\nxy\n123456")
+    let e = EditorView.new(0)
+    editor_column_select(d, mut e, 0, 1, 2, 4)
+    assert e.sels.len() == 3
+    assert e.sels[0] == DocSel { anchor: 1, head: 4 }
+    assert e.sels[1] == DocSel { anchor: 8, head: 9 }
+    assert e.primary() == DocSel { anchor: 11, head: 14 }
+    // Dragging upward keeps head_line (0) as primary and preserves right-to-left column span.
+    editor_column_select(d, mut e, 2, 4, 0, 1)
+    assert e.sels.len() == 3
+    assert e.primary() == DocSel { anchor: 4, head: 1 }
+    // Typing replaces the column box across all lines.
+    editor_column_select(d, mut e, 0, 1, 2, 3)
+    editor_type(mut d, mut e, "Z", editor_test_cfg(), 1)
+    assert d.to_text() == "aZdef\nxZ\n1Z456"
+}
+
+test "expand and shrink selection walk word, string, bracket, line, indent block, and doc" {
+    let d = Doc.from_str("fn f() {\n    let s = \"hello world\"\n    let t = (a + b)\n}\n")
+    let e = EditorView.new(0)
+    // Caret inside "hello".
+    e.set_caret(24)
+    assert editor_expand_selection(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "hello"
+    assert editor_expand_selection(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "hello world"
+    assert editor_expand_selection(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "\"hello world\""
+    assert editor_expand_selection(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "    let s = \"hello world\""
+    // Shrink back to initial caret.
+    assert editor_shrink_selection(mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "\"hello world\""
+    assert editor_shrink_selection(mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "hello world"
+    assert editor_shrink_selection(mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "hello"
+    assert editor_shrink_selection(mut e)
+    assert e.primary() == DocSel.caret(24)
+    assert !editor_shrink_selection(mut e)
+
+    // Bracket interior -> bracket inclusive -> full line -> indented block -> whole doc.
+    let p = Doc.from_str("def f():\n    x = (foo + bar)\n    y = 2\nz = 3")
+    let v = EditorView.new(0)
+    v.set_caret(19)
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "foo"
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "foo + bar"
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "(foo + bar)"
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "    x = (foo + bar)"
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "    x = (foo + bar)\n    y = 2"
+    assert editor_expand_selection(p, mut v)
+    assert p.text_range(v.primary().from(), v.primary().to()) == "def f():\n    x = (foo + bar)\n    y = 2"
+    assert editor_expand_selection(p, mut v)
+    assert v.primary() == DocSel { anchor: 0, head: p.len() }
+    assert !editor_expand_selection(p, mut v)
+}
+
+test "insert line below and above preserve indentation and indent after openers" {
+    let d = Doc.from_str("fn f() {\n    let x = 1\n}")
+    let e = EditorView.new(0)
+    e.set_caret(2)
+    editor_insert_line_below(mut d, mut e, editor_test_cfg())
+    assert d.to_text() == "fn f() {\n    \n    let x = 1\n}"
+    assert e.caret() == 13
+    editor_undo(mut d, mut e)
+    assert d.to_text() == "fn f() {\n    let x = 1\n}"
+    e.set_caret(15)
+    editor_insert_line_above(mut d, mut e, editor_test_cfg())
+    assert d.to_text() == "fn f() {\n    \n    let x = 1\n}"
+    assert e.caret() == 13
+}
+
+test "copy lines copies up or down with caret placement" {
+    let d = Doc.from_str("one\ntwo\nthree")
+    let e = EditorView.new(0)
+    e.set_caret(5)
+    editor_copy_lines(mut d, mut e, true)
+    assert d.to_text() == "one\ntwo\ntwo\nthree"
+    assert e.caret() == 5
+    editor_copy_lines(mut d, mut e, false)
+    assert d.to_text() == "one\ntwo\ntwo\ntwo\nthree"
+    assert e.caret() == 9
+}
+
+test "join lines collapses breaks and whitespace cleanly" {
+    let d = Doc.from_str("hello   \n    world\n  !\n\nend")
+    let e = EditorView.new(0)
+    e.set_caret(2)
+    editor_join_lines(mut d, mut e)
+    assert d.to_text() == "hello world\n  !\n\nend"
+    e.set_sel(DocSel { anchor: 0, head: d.len() })
+    editor_join_lines(mut d, mut e)
+    assert d.to_text() == "hello world ! end"
+    // Caret on last line is a no-op.
+    let rev = d.rev
+    e.set_caret(3)
+    editor_join_lines(mut d, mut e)
+    assert d.rev == rev
+}
+
+test "select line selects and extends line by line" {
+    let d = Doc.from_str("one\ntwo\nthree")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_select_line(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "one\n"
+    editor_select_line(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "one\ntwo\n"
+    editor_select_line(d, mut e)
+    assert d.text_range(e.primary().from(), e.primary().to()) == "one\ntwo\nthree"
+}
+
+test "detect and convert indentation handle spaces, tabs, and mixed lines" {
+    let s2 = Doc.from_str("fn a() {\n  if x {\n    y()\n  }\n}\n")
+    assert editor_detect_indentation(s2) == (true, 2u64)
+    let s4 = Doc.from_str("fn a() {\n    if x {\n        y()\n    }\n}\n")
+    assert editor_detect_indentation(s4) == (true, 4u64)
+    let s8 = Doc.from_str("fn a() {\n        x()\n                y()\n}\n")
+    assert editor_detect_indentation(s8) == (true, 8u64)
+    let tabs = Doc.from_str("fn a() {\n\tif x {\n\t\ty()\n\t}\n}\n")
+    assert editor_detect_indentation(tabs) == (false, 4u64)
+    let empty = Doc.from_str("plain\ntext")
+    assert editor_detect_indentation(empty) == (true, 4u64)
+
+    // Convert tabs -> spaces -> tabs in one undoable edit each.
+    let c = Doc.from_str("\tfoo\n  \tbar\n      baz")
+    assert editor_convert_indentation(mut c, true, 4)
+    assert c.to_text() == "    foo\n    bar\n      baz"
+    assert !editor_convert_indentation(mut c, true, 4)
+    let _ = c.undo()
+    assert c.to_text() == "\tfoo\n  \tbar\n      baz"
+    assert editor_convert_indentation(mut c, false, 4)
+    assert c.to_text() == "\tfoo\n\tbar\n\t  baz"
+}
+
+test "jump matching bracket toggles between partners and handles misses" {
+    let d = Doc.from_str("f(a[1], {b})")
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    assert editor_jump_matching_bracket(d, mut e)
+    assert e.caret() == 11
+    assert editor_jump_matching_bracket(d, mut e)
+    assert e.caret() == 1
+    e.set_caret(12)
+    assert editor_jump_matching_bracket(d, mut e)
+    assert e.caret() == 1
+    e.set_caret(0)
+    assert !editor_jump_matching_bracket(d, mut e)
+    assert e.caret() == 0
+}
+
+test "read-only documents block interactive edits while allowing copy and programmatic replace_all" {
+    let d = Doc.from_str("hello\nworld")
+    d.read_only = true
+    let e = EditorView.new(0)
+    e.set_caret(2)
+    editor_type(mut d, mut e, "X", editor_test_cfg(), 1)
+    editor_newline(mut d, mut e, editor_test_cfg(), 2)
+    editor_backspace(mut d, mut e, false, editor_test_cfg(), 3)
+    editor_delete_forward(mut d, mut e, false, 4)
+    editor_insert_line_below(mut d, mut e, editor_test_cfg())
+    editor_insert_line_above(mut d, mut e, editor_test_cfg())
+    editor_copy_lines(mut d, mut e, false)
+    editor_join_lines(mut d, mut e)
+    editor_paste(mut d, mut e, "abc", 5)
+    assert !editor_convert_indentation(mut d, false, 4)
+    let cut_txt = editor_cut(mut d, mut e, 6)
+    assert cut_txt == "hello\n"
+    assert d.to_text() == "hello\nworld"
+    assert d.rev == 0
+    // Programmatic reload via replace_all still succeeds.
+    let next: Vec<u8> = []
+    next.push_str("reloaded")
+    let sels: Vec<DocSel> = [DocSel.caret(0)]
+    d.replace_all(next.view_of(), sels.view_of(), sels.view_of(), 7)
+    assert d.to_text() == "reloaded"
+}
+
+test "paste normalizes line endings to cr when doc eol is cr" {
+    let d = Doc.from_str("a\rb")
+    assert d.eol == DocEol.Cr
+    let e = EditorView.new(0)
+    e.set_caret(1)
+    editor_paste(mut d, mut e, "1\r\n2\n3", 1)
+    assert d.to_text() == "a1\r2\r3\rb"
+}

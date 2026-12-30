@@ -1,0 +1,208 @@
+namespace brio
+
+priv fn lsp_test_range(sl: u64, sc: u64, el: u64, ec: u64) -> LspRange {
+    LspRange { start: LspPos { line: sl, col: sc }, end: LspPos { line: el, col: ec } }
+}
+
+test "classify tells responses errors requests and notifications apart" {
+    let ok: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","id":4,"result":{"contents":"x"},"extra":[1,2]}"#)?
+    assert ok == LspIncoming.Response { id: 4, result: r#"{"contents":"x"}"#, error: .None }
+    let err: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32801,"message":"content modified"}}"#)?
+    assert err == LspIncoming.Response { id: 5, result: "null", error: .Some("content modified") }
+    let req: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{"items":[{"section":"gopls"}]}}"#)?
+    assert req == LspIncoming.Request { id_raw: "\"cfg-1\"", method: "workspace/configuration", params: r#"{"items":[{"section":"gopls"}]}"# }
+    let note: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"hi"}}"#)?
+    assert note == LspIncoming.Notification { method: "window/logMessage", params: r#"{"type":3,"message":"hi"}"# }
+    let null_result: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","id":9,"result":null}"#)?
+    assert null_result == LspIncoming.Response { id: 9, result: "null", error: .None }
+    assert lsp_classify(r#"{"jsonrpc":"2.0","id":"x","result":1}"#)? == LspIncoming.Ignored
+}
+
+test "publish diagnostics keeps string and numeric codes and the raw object" {
+    let params: str = r#"{"uri":"file:///w/src/main.rs","version":3,"diagnostics":[
+        {"range":{"start":{"line":4,"character":8},"end":{"line":4,"character":13}},"severity":1,
+         "code":"E0308","codeDescription":{"href":"https://doc.rust-lang.org/error-index.html#E0308"},
+         "source":"rustc","message":"mismatched types\nexpected `u32`, found `&str`",
+         "relatedInformation":[],"data":{"rendered":"..."}},
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"code":42,"message":"unused"},
+        {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":1}},"severity":null,"code":null,"source":null,"message":"n"}
+    ]}"#
+    let parsed: (str, Vec<LspDiagnostic>) = lsp_parse_publish_diagnostics(params)?
+    assert parsed.0 == "file:///w/src/main.rs"
+    let items: Vec<LspDiagnostic> = parsed.1
+    assert items.len() == 3
+    assert items[0].range == lsp_test_range(4, 8, 4, 13)
+    assert items[0].severity == 1
+    assert items[0].code == "E0308"
+    assert items[0].source == "rustc"
+    assert items[0].message == "mismatched types\nexpected `u32`, found `&str`"
+    assert std.json.Cursor.new(items[0].raw).field("data")?.field("rendered")?.as_str()? == "..."
+    assert items[1].code == "42"
+    assert items[1].severity == 0
+    assert items[1].source == ""
+    assert items[2].code == "" && items[2].source == ""
+}
+
+test "rust-analyzer completion list keeps text edits additional edits and label details" {
+    let raw: str = r#"{"isIncomplete":true,"items":[
+        {"label":"HashMap","labelDetails":{"description":"std::collections::HashMap"},"kind":22,
+         "detail":null,"documentation":{"kind":"markdown","value":"A hash map."},
+         "sortText":"ffffffef","filterText":"HashMap",
+         "textEdit":{"range":{"start":{"line":3,"character":4},"end":{"line":3,"character":8}},"newText":"HashMap"},
+         "additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"use std::collections::HashMap;\n"}],
+         "data":{"position":{"textDocument":{"uri":"file:///w/a.rs"},"position":{"line":3,"character":8}}}},
+        {"label":"len","labelDetails":{"detail":"()","description":"fn(&self) -> usize"},"kind":2,"insertTextFormat":2,
+         "textEdit":{"insert":{"start":{"line":1,"character":2},"end":{"line":1,"character":3}},"replace":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"newText":"len()$0"}}
+    ]}"#
+    let parsed: (Vec<LspCompletionItem>, bool) = lsp_parse_completion(raw)?
+    assert parsed.1
+    let items: Vec<LspCompletionItem> = parsed.0
+    assert items.len() == 2
+    assert items[0].label == "HashMap"
+    assert items[0].kind == 22
+    assert items[0].detail == "std::collections::HashMap"
+    assert items[0].documentation == "A hash map."
+    assert items[0].sort_text == "ffffffef"
+    assert items[0].insert_text == "HashMap"
+    assert items[0].edit == .Some(LspTextEdit { range: lsp_test_range(3, 4, 3, 8), new_text: "HashMap" })
+    assert items[0].additional_edits == [LspTextEdit { range: lsp_test_range(0, 0, 0, 0), new_text: "use std::collections::HashMap;\n" }]
+    assert items[1].detail == "() fn(&self) -> usize"
+    assert items[1].is_snippet
+    assert items[1].edit == .Some(LspTextEdit { range: lsp_test_range(1, 2, 1, 3), new_text: "len()$0" })
+}
+
+test "gopls completion array falls back to the label for insert filter and sort text" {
+    let raw: str = r#"[{"label":"Println","kind":3,"detail":"func(a ...any) (n int, err error)","insertText":"Println","preselect":true},{"label":"Errorf","kind":3}]"#
+    let parsed: (Vec<LspCompletionItem>, bool) = lsp_parse_completion(raw)?
+    assert !parsed.1
+    let items: Vec<LspCompletionItem> = parsed.0
+    assert items.len() == 2
+    assert items[0].detail == "func(a ...any) (n int, err error)"
+    assert items[1].insert_text == "Errorf" && items[1].filter_text == "Errorf" && items[1].sort_text == "Errorf"
+    assert items[1].edit.is_none()
+    assert lsp_parse_completion("null")?.0.is_empty()
+}
+
+test "hover flattens markup content marked strings and null" {
+    assert lsp_parse_hover(r#"{"contents":{"kind":"markdown","value":"```rust\nfn main()\n```"},"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}}}"#)? == "```rust\nfn main()\n```"
+    assert lsp_parse_hover(r#"{"contents":[{"language":"go","value":"func Println(a ...any)"},"Println formats using the default formats."]}"#)? == "```go\nfunc Println(a ...any)\n```\n\nPrintln formats using the default formats."
+    assert lsp_parse_hover(r#"{"contents":"plain"}"#)? == "plain"
+    assert lsp_parse_hover("null")? == ""
+}
+
+test "locations accept a single location a list and location links" {
+    let single: Vec<LspLocation> = lsp_parse_locations(r#"{"uri":"file:///w/a.go","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}"#)?
+    assert single == [LspLocation { uri: "file:///w/a.go", range: lsp_test_range(1, 2, 1, 5) }]
+    let list: Vec<LspLocation> = lsp_parse_locations(r#"[{"uri":"file:///a","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},{"uri":"file:///b","range":{"start":{"line":9,"character":0},"end":{"line":9,"character":4}}}]"#)?
+    assert list.len() == 2 && list[1].uri == "file:///b" && list[1].range == lsp_test_range(9, 0, 9, 4)
+    let links: Vec<LspLocation> = lsp_parse_locations(r#"[{"originSelectionRange":{"start":{"line":5,"character":1},"end":{"line":5,"character":4}},"targetUri":"file:///w/lib.rs","targetRange":{"start":{"line":10,"character":0},"end":{"line":14,"character":1}},"targetSelectionRange":{"start":{"line":10,"character":7},"end":{"line":10,"character":10}}}]"#)?
+    assert links == [LspLocation { uri: "file:///w/lib.rs", range: lsp_test_range(10, 7, 10, 10) }]
+    assert lsp_parse_locations("null")?.is_empty()
+    assert lsp_parse_locations("[]")?.is_empty()
+}
+
+test "workspace edit reads changes maps and document changes and drops file operations" {
+    let by_map: LspWorkspaceEdit = lsp_parse_workspace_edit(r#"{"changes":{"file:///w/a.rs":[{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":7}},"newText":"bar"}],"file:///w/b.rs":[]}}"#)?
+    assert by_map.changes.len() == 2
+    assert by_map.changes[0] == LspFileEdit { uri: "file:///w/a.rs", edits: [LspTextEdit { range: lsp_test_range(0, 4, 0, 7), new_text: "bar" }] }
+    assert by_map.changes[1].uri == "file:///w/b.rs" && by_map.changes[1].edits.is_empty()
+    let docs: LspWorkspaceEdit = lsp_parse_workspace_edit(r#"{"documentChanges":[
+        {"textDocument":{"uri":"file:///w/a.rs","version":3},"edits":[{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":3}},"newText":"baz","annotationId":"x"}]},
+        {"kind":"rename","oldUri":"file:///w/old.rs","newUri":"file:///w/new.rs"},
+        {"textDocument":{"uri":"file:///w/c.rs","version":null},"edits":[]}
+    ],"changes":{"file:///ignored":[]}}"#)?
+    assert docs.changes.len() == 2
+    assert docs.changes[0].uri == "file:///w/a.rs"
+    assert docs.changes[0].edits == [LspTextEdit { range: lsp_test_range(2, 0, 2, 3), new_text: "baz" }]
+    assert docs.changes[1].uri == "file:///w/c.rs"
+    assert lsp_parse_workspace_edit("null")?.changes.is_empty()
+}
+
+test "code actions mix commands and literal actions and drop disabled ones" {
+    let raw: str = r#"[
+        {"title":"Organize Imports","command":"gopls.organize_imports","arguments":[{"URI":"file:///w/a.go"}]},
+        {"title":"Add missing import","kind":"quickfix","isPreferred":true,"diagnostics":[],
+         "edit":{"changes":{"file:///w/a.go":[{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":0}},"newText":"import \"fmt\"\n"}]}}},
+        {"title":"Run test","kind":"","command":{"title":"Run","command":"rust-analyzer.runSingle","arguments":[1]}},
+        {"title":"Extract","kind":"refactor.extract","disabled":{"reason":"no selection"}}
+    ]"#
+    let items: Vec<LspCodeAction> = lsp_parse_code_actions(raw)?
+    assert items.len() == 3
+    assert items[0].title == "Organize Imports"
+    assert items[0].command == .Some(LspCommand { title: "Organize Imports", command: "gopls.organize_imports", arguments: r#"[{"URI":"file:///w/a.go"}]"# })
+    assert items[0].edit.is_none()
+    assert items[1].kind == "quickfix" && items[1].is_preferred
+    let edit: LspWorkspaceEdit = items[1].edit.clone() ?? LspWorkspaceEdit { changes: [] }
+    assert edit.changes.len() == 1 && edit.changes[0].edits[0].new_text == "import \"fmt\"\n"
+    assert items[2].command == .Some(LspCommand { title: "Run", command: "rust-analyzer.runSingle", arguments: "[1]" })
+    assert lsp_parse_code_actions("null")?.is_empty()
+}
+
+test "inlay hints join label parts and keep kind and padding" {
+    let raw: str = r#"[
+        {"position":{"line":3,"character":9},"label":": i32","kind":1,"paddingLeft":false,"paddingRight":false},
+        {"position":{"line":5,"character":12},"label":[{"value":"name"},{"value":":","tooltip":"x"}],"kind":2,"paddingRight":true,"data":{}}
+    ]"#
+    let hints: Vec<LspInlayHint> = lsp_parse_inlay_hints(raw)?
+    assert hints.len() == 2
+    assert hints[0] == LspInlayHint { pos: LspPos { line: 3, col: 9 }, label: ": i32", kind: 1, padding_left: false, padding_right: false }
+    assert hints[1].label == "name:"
+    assert hints[1].kind == 2 && hints[1].padding_right && !hints[1].padding_left
+}
+
+test "formatting text edits parse and null means no edits" {
+    let edits: Vec<LspTextEdit> = lsp_parse_text_edits(r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"newText":"package main\n"}]"#)?
+    assert edits == [LspTextEdit { range: lsp_test_range(0, 0, 1, 0), new_text: "package main\n" }]
+    assert lsp_parse_text_edits("null")?.is_empty()
+}
+
+test "progress reports begin and end with numeric or string tokens" {
+    let begin: (str, str, str, Option<u64>, bool) = lsp_parse_progress(r#"{"token":"rustAnalyzer/Indexing","value":{"kind":"begin","title":"Indexing","cancellable":false,"percentage":0}}"#)?
+    assert begin.0 == "rustAnalyzer/Indexing" && begin.1 == "Indexing" && begin.3 == .Some(0) && !begin.4
+    let end: (str, str, str, Option<u64>, bool) = lsp_parse_progress(r#"{"token":7,"value":{"kind":"end","message":"done"}}"#)?
+    assert end.0 == "7" && end.2 == "done" && end.4
+}
+
+test "configuration requests count their items" {
+    assert lsp_configuration_item_count(r#"{"items":[{"section":"gopls"},{"scopeUri":"file:///w","section":"rust-analyzer"}]}"#)? == 2
+    assert lsp_configuration_item_count("{}")? == 0
+}
+
+test "an error response with a malformed error object still answers its request" {
+    let got: LspIncoming = lsp_classify(r#"{"jsonrpc":"2.0","id":6,"error":{"code":-1,"message":{"nested":true}}}"#)?
+    assert got == LspIncoming.Response { id: 6, result: "null", error: .Some("request failed") }
+}
+
+test "edits sort by start keeping same-position inserts in server order" {
+    let edits: Vec<LspTextEdit> = [
+        LspTextEdit { range: lsp_test_range(3, 0, 3, 4), new_text: "late" },
+        LspTextEdit { range: lsp_test_range(1, 2, 1, 2), new_text: "a" },
+        LspTextEdit { range: lsp_test_range(1, 2, 1, 2), new_text: "b" },
+        LspTextEdit { range: lsp_test_range(0, 0, 0, 1), new_text: "first" },
+    ]
+    assert lsp_sort_edits(mut edits).is_none()
+    let texts: Vec<str> = []
+    for e in edits { texts.push(e.new_text.clone()) }
+    assert texts == ["first", "a", "b", "late"]
+}
+
+test "an insert at the start of a replacement sorts before it" {
+    let edits: Vec<LspTextEdit> = [
+        LspTextEdit { range: lsp_test_range(2, 0, 2, 5), new_text: "new" },
+        LspTextEdit { range: lsp_test_range(2, 0, 2, 0), new_text: "use x;\n" },
+    ]
+    assert lsp_sort_edits(mut edits).is_none()
+    assert edits[0].new_text == "use x;\n"
+}
+
+test "overlapping or inverted edits are refused" {
+    let overlap: Vec<LspTextEdit> = [
+        LspTextEdit { range: lsp_test_range(0, 0, 0, 5), new_text: "x" },
+        LspTextEdit { range: lsp_test_range(0, 3, 0, 8), new_text: "y" },
+    ]
+    assert lsp_sort_edits(mut overlap) == .Some("edits overlap")
+    let inverted: Vec<LspTextEdit> = [LspTextEdit { range: lsp_test_range(4, 0, 2, 0), new_text: "" }]
+    assert lsp_sort_edits(mut inverted).is_some()
+    let we: LspWorkspaceEdit = LspWorkspaceEdit { changes: [LspFileEdit { uri: "file:///w/a.rs", edits: overlap.clone() }] }
+    assert (we.sort_edits() ?? "").starts_with("file:///w/a.rs: ")
+}

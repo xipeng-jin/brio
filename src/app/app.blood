@@ -1,0 +1,602 @@
+/// Application state: open buffers, editor groups and tabs, sidebar/panel/overlay state, the
+/// language-server slots, and the host request queue the main loop drains between turns
+/// (clipboard, image uploads, IME caret, process operations). `App` holds no linear resources:
+/// child processes (language servers, terminals) live in `BrioHost`, which runs the queued
+/// operations and answers with messages, so `on` stays a plain state transition.
+namespace brio
+
+/// Lines between cached highlighter checkpoints.
+pub const HL_STEP: u64 = 32
+/// Documents larger than this highlight from a nearby restart point instead of the top.
+pub const HL_EXACT_MAX: u64 = 8_388_608
+
+/// One open file (or untitled buffer).
+pub struct Buffer {
+    pub id: u64
+    pub doc: Doc
+    /// Absolute path; empty for untitled buffers.
+    pub path: str
+    pub name: str
+    pub lang: LangId
+    /// Highlighter entry state at every `HL_STEP`-th line; `hl_valid` leading entries are valid.
+    pub hl: Vec<HlState> = []
+    pub hl_valid: u64 = 0
+    pub diags: Vec<LspDiagnostic> = []
+    pub inlay: Vec<LspInlayHint> = []
+    pub inlay_rev: u64 = 0
+    pub git_marks: Vec<GitLineMark> = []
+    pub git_base: Option<str> = .None
+    pub marks_rev: u64 = 0
+    pub blame: Option<GitBlame> = .None
+    /// Index into `App.lsps` of the server for this buffer.
+    pub lsp: Option<u64> = .None
+    pub lsp_rev: u64 = 0
+    pub lsp_open: bool = false
+    /// Clock time of the last edit (debounces LSP sync and gutter marks).
+    pub edited_ns: u64 = 0
+    /// File stamp at open/save (detects changes made by other programs).
+    pub stamp: Option<ProjectFileStamp> = .None
+}
+
+@derive(Copy, Eq)
+pub enum PaneLayout { Row, Column }
+
+pub enum TabKind {
+    /// An editor over `App.views` entry with this id.
+    Editor(u64)
+    Git(GitTab)
+    Preview(PreviewTab)
+    Hex(u64)
+    Table { path: str, table: TablePreview }
+    Welcome
+}
+
+pub struct Tab {
+    pub id: u64
+    pub kind: TabKind
+    pub pinned: bool = false
+}
+
+/// An editor group: a tab strip plus the active tab.
+pub struct Pane {
+    pub tabs: Vec<Tab> = []
+    pub active: u64 = 0
+}
+
+/// In-editor find and replace state.
+pub struct FindUi {
+    pub open: bool = false
+    /// Range "find in selection" searches, captured when it was turned on.
+    pub scope: Option<(u64, u64)> = .None
+    pub replace: bool = false
+    pub query: str = ""
+    pub replacement: str = ""
+    pub regex: bool = false
+    pub case: bool = false
+    pub word: bool = false
+    pub in_selection: bool = false
+    /// Match byte ranges in the active buffer (capped).
+    pub matches: Vec<(u64, u64)> = []
+    pub current: u64 = 0
+    pub error: str = ""
+    pub buf: u64 = 0
+    pub rev: u64 = 0
+}
+
+/// Project search state (sidebar or dialog).
+pub struct SearchUi {
+    /// The search running in the background (stepped from `Tick`).
+    pub job: Option<ProjectSearchJob> = .None
+    /// `result` grouped by folder, rebuilt once per result.
+    pub tree_rows: Vec<ProjectSearchTreeRow> = []
+    /// Replace and include/exclude rows are shown.
+    pub expanded: bool = false
+    pub query: str = ""
+    pub replacement: str = ""
+    pub include: str = ""
+    pub exclude: str = ""
+    pub regex: bool = false
+    pub case: bool = false
+    pub word: bool = false
+    pub as_tree: bool = false
+    pub dialog: bool = false
+    pub result: Option<ProjectSearchResult> = .None
+    pub error: str = ""
+}
+
+/// A navigation target shown in location lists (references, definitions, usages).
+pub struct NavItem {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub label: str
+}
+
+/// Modal or floating UI above the editor.
+pub enum Overlay {
+    Hidden
+    Palette { query: str, sel: u64 }
+    QuickOpen { query: str, sel: u64 }
+    GotoLine { text: str }
+    GotoSymbol { query: str, sel: u64, items: Vec<SymbolDef> }
+    RunPicker { query: str, sel: u64 }
+    ThemePicker { query: str, sel: u64 }
+    Completion { items: Vec<LspCompletionItem>, sel: u64, start: u64 }
+    Hover { text: str }
+    Rename { text: str, at: u64 }
+    CodeActions { items: Vec<LspCodeAction>, sel: u64 }
+    Locations { title: str, items: Vec<NavItem>, sel: u64 }
+    ColorPicker { from: u64, to: u64, hsv: ThemeHsv }
+}
+
+/// What the palette-style overlays list: rows of `(title, detail)`.
+pub struct PickRow {
+    pub title: str
+    pub detail: str
+}
+
+/// What the app knows about one language server (the process lives in `BrioHost`).
+pub struct LspSlotInfo {
+    pub lang: str
+    pub program: str
+    pub ready: bool = false
+    pub alive: bool = true
+    /// The server accepted UTF-8 positions (else UTF-16, converted by the client).
+    pub utf8: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum LspAsk { Completion, Hover, Definition, References, Rename, CodeActions, InlayHints, Formatting }
+
+/// A language-server operation for `BrioHost` to perform after the current turn.
+pub enum LspOp {
+    Start { slot: u64, program: str, args: Vec<str>, root: str }
+    Open { slot: u64, uri: str, lang: str, version: u64, text: str }
+    Change { slot: u64, uri: str, version: u64, text: str }
+    Save { slot: u64, uri: str }
+    Close { slot: u64, uri: str }
+    Ask { slot: u64, ask: LspAsk, uri: str, line: u64, col: u64, new_name: str, diags: Vec<LspDiagnostic> }
+    Exec { slot: u64, command: str, arguments: str }
+    StopAll
+}
+
+/// An image the main loop uploads to the GPU (`id` set once uploaded).
+pub struct ImageEntry {
+    pub key: str
+    pub id: ui.ImageId
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    pub uploaded: bool
+}
+
+/// Requests that need the native window; drained by `main` after each turn.
+pub struct HostQueue {
+    pub clipboard_write: Option<str> = .None
+    pub paste_request: bool = false
+    pub ime_rect: Option<ui.Rect> = .None
+    pub releases: Vec<ui.ImageId> = []
+}
+
+pub struct App {
+    pub root: str
+    pub settings: Settings
+    pub warnings: Vec<str> = []
+    pub theme: Theme
+    pub themes: Vec<ThemeFile> = []
+    pub langs: LangTable
+    pub plugins: PluginSet
+    pub bufs: Vec<Buffer> = []
+    pub views: Vec<EditorView> = []
+    pub next_id: u64 = 1
+    pub panes: Vec<Pane> = []
+    pub active_pane: u64 = 0
+    pub layout: PaneLayout = .Row
+    pub side: SideView = .Explorer
+    pub side_open: bool = true
+    pub panel: PanelView = .Terminal
+    pub panel_open: bool = false
+    pub tree: ProjectTree
+    pub files: Vec<str> = []
+    pub files_loaded: bool = false
+    /// Quick-open index over `files`.
+    pub file_index: ProjectFileIndex = ProjectFileIndex.new([])
+    /// Quick-open matches for the current query (computed in `on`, read by `draw`).
+    pub quick_hits: Vec<ProjectMatch> = []
+    /// Outline of the active buffer and the `(buffer id, rev + 1)` it was built for.
+    pub outline: Vec<SymbolDef> = []
+    pub outline_buf: u64 = 0
+    pub outline_rev: u64 = 0
+    pub search: SearchUi = SearchUi {}
+    pub find: FindUi = FindUi {}
+    pub overlay: Overlay = .Hidden
+    pub lsps: Vec<LspSlotInfo> = []
+    pub lsp_ops: Vec<LspOp> = []
+    pub lsp_failed: Vec<str> = []
+    pub inlay_hints: bool = true
+    pub git: GitUi
+    pub preview: PreviewUi
+    pub term: TermUi
+    pub host: HostQueue = HostQueue {}
+    pub images: Vec<ImageEntry> = []
+    pub status: str = ""
+    /// Clock time `status` was set (it fades from the status bar after a while).
+    pub status_ns: u64 = 0
+    /// Sidebar card width and panel card height (dragged by the gaps between cards).
+    pub side_w: f32 = CHROME_SIDE_DEFAULT
+    pub panel_h: f32 = CHROME_PANEL_DEFAULT
+    /// `side_w` / `panel_h` when the current splitter drag started.
+    pub drag_base: f32 = 0.0
+    /// Open context menu, modal dialog, or one-line prompt (drawn above everything).
+    pub menu: Option<ContextMenu> = .None
+    pub dialog: Option<Dialog> = .None
+    pub prompt: Option<Prompt> = .None
+    /// Notifications in the top-right corner of the editor area.
+    pub toasts: Vec<Toast> = []
+    pub next_toast: u64 = 1
+    /// Background processes for `BrioHost` to start after the current turn.
+    pub job_ops: Vec<JobOp> = []
+    pub next_job: u64 = 1
+    /// Jobs started and not yet reported (keeps the tick fast while > 0).
+    pub jobs_running: u64 = 0
+    /// Formatter runs in flight: `(job id, buffer id, doc rev at start, prepared job)`.
+    pub format_jobs: Vec<(u64, u64, u64, FormatJob)> = []
+    /// Project-local capabilities waiting for workspace trust (empty when trusted).
+    pub trust_gated: Vec<TrustCap> = []
+    /// The trust banner was dismissed for this session.
+    pub trust_dismissed: bool = false
+    /// Persistent user state (setup flag, recent folders, sessions).
+    pub state: UserState = UserState {}
+    /// Root-relative paths of recently opened files, most recent first (quick open ranking).
+    pub recent_files: Vec<str> = []
+    pub quick_cache: ProjectQuickCache = ProjectQuickCache.new()
+    /// Counter for `Untitled-N` names.
+    pub untitled_seq: u64 = 0
+    /// Navigation history (Alt+Left / Alt+Right): `(path, offset)`.
+    pub nav_back: Vec<(str, u64)> = []
+    pub nav_fwd: Vec<(str, u64)> = []
+    /// Palette rows for the current query (computed in `on`).
+    pub palette_hits: Vec<(PickRow, PaletteAction)> = []
+    /// Selected row in the explorer (keyboard navigation and context menus).
+    pub tree_sel: Option<u64> = .None
+    /// Font size the cell width was measured at.
+    pub cell_w_for: f32 = 0.0
+    /// Clock time of the last check for files changed on disk.
+    pub disk_check_ns: u64 = 0
+    /// The tooltip under the pointer (shown after a short delay).
+    pub tip: TipState = TipState {}
+    /// Set once the window asked to close while buffers were dirty and the user chose to quit.
+    pub quitting: bool = false
+    /// The settings page.
+    pub settings_ui: SettingsUi = SettingsUi {}
+    /// In-app updates.
+    pub updates: UpdatesUi = UpdatesUi {}
+    pub output: Vec<str> = []
+    pub win_w: f32 = 1280.0
+    pub win_h: f32 = 800.0
+    /// Monospace advance at the editor font size (points).
+    pub cell_w: f32 = 7.8
+    pub zoom: f32 = 0.0
+    pub now_ns: u64 = 0
+    pub run_configs: Vec<RunConfig> = []
+    pub python: Option<RunPythonEnv> = .None
+    pub disabled_plugins: Vec<str> = []
+    /// Arbitrary nested split pane tree (Winc parity; supports Row/Column splits & maximize).
+    pub pane_tree: PaneTree = PaneTree.single(0)
+    /// Active keymap table (IDEA / VS Code / Eclipse presets).
+    pub keymap: KeymapTable = keymap_build(.VsCode)
+    /// Vim modal editing engine state.
+    pub vim: VimState = VimState.new()
+    /// Workspace bookmarks.
+    pub bookmarks: BookmarkStore = BookmarkStore { items: [] }
+    /// Code folding state per buffer id.
+    pub folds: Map<u64, FoldState> = Map.new()
+    /// Active snippet tabstop session, if any.
+    pub snippet: Option<SnippetSession> = .None
+    /// Active UI locale (en / zh-CN / zh-TW).
+    pub locale: Locale = .En
+    /// Dual dock: when true, terminal/panel docks on the right instead of the bottom.
+    pub panel_right: bool = false
+    /// When true, the terminal/panel dock maximizes over the editor area.
+    pub panel_maximized: bool = false
+    /// In-flight async `git status` job id (debounced, non-blocking).
+    pub git_status_job: Option<u64> = .None
+    /// Explorer inline filter text and virtualized vertical scroll offset (points).
+    pub explorer_filter: str = ""
+    pub tree_scroll: f32 = 0.0
+    /// Focus mode dims non-active lines in editor / Markdown preview.
+    pub focus_mode: bool = false
+    /// Dirty buffer id with an unresolved external disk change (shows conflict banner).
+    pub conflict_banner: Option<u64> = .None
+}
+
+/// Opens the project at `root` (settings, themes, plugins, file tree, git).
+pub fn App.open(root: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let loaded = settings_load(root)
+    let settings = loaded.settings
+    let langs = LangTable.builtin()
+    let roots: Vec<str> = [root.clone()]
+    let tree = ProjectTree.open(roots.view_of(), settings.files_exclude.view_of())
+    let dirs = plugin_dirs(root)
+    let plugins = plugin_discover(dirs.view_of())
+    let app = App {
+        root: root.clone()
+        theme: Theme.dark()
+        langs
+        plugins
+        tree
+        settings
+        git: GitUi.new()
+        preview: PreviewUi.new()
+        term: TermUi.new()
+    }
+    for w in loaded.warnings { app.warnings.push(w.clone()) }
+    for k in loaded.gated { app.warnings.push("Project setting ${k} is ignored until the folder is trusted") }
+    app.trust_gated = trust_gated_caps(root)
+    app.state = state_load()
+    app_apply_plugins(mut app)
+    app_load_themes(mut app)
+    app_apply_theme_setting(mut app)
+    app.locale = locale_from_code(app.settings.locale)
+    app.keymap = keymap_build(keymap_preset_from_str(app.settings.keymap_preset))
+    app.vim.enabled = app.settings.vim_mode
+    app.vim.relative_numbers = app.settings.relative_line_numbers
+    if trust_is_trusted(root) {
+        let loaded_rc = run_config_load(root) ?? []
+        app.run_configs = if loaded_rc.len() > 0 { loaded_rc } else { run_config_detect_scripts(root) }
+        app.python = run_detect_python_env(root)
+    }
+    app.panes.push(Pane {})
+    app.pane_tree = PaneTree.single(0)
+    if app.settings.git_enabled { git_ui_open(mut app) }
+    app
+}
+
+/// Width of the editor column (editor and panel cards) in points.
+pub fn App.editor_column_w(app: App) -> f32 {
+    let side = if app.side_open { app.side_w + CHROME_GAP } else { 0.0 }
+    let w = app.win_w - CHROME_GAP * 2.0 - side
+    if w < 200.0 { 200.0 } else { w }
+}
+
+/// Shows `text` in the status bar for a few seconds.
+pub fn App.flash(mut app: App, text: str) {
+    app.status = text.clone()
+    app.status_ns = app.now_ns
+}
+
+/// Adds a notification card (errors stay until closed, others fade after a few seconds).
+pub fn App.notify(mut app: App, kind: ToastKind, text: str) {
+    let id = app.next_toast
+    app.next_toast += 1
+    app.toasts.push(Toast { id, kind, text: text.clone(), born_ns: app.now_ns })
+    if app.toasts.len() > 4 { app.toasts.drop_front(app.toasts.len() - 4) }
+}
+
+
+/// A fresh id for buffers, views, and tabs.
+pub fn App.fresh_id(mut app: App) -> u64 {
+    let id = app.next_id
+    app.next_id += 1
+    id
+}
+
+pub fn App.buf_ix(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.bufs.len() {
+        if app.bufs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.view_ix(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.views.len() {
+        if app.views[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The active pane's active tab, if any.
+pub fn App.active_tab(app: App) -> Option<view Tab> {
+    if app.active_pane >= app.panes.len() { return .None }
+    let p = app.panes[app.active_pane]
+    p.tabs.get_view(p.active)
+}
+
+/// `(view index, buffer index)` of the active editor tab.
+pub fn App.active_editor(app: App) -> Option<(u64, u64)> {
+    let .Some(t) = app.active_tab() else { return .None }
+    let .Editor(vid) = t.kind else { return .None }
+    let .Some(vi) = app.view_ix(vid) else { return .None }
+    let .Some(bi) = app.buf_ix(app.views[vi].buf) else { return .None }
+    .Some((vi, bi))
+}
+
+/// Buffer index of the active editor, or of the buffer a preview/hex tab shows.
+pub fn App.active_buf(app: App) -> Option<u64> {
+    if app.active_editor() is .Some((_, bi)) { return .Some(bi) }
+    let .Some(t) = app.active_tab() else { return .None }
+    match t.kind {
+        .Preview(.Live { buf }) => app.buf_ix(buf)
+        .Hex(buf) => app.buf_ix(buf)
+        _ => .None
+    }
+}
+
+/// Effective UI chrome font size from `workbench.fontSize` (clamped 10..20 pt).
+pub fn App.ui_font_size(app: App) -> f32 {
+    std.num.clamp(app.settings.ui_font_size, 10.0, 20.0)
+}
+
+/// Effective small UI caption font size (`ui_font_size - 1`, min 9 pt).
+pub fn App.ui_small_size(app: App) -> f32 {
+    std.num.max(app.ui_font_size() - 1.0, 9.0)
+}
+
+/// Language-specific editing config for buffer `bi`.
+pub fn App.editor_config(app: App, bi: u64) -> EditorConfig {
+    let spec = app.langs.spec(app.bufs[bi].lang)
+    let lc = if spec.line_comments.len() > 0 { spec.line_comments[0].clone() } else { "" }
+    let (bo, bc) = if spec.block_comments.len() > 0 { (spec.block_comments[0].open.clone(), spec.block_comments[0].close.clone()) } else { ("", "") }
+    EditorConfig {
+        tab_size: app.settings.tab_size
+        insert_spaces: app.settings.insert_spaces
+        line_comment: lc
+        block_open: bo
+        block_close: bc
+    }
+}
+
+/// Editor font size including zoom.
+pub fn App.font_size(app: App) -> f32 {
+    let s = app.settings.editor_font_size + app.zoom
+    if s < 6.0 { 6.0 } else { s }
+}
+
+/// Editor line height in points.
+pub fn App.line_height(app: App) -> f32 {
+    let f = app.settings.line_height
+    let k = if f < 1.0 { 1.45 } else { f }
+    (app.font_size() * k).round()
+}
+
+pub fn App.log(mut app: App, line: str) {
+    app.output.push(line.clone())
+    if app.output.len() > 2000 { app.output.drop_front(app.output.len() - 2000) }
+}
+
+pub fn App.set_status(mut app: App, text: str) {
+    app.status = text.clone()
+    app.status_ns = app.now_ns
+}
+
+/// Display name for a path relative to the project root.
+pub fn App.rel_path(app: App, path: str) -> str {
+    let r = std.path.relative(app.root, path)
+    if r.starts_with("..") { path.clone() } else { r }
+}
+
+// ---- images ---------------------------------------------------------------------------------
+
+/// Registers RGBA8 pixels under `key` for upload (replacing an older image with that key).
+pub fn App.put_image(mut app: App, key: str, width: u64, height: u64, move rgba: Vec<u8>) {
+    for i in 0..app.images.len() {
+        if app.images[i].key == key {
+            let old = app.images[i].id
+            if !old.is_none() { app.host.releases.push(old) }
+            app.images[i] = ImageEntry { key: key.clone(), id: ui.ImageId.none(), width, height, rgba, uploaded: false }
+            return
+        }
+    }
+    app.images.push(ImageEntry { key: key.clone(), id: ui.ImageId.none(), width, height, rgba, uploaded: false })
+}
+
+/// The uploaded image for `key` as `(id, width, height)`.
+pub fn App.image(app: App, key: str) -> Option<(ui.ImageId, u64, u64)> {
+    for e in app.images {
+        if e.key == key {
+            return if e.uploaded { .Some((e.id, e.width, e.height)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// True when an image for `key` was registered (uploaded or pending).
+pub fn App.has_image(app: App, key: str) -> bool {
+    app.images.any { e => e.key == key }
+}
+
+/// Drops images whose keys start with `prefix`.
+pub fn App.drop_images(mut app: App, prefix: str) {
+    let i: u64 = 0
+    while i < app.images.len() {
+        if app.images[i].key.starts_with(prefix) {
+            let id = app.images[i].id
+            if !id.is_none() { app.host.releases.push(id) }
+            let _ = app.images.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+// ---- configuration --------------------------------------------------------------------------
+
+/// Registers plugin languages, servers, and formatters.
+pub fn app_apply_plugins(mut app: App) {
+    for m in app.plugins.manifests {
+        if app.disabled_plugins.contains(m.name) { continue }
+        for lj in m.languages {
+            let _ = app.langs.add_json(lj) catch {
+                std.json.Bad { .. } => { app.warnings.push("plugin ${m.name}: bad language JSON"); LangId.plain() },
+                LangError.MissingId => { app.warnings.push("plugin ${m.name}: language without id"); LangId.plain() },
+            }
+        }
+    }
+    for e in app.plugins.errors { app.warnings.push(e.clone()) }
+}
+
+/// Loads all 16 built-in Winc themes plus user and plugin themes.
+pub fn app_load_themes(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    app.themes.clear()
+    for bt in builtin_themes() { app.themes.push(bt.clone()) }
+    if settings_config_dir() is .Some(dir) {
+        let set = theme_load_dir(std.path.join(dir, "themes"))
+        for t in set.themes { app.themes.push(t.clone()) }
+        for e in set.errors { app.warnings.push(e.clone()) }
+    }
+    for m in app.plugins.manifests {
+        if app.disabled_plugins.contains(m.name) { continue }
+        for p in m.themes {
+            let f = theme_load_file(p) catch {
+                ThemeError { message } => { app.warnings.push("theme ${p}: ${message}"); continue },
+            }
+            app.themes.push(f)
+        }
+    }
+}
+
+/// Whether the system prefers a dark appearance (Linux exposes none to `pkg/ui`, so dark).
+pub fn app_system_dark() -> bool { true }
+
+/// Applies the theme the settings pick: `workbench.appearance` chooses light or dark (Auto is
+/// dark: Linux exposes no system appearance to `pkg/ui`), then `workbench.lightTheme` /
+/// `workbench.darkTheme` / `workbench.colorTheme` name a built-in (`dark`, `light`, or any of
+/// the 16 Winc palettes) or a loaded custom/plugin theme.
+pub fn app_apply_theme_setting(mut app: App) {
+    let name = app.settings.theme_name(app.settings.wants_dark(app_system_dark()))
+    if name == "light" || name == "Light" {
+        app.theme = Theme.light()
+        return
+    }
+    if name == "dark" || name == "Dark" {
+        app.theme = Theme.dark()
+        return
+    }
+    if builtin_theme_by_name(name) is .Some(bt) {
+        app.theme = bt
+        return
+    }
+    for t in app.themes {
+        if t.name == name {
+            app.theme = t.theme.clone()
+            return
+        }
+    }
+    app.theme = if app.settings.wants_dark(app_system_dark()) { Theme.dark() } else { Theme.light() }
+}
+
+/// A background process for `BrioHost` to start after the current turn.
+pub enum JobOp {
+    Spec(HostJobSpec)
+    Command { id: u64, kind: str, cmd: std.sys.Command, stdin: str }
+    Cancel(u64)
+}
+
+/// Queues a background command and returns its job id (results arrive as `Msg.JobDone`).
+pub fn App.start_job(mut app: App, kind: str, move cmd: std.sys.Command) -> u64 {
+    let id = app.next_job
+    app.next_job += 1
+    app.job_ops.push(JobOp.Command { id, kind: kind.clone(), cmd, stdin: "" })
+    app.jobs_running += 1
+    id
+}

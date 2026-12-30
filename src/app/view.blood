@@ -1,0 +1,1647 @@
+/// The window: rounded cards on the frame color (the sidebar card, the editor card with pill tabs
+/// in its top bar, and the panel card), splitters in the gaps between them, the status bar on the
+/// frame, and the floating layers (pickers, completion, hover, color picker, notifications,
+/// menus, dialogs). Sidebar views (explorer, search, outline, plugins) live here too.
+namespace brio
+
+/// Pill tab sizes.
+priv const VIEW_TAB_MIN_W: f32 = 84.0
+priv const VIEW_TAB_MAX_W: f32 = 220.0
+/// Explorer indent per level.
+priv const VIEW_TREE_INDENT: f32 = 14.0
+/// Picker card width.
+priv const VIEW_PICK_W: f32 = 580.0
+
+// ---- palette-style rows ----------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum PaletteAction { Cmd(Command), Plugin(u64) }
+
+/// Plugin commands flattened as `(manifest index, command index)`.
+pub fn app_plugin_commands(app: App) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if !app.settings.plugins_enabled { return out }
+    for mi in 0..app.plugins.manifests.len() {
+        if app.disabled_plugins.contains(app.plugins.manifests[mi].name) { continue }
+        for ci in 0..app.plugins.manifests[mi].commands.len() { out.push((mi, ci)) }
+    }
+    out
+}
+
+/// Case-insensitive subsequence match score (higher is better; `.None` = no match).
+pub fn chrome_match(text: str, query: str) -> Option<i64> {
+    if query.is_empty() { return .Some(0) }
+    let t: [u8] = text
+    let q: [u8] = query
+    let qi: u64 = 0
+    let score: i64 = 0
+    let last: u64 = std.u64.MAX
+    for i in 0..t.len() {
+        if qi >= q.len() { break }
+        let a = if t[i] >= 'A' && t[i] <= 'Z' { t[i] + 32 } else { t[i] }
+        let b = if q[qi] >= 'A' && q[qi] <= 'Z' { q[qi] + 32 } else { q[qi] }
+        if a == b {
+            score += if last != std.u64.MAX && last + 1 == i { 8 } else { 1 }
+            if i == 0 || t[i - 1] == ' ' || t[i - 1] == ':' || t[i - 1] == '/' || t[i - 1] == '_' || t[i - 1] == '.' { score += 4 }
+            last = i
+            qi += 1
+        }
+    }
+    if qi < q.len() { .None } else { .Some(score - (t.len() / 16).to_i64()) }
+}
+
+/// Byte offsets in `text` that `chrome_match` matches for `query` (for highlighting).
+pub fn chrome_match_positions(text: str, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if query.is_empty() { return out }
+    let t: [u8] = text
+    let q: [u8] = query
+    let qi: u64 = 0
+    for i in 0..t.len() {
+        if qi >= q.len() { break }
+        let a = if t[i] >= 'A' && t[i] <= 'Z' { t[i] + 32 } else { t[i] }
+        let b = if q[qi] >= 'A' && q[qi] <= 'Z' { q[qi] + 32 } else { q[qi] }
+        if a == b {
+            out.push(i)
+            qi += 1
+        }
+    }
+    if qi < q.len() { out.clear() }
+    out
+}
+
+/// Palette rows for `query`, best first (commands of switched-off modules are left out).
+pub fn palette_rows(app: App, query: str) -> Vec<(PickRow, PaletteAction)> {
+    let scored: Vec<(i64, u64)> = []
+    let all: Vec<(PickRow, PaletteAction)> = []
+    for s in COMMANDS {
+        if !app_command_enabled(app, s.cmd) { continue }
+        let km_chord = keymap_chord_for(app.keymap, s.cmd)
+        let detail = if !km_chord.is_empty() { km_chord } else { command_chord_text(s) }
+        all.push((PickRow { title: s.title.clone(), detail }, PaletteAction.Cmd(s.cmd)))
+    }
+    let pcs = app_plugin_commands(app)
+    for k in 0..pcs.len() {
+        let (mi, ci) = pcs[k]
+        let c = app.plugins.manifests[mi].commands[ci]
+        let key_text = if c.key is .Some(pk) { pk.format() } else { "" }
+        all.push((PickRow { title: "${app.plugins.manifests[mi].name}: ${c.title}", detail: key_text }, PaletteAction.Plugin(k)))
+    }
+    for i in 0..all.len() {
+        if chrome_match(all[i].0.title, query) is .Some(sc) { scored.push((sc, i)) }
+    }
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<(PickRow, PaletteAction)> = []
+    for p in scored {
+        out.push((PickRow { title: all[p.1].0.title.clone(), detail: all[p.1].0.detail.clone() }, all[p.1].1))
+    }
+    out
+}
+
+/// False for commands whose module is switched off in settings.
+pub fn app_command_enabled(app: App, c: Command) -> bool {
+    match c {
+        .ShowGit | .GitRefresh | .GitCommit | .GitPush | .GitPull | .GitFetch | .GitShowGraph | .GitShowChanges | .GitToggleBlame | .GitStageFile | .GitOpenDiff | .GitFileHistory | .GitResolveCurrent | .GitResolveIncoming | .GitResolveBoth => app.settings.git_enabled
+        .ToggleTerminal | .NewTerminal | .SplitTerminal | .ToggleTerminalTheme | .RunFile | .RunConfig | .EditRunConfigs => app.settings.terminal_enabled
+        .FindReferences | .Rename | .CodeActions | .Hover | .TriggerCompletion | .ToggleInlayHints | .RestartLsp => app.settings.lsp_enabled
+        .ShowPlugins | .ReloadPlugins => app.settings.plugins_enabled
+        .TrustFolder => app.trust_gated.len() > 0
+        _ => true
+    }
+}
+
+/// Run-configuration picker rows (configs, then "run current file").
+pub fn run_picker_rows(app: App, query: str) -> Vec<(PickRow, u64)> {
+    let out: Vec<(PickRow, u64)> = []
+    for i in 0..app.run_configs.len() {
+        let c = app.run_configs[i]
+        if chrome_match(c.name, query) is .Some(_) {
+            out.push((PickRow { title: c.name.clone(), detail: c.command.clone() }, i))
+        }
+    }
+    out
+}
+
+/// Theme picker rows: all 16 built-in themes plus user/plugin themes (no duplicates).
+pub fn theme_picker_rows(app: App, query: str) -> Vec<(PickRow, u64)> {
+    let out: Vec<(PickRow, u64)> = []
+    for i in 0..app.themes.len() {
+        if chrome_match(app.themes[i].name, query) is .Some(_) {
+            let detail = if app.themes[i].path.starts_with("builtin:") {
+                if app.themes[i].theme.dark { "Built-in Dark" } else { "Built-in Light" }
+            } else {
+                app.rel_path(app.themes[i].path)
+            }
+            out.push((PickRow { title: app.themes[i].name.clone(), detail }, i + 2))
+        }
+    }
+    out
+}
+
+// ---- ids --------------------------------------------------------------------------------------
+
+priv fn view_pane_id(app: App, pi: u64) -> ui.Id {
+    let id = ui.key("root").child("main").child("body").child("work").child("editor").child("panes")
+    if app.pane_tree.expanded is .None {
+        for nid in pane_tree_path_to(app.pane_tree, pi) {
+            id = id.child("sp${nid}")
+        }
+    }
+    id.child("pane${pi}")
+}
+
+/// The id of editor view `view_id`'s code area in pane `pi` (keyboard focus target).
+pub fn view_editor_code_id(app: App, pi: u64, view_id: u64) -> ui.Id {
+    view_pane_id(app, pi).child("content").child("ed${view_id}").child("code")
+}
+
+/// The id of the find bar's query input in pane `pi`.
+pub fn view_find_field_id(app: App, pi: u64) -> ui.Id {
+    view_pane_id(app, pi).child("content").child("findpos").child("find").child("frow").child("q")
+}
+
+/// The id of the picker input (palette, quick open, go to line/symbol, theme, run).
+pub fn view_pick_field_id() -> ui.Id { ui.key("root").child("overlay").child("pos").child("pick").child("qrow").child("q") }
+
+/// The id of the sidebar search input.
+pub fn view_search_field_id() -> ui.Id { ui.key("root").child("main").child("body").child("side").child("view").child("form").child("qrow").child("q") }
+
+// ---- the window -------------------------------------------------------------------------------
+
+/// Draws the whole window.
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let root_st = v.style(ui.Style { bg: .Some(t.frame) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: CHROME_GAP, top: CHROME_GAP, right: CHROME_GAP, bottom: 0.0 } }) { mut v =>
+                if app.side_open && !app.panel_maximized {
+                    draw_sidebar(app, mut v)
+                    draw_splitter(app, mut v, "side_split", true, false)
+                }
+                if app.panel_right && app.panel_open {
+                    v.row("work", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if !app.panel_maximized {
+                            let card = v.style(chrome_card(t))
+                            v.col("editor", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v => draw_panes(app, mut v) }
+                            draw_splitter(app, mut v, "panel_split", true, true)
+                        }
+                        draw_panel(app, mut v)
+                    }
+                } else {
+                    v.col("work", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if !app.panel_maximized {
+                            let card = v.style(chrome_card(t))
+                            v.col("editor", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v => draw_panes(app, mut v) }
+                        }
+                        if app.panel_open {
+                            if !app.panel_maximized { draw_splitter(app, mut v, "panel_split", false, true) }
+                            draw_panel(app, mut v)
+                        }
+                    }
+                }
+            }
+            draw_status_bar(app, mut v)
+        }
+        settings_ui_draw(app, mut v)
+        updates_draw(app, mut v)
+        wb_draw_toasts(app, mut v)
+        draw_overlay(app, mut v)
+        chrome_draw_tip(app, mut v)
+        wb_draw_layers(app, mut v)
+    }
+    draw_key_bindings(app, mut v)
+}
+
+priv fn draw_key_bindings(app: App, mut v: ui.View<Msg>) {
+    // Bind active keymap preset (IDEA / VS Code / Eclipse) single-stroke shortcuts.
+    let bound_cmds: Vec<Command> = []
+    for b in app.keymap.bindings {
+        if !app_command_enabled(app, b.command) { continue }
+        if b.chord.second.is_some() { continue }
+        let st = b.chord.first
+        if key_code_to_ui(st.key) is .Some(k) {
+            v.key(k, ui.Mods { cmd: st.cmd, shift: st.shift, opt: st.opt, ctrl: st.ctrl }, Msg.Run(b.command))
+            bound_cmds.push(b.command)
+        }
+    }
+    // Fill in any remaining COMMANDS chords not overridden by the preset.
+    for s in COMMANDS {
+        if !app_command_enabled(app, s.cmd) || bound_cmds.contains(s.cmd) { continue }
+        if command_key_in(s.key) is .Some(k) {
+            v.key(k, ui.Mods { cmd: s.ctrl, shift: s.shift, opt: s.alt }, Msg.Run(s.cmd))
+        }
+    }
+    let pcs = app_plugin_commands(app)
+    for k in 0..pcs.len() {
+        let (mi, ci) = pcs[k]
+        if app.plugins.manifests[mi].commands[ci].key is .Some(pk) {
+            let kc: u32 = if pk.key.len() == 1 { pk.key.byte(0).to_u32() } else { 0 }
+            if kc != 0 {
+                v.key(.Char { ch: kc }, ui.Mods { cmd: pk.ctrl || pk.cmd, shift: pk.shift, opt: pk.alt }, Msg.PluginRun(k))
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, Msg.Dismiss)
+}
+
+/// The gap between two cards, which drags to resize the sidebar or the panel.
+priv fn draw_splitter(app: App, mut v: ui.View<Msg>, key: str, vertical: bool, is_panel: bool) {
+    let t = app.theme
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.accent.with_alpha(0.35)), radius: 2.0 })
+    let b = if vertical { ui.Box { w: .Fixed { pt: CHROME_GAP }, h: .Fill, style: st } } else { ui.Box { w: .Fill, h: .Fixed { pt: CHROME_GAP }, style: st } }
+    v.rect(key, b)
+    if !is_panel {
+        v.on_drag { e => match e.kind { .Start => .Some(Msg.Wb(.SideDrag { kind: .Start, dx: 0.0 })), .Move => .Some(Msg.Wb(.SideDrag { kind: .Move, dx: e.dx })), _ => .None } }
+    } else if vertical {
+        v.on_drag { e => match e.kind { .Start => .Some(Msg.Wb(.PanelDrag { kind: .Start, dy: 0.0 })), .Move => .Some(Msg.Wb(.PanelDrag { kind: .Move, dy: e.dx })), _ => .None } }
+    } else {
+        v.on_drag { e => match e.kind { .Start => .Some(Msg.Wb(.PanelDrag { kind: .Start, dy: 0.0 })), .Move => .Some(Msg.Wb(.PanelDrag { kind: .Move, dy: e.dy })), _ => .None } }
+    }
+}
+
+// ---- sidebar ----------------------------------------------------------------------------------
+
+priv fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let card = v.style(chrome_card(t))
+    v.col("side", ui.Box { w: .Fixed { pt: app.side_w }, h: .Fill, style: card }) { mut v =>
+        // Row 1: the view switcher.
+        v.row("switch", ui.Box { w: .Fill, h: .Fixed { pt: CHROME_TOP_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            draw_view_switch(app, mut v)
+            v.space()
+            chrome_tool(app, mut v, "hide", Icon.SidebarLeft, app_command_tip(.ToggleSidebar), false, Msg.Run(.ToggleSidebar))
+        }
+        v.col("view", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            match app.side {
+                .Explorer => draw_explorer(app, mut v)
+                .Search => draw_search_panel(app, mut v)
+                .Git => if app.settings.git_enabled { git_ui_draw_panel(app, mut v) } else { draw_module_off(app, "Git", mut v) }
+                .Outline => draw_outline(app, mut v)
+                .Plugins => draw_plugins(app, mut v)
+            }
+        }
+    }
+}
+
+/// The segmented control that switches sidebar views (Files, Search, Git, Outline, Plugins).
+priv fn draw_view_switch(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let track = v.style(ui.Style { radius: 8.0, bg: .Some(t.hover), pad: ui.Insets.all(2.0) })
+    let seg_on = v.style(ui.Style { radius: 6.0, bg: .Some(if t.dark { t.selected_inactive } else { t.popup }), border_w: 0.5, border: .Some(t.popup_border), shadow_blur: if t.dark { 0.0 } else { 3.0 }, shadow_alpha: 0.08, shadow_dy: 1.0 })
+    let seg_off = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
+    let dim = v.style(ui.Style { inherit_hover: true, opacity: 0.6, hover_opacity: .Some(0.95) })
+    let full = v.style(ui.Style { opacity: 1.0 })
+    v.row("seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: track }) { mut v =>
+        let items: [(str, Icon, SideView, Command); 5] = [("files", Icon.Files, .Explorer, .ShowExplorer), ("search", Icon.Search, .Search, .FindInFiles), ("git", Icon.Git, .Git, .ShowGit), ("outline", Icon.Outline, .Outline, .ShowOutline), ("plugins", Icon.Extensions, .Plugins, .ShowPlugins)]
+        for it in items {
+            if it.2 == SideView.Git && !app.settings.git_enabled { continue }
+            if it.2 == SideView.Plugins && !app.settings.plugins_enabled { continue }
+            let on = app.side == it.2
+            v.row(it.0, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: if on { seg_on } else { seg_off } }) { mut v =>
+                v.on_click(Msg.Side(it.2))
+                icon_styled(mut v, "i", it.1, 15.0, t.editor_foreground, if on { full } else { dim })
+            }
+            chrome_tip(app, mut v, it.0, app_command_tip(it.3))
+        }
+    }
+}
+
+/// Row 2 of a sidebar view: the project badge and name (or a title), then tool buttons.
+priv fn draw_side_header(app: App, mut v: ui.View<Msg>, title: str, tools: [(str, Icon, Command)]) {
+    let t = app.theme
+    v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        if title.is_empty() {
+            let name = chrome_base_name(app.root)
+            chrome_badge(mut v, "badge", name, 20.0, t)
+            chrome_label(mut v, "name", name, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        } else {
+            chrome_label(mut v, "name", title, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        }
+        v.space()
+        for tl in tools { chrome_tool(app, mut v, tl.0, tl.1, app_command_tip(tl.2), false, Msg.Run(tl.2)) }
+    }
+}
+
+priv fn draw_module_off(app: App, name: str, mut v: ui.View<Msg>) {
+    chrome_empty(mut v, "off", Icon.Cube, "${name} is turned off", "Turn it on in Settings > Modules", app.theme)
+}
+
+// ---- panes and tabs ---------------------------------------------------------------------------
+
+priv fn draw_panes(app: App, mut v: ui.View<Msg>) {
+    let b = ui.Box { w: .Fill, h: .Fill }
+    // When a pane is expanded (maximized), draw only that pane full-bleed while preserving tree shares.
+    if app.pane_tree.expanded is .Some(pid) {
+        if pid < app.panes.len() {
+            v.row("panes", b) { mut v => draw_pane(app, pid, mut v) }
+            return
+        }
+    }
+    let row = app.layout == PaneLayout.Row
+    if row { v.row("panes", b) { mut v => draw_pane_node(app, app.pane_tree.root, mut v) } } else { v.col("panes", b) { mut v => draw_pane_node(app, app.pane_tree.root, mut v) } }
+}
+
+/// Recursively renders a binary `PaneTree` node (supports arbitrary nested Row + Column splits).
+priv fn draw_pane_node(app: App, node_id: u64, mut v: ui.View<Msg>) {
+    if node_id >= app.pane_tree.nodes.len() {
+        draw_pane_list(app, app.layout == PaneLayout.Row, mut v)
+        return
+    }
+    let t = app.theme
+    match app.pane_tree.nodes[node_id] {
+        .Leaf { pane_id } => {
+            if pane_id < app.panes.len() { draw_pane(app, pane_id, mut v) }
+        }
+        .Split { axis, first, second, .. } => {
+            let bst = v.style(ui.Style { bg: .Some(t.border), hover_bg: .Some(t.accent.with_alpha(0.5)) })
+            if axis == SplitAxis.Row {
+                v.row("sp${node_id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_pane_node(app, first, mut v)
+                    v.rect("div${node_id}", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bst })
+                    draw_pane_node(app, second, mut v)
+                }
+            } else {
+                v.col("sp${node_id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_pane_node(app, first, mut v)
+                    v.rect("div${node_id}", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bst })
+                    draw_pane_node(app, second, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pane_list(app: App, row: bool, mut v: ui.View<Msg>) {
+    let t = app.theme
+    for i in 0..app.panes.len() {
+        if i > 0 {
+            let bst = v.style(ui.Style { bg: .Some(t.border) })
+            v.rect("sep${i}", if row { ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: bst } } else { ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bst } })
+        }
+        draw_pane(app, i, mut v)
+    }
+}
+
+priv fn app_tab_base_title(app: App, tab: Tab) -> str {
+    match tab.kind {
+        .Editor(vid) => {
+            let .Some(vi) = app.view_ix(vid) else { return "?" }
+            let .Some(bi) = app.buf_ix(app.views[vi].buf) else { return "?" }
+            app.bufs[bi].name.clone()
+        }
+        .Git(g) => git_ui_tab_title(app, g)
+        .Preview(p) => preview_ui_tab_title(app, p)
+        .Hex(bid) => {
+            let .Some(bi) = app.buf_ix(bid) else { return "Hex" }
+            "${app.bufs[bi].name} (Hex)"
+        }
+        .Table { path, .. } => chrome_base_name(path)
+        .Welcome => "Welcome"
+    }
+}
+
+/// Title for a tab (without a dirty marker; the tab draws a dot).
+pub fn app_tab_title(app: App, tab: Tab) -> str {
+    let base = app_tab_base_title(app, tab)
+    if tab.pinned { "📌 ${base}" } else { base }
+}
+
+/// The icon a tab shows before its title: a file-type glyph for editors (uses base filename).
+priv fn draw_tab_icon(app: App, tab: Tab, mut v: ui.View<Msg>) {
+    let t = app.theme
+    match tab.kind {
+        .Editor(_) => file_icon(mut v, "ic", app_tab_base_title(app, tab), false, false, t.dark, 14.0, t.text_muted)
+        .Git(g) => match g {
+            .Diff(id) => {
+                if git_ui_diff_ix(app, id) is .Some(i) {
+                    file_icon(mut v, "ic", chrome_base_name(app.git.diffs[i].path), false, false, t.dark, 14.0, t.text_muted)
+                } else {
+                    icon(mut v, "ic", Icon.Diff, 13.0, t.text_muted)
+                }
+            }
+            .Changes => icon(mut v, "ic", Icon.Diff, 13.0, t.text_muted)
+            .Graph => icon(mut v, "ic", Icon.Git, 13.0, t.text_muted)
+        }
+        .Preview(_) => icon(mut v, "ic", Icon.Eye, 13.0, t.text_muted)
+        .Hex(_) => icon(mut v, "ic", Icon.Files, 13.0, t.accent)
+        .Table { .. } => icon(mut v, "ic", Icon.List, 13.0, t.accent)
+        .Welcome => icon(mut v, "ic", Icon.Home, 13.0, t.text_muted)
+    }
+}
+
+priv fn draw_pane(app: App, pi: u64, mut v: ui.View<Msg>) {
+    let p = app.panes[pi]
+    let focused = pi == app.active_pane
+    let t = app.theme
+    let pst = v.style(ui.Style { clip_children: true })
+    v.col("pane${pi}", ui.Box { w: .Fill, h: .Fill, style: pst }) { mut v =>
+        if p.tabs.len() > 0 { draw_tab_strip(app, pi, focused, mut v) }
+        // Disk conflict banner when active buffer was modified externally while dirty.
+        if focused && app.conflict_banner is .Some(cbid) {
+            if app.active_buf() is .Some(bi) {
+                if app.bufs[bi].id == cbid {
+                    let bst = v.style(ui.Style { bg: .Some(t.warning.with_alpha(0.14)), pad: ui.Insets.xy(12.0, 4.0) })
+                    v.row("conflict", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, style: bst }) { mut v =>
+                        icon(mut v, "ic", Icon.Warning, 14.0, t.warning)
+                        chrome_caption(mut v, "msg", "${app.bufs[bi].name} changed on disk while you have unsaved edits.", t.editor_foreground)
+                        v.space()
+                        chrome_button(mut v, "reload", tr(app.locale, "reload"), t, false, Msg.ConflictReload(cbid))
+                        chrome_button(mut v, "keep", tr(app.locale, "keep_mine"), t, true, Msg.ConflictKeep(cbid))
+                    }
+                }
+            }
+        }
+        v.stack("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if p.tabs.len() == 0 {
+                draw_welcome(app, mut v)
+            } else if p.active < p.tabs.len() {
+                let tab = p.tabs[p.active]
+                match tab.kind {
+                    .Editor(vid) => {
+                        if app.view_ix(vid) is .Some(vi) {
+                            draw_editor(app, pi, vi, focused, mut v)
+                            if focused && app.find.open { draw_find_bar(app, mut v) }
+                        }
+                    }
+                    .Git(g) => git_ui_draw_tab(app, g, mut v)
+                    .Preview(pt) => preview_ui_draw_tab(app, pt, mut v)
+                    .Hex(bid) => draw_hex_view(app, bid, mut v)
+                    .Table { path, table } => draw_table_view(app, pi, p.active, path, table, mut v)
+                    .Welcome => draw_welcome(app, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tab_strip(app: App, pi: u64, focused: bool, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let p = app.panes[pi]
+    let strip = v.style(ui.Style { clip_children: true })
+    v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: CHROME_TOP_H }, gap: 4.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: strip }) { mut v =>
+        let active_bg = if focused { t.tab_fill } else { t.selected_inactive }
+        let st_active = v.style(ui.Style { radius: 8.0, bg: .Some(active_bg), hover_bg: .Some(active_bg), pressed_bg: .Some(active_bg), pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 } })
+        let st_idle = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 } })
+        let lbl_active = v.style(ui.Style { color: .Some(t.editor_foreground), font: ui.Font.sized(UI_PT, FACE_UI) })
+        let lbl_idle = v.style(ui.Style { color: .Some(t.text_muted), hover_color: .Some(t.editor_foreground), inherit_hover: true, font: ui.Font.sized(UI_PT, FACE_UI) })
+        let lbl_italic = v.style(ui.Style { color: .Some(t.text_muted), hover_color: .Some(t.editor_foreground), inherit_hover: true, font: ui.Font.sized(UI_PT, FACE_UI_ITALIC) })
+        let show = v.style(ui.Style { opacity: 1.0 })
+        let on_hover = v.style(ui.Style { inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0) })
+        let off_hover = v.style(ui.Style { inherit_hover: true, opacity: 1.0, hover_opacity: .Some(0.0) })
+        let close_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.selected_inactive) })
+        for ti in 0..p.tabs.len() {
+            let tab = p.tabs[ti]
+            let active = ti == p.active
+            let italic = tab.kind is .Preview(_)
+            let dirty = if wb_tab_buf(app, pi, ti) is .Some(bi) { app.bufs[bi].doc.is_dirty() } else { false }
+            v.row_ix(tab.id, ui.Box { w: .Hug, min_w: VIEW_TAB_MIN_W, max_w: VIEW_TAB_MAX_W, h: .Fixed { pt: CHROME_TAB_H }, gap: 7.0, align: .Center, style: if active { st_active } else { st_idle } }) { mut v =>
+                v.on_click(Msg.SelectTab { pane: pi, tab: ti })
+                draw_tab_icon(app, tab, mut v)
+                v.text("title", app_tab_title(app, tab), if italic { lbl_italic } else if active { lbl_active } else { lbl_idle })
+                v.space()
+                v.stack("end", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v =>
+                    if dirty {
+                        v.row("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: off_hover }) { mut v =>
+                            icon(mut v, "d", Icon.Dot, 10.0, t.editor_foreground)
+                        }
+                    }
+                    v.row("x", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                        v.on_click(Msg.Wb(.CloseTab { pane: pi, tab: ti }))
+                        icon_styled(mut v, "i", Icon.Close, 10.0, t.text_muted, if active && !dirty { show } else { on_hover })
+                    }
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                match e.kind {
+                    .Down { button: .Right, .. } => .Send(Msg.Wb(.MenuOpen { target: .Tab { pane: pi, tab: ti }, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                    .Down { button: .Middle, .. } => .Send(Msg.Wb(.CloseTab { pane: pi, tab: ti })),
+                    _ => .Pass,
+                }
+            }
+        }
+        v.space()
+        if focused {
+            if app.active_buf() is .Some(bi) {
+                if preview_ui_previewable(app.bufs[bi].path) { chrome_tool(app, mut v, "preview", Icon.Eye, app_command_tip(.OpenPreview), false, Msg.Run(.OpenPreview)) }
+            }
+            chrome_tool(app, mut v, "split", Icon.SplitRight, app_command_tip(.SplitRight), false, Msg.Run(.SplitRight))
+        }
+    }
+}
+
+// ---- welcome ----------------------------------------------------------------------------------
+
+priv fn draw_welcome(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    if start_ui_needed(app) {
+        start_ui_draw(app, mut v)
+        return
+    }
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 48.0 } }) { mut v =>
+        v.col("col", ui.Box { w: .Fixed { pt: 420.0 }, gap: 2.0 }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+                chrome_logo(mut v, "logo", 34.0)
+                chrome_label(mut v, "name", "brio", t.editor_foreground, 26.0, FACE_UI_MEDIUM)
+                chrome_label(mut v, "ver", BRIO_VERSION_NUMBER, t.text_dim, UI_SMALL_PT, FACE_UI)
+            }
+            draw_welcome_section(app, mut v, "start_t", "Start")
+            let rows: [(str, Icon, Command); 6] = [
+                ("New File", Icon.NewFile, .NewFile), ("Go to File", Icon.Search, .QuickOpen),
+                ("Show All Commands", Icon.Keyboard, .CommandPalette), ("Find in Files", Icon.Files, .FindInFiles),
+                ("Open Terminal", Icon.Terminal, .ToggleTerminal), ("Settings", Icon.Settings, .OpenSettingsUi),
+            ]
+            let row = v.style(chrome_row(t, ui.Color.clear(), 10.0, 0.0))
+            let dim = v.style(ui.Style { inherit_hover: true, opacity: 0.7, hover_opacity: .Some(1.0) })
+            for i in 0..rows.len() {
+                let r = rows[i]
+                if !app_command_enabled(app, r.2) { continue }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 12.0, align: .Center, style: row }) { mut v =>
+                    v.on_click(Msg.Run(r.2))
+                    icon_styled(mut v, "i", r.1, 15.0, t.editor_foreground, dim)
+                    chrome_text(mut v, "l", r.0, t.editor_foreground)
+                    v.space()
+                    chrome_keycap(mut v, "k", r.2.chord(), t)
+                }
+            }
+            if app.recent_files.len() > 0 {
+                v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+                draw_welcome_section(app, mut v, "recent_t", "Recent")
+                let n = std.num.min(app.recent_files.len(), 8)
+                for i in 0..n {
+                    let rel = app.recent_files[i]
+                    v.row_ix(100 + i, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, style: row }) { mut v =>
+                        v.on_click(Msg.OpenPath(std.path.join(app.root, rel)))
+                        file_icon(mut v, "i", chrome_base_name(rel), false, false, t.dark, 14.0, t.text_muted)
+                        chrome_text(mut v, "l", chrome_base_name(rel), t.editor_foreground)
+                        let dir = std.path.parent(rel) ?? ""
+                        if !dir.is_empty() && dir != "." { chrome_caption(mut v, "d", dir, t.text_dim) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_welcome_section(app: App, mut v: ui.View<Msg>, key: str, title: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        chrome_section(mut v, "t", title, app.theme)
+    }
+}
+
+// ---- panel ------------------------------------------------------------------------------------
+
+priv fn draw_panel(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let card = v.style(chrome_card(t))
+    let pbox = if app.panel_maximized {
+        ui.Box { w: .Fill, h: .Fill, style: card }
+    } else if app.panel_right {
+        ui.Box { w: .Fixed { pt: std.num.clamp(app.panel_h * 1.4, 280.0, 680.0) }, h: .Fill, style: card }
+    } else {
+        ui.Box { w: .Fill, h: .Fixed { pt: app.panel_h }, style: card }
+    }
+    v.col("panel", pbox) { mut v =>
+        v.row("panel_tabs", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let n_diag = app_diag_count(app)
+            let on = v.style(ui.Style { radius: 8.0, bg: .Some(t.selected_inactive), pad: ui.Insets.xy(10.0, 0.0) })
+            let off = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), pad: ui.Insets.xy(10.0, 0.0) })
+            let items: [(str, str, PanelView); 3] = [("terminal", "Terminal", .Terminal), ("problems", "Problems", .Problems), ("output", "Output", .Output)]
+            for it in items {
+                if it.2 == PanelView.Terminal && !app.settings.terminal_enabled { continue }
+                let sel = app.panel == it.2
+                v.row(it.0, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: if sel { on } else { off } }) { mut v =>
+                    v.on_click(Msg.Panel(it.2))
+                    chrome_label(mut v, "l", it.1, if sel { t.editor_foreground } else { t.text_muted }, UI_PT, FACE_UI)
+                    if it.2 == PanelView.Problems && n_diag > 0 { chrome_count(mut v, "n", n_diag, t) }
+                }
+            }
+            v.space()
+            if app.panel == PanelView.Terminal && app.settings.terminal_enabled {
+                chrome_tool(app, mut v, "new", Icon.Plus, app_command_tip(.NewTerminal), false, Msg.Run(.NewTerminal))
+                chrome_tool(app, mut v, "split", Icon.SplitRight, app_command_tip(.SplitTerminal), false, Msg.Run(.SplitTerminal))
+                let tk = term_ui_theme_kind(app)
+                chrome_tool(app, mut v, "theme", if tk is .Dark { Icon.Sun } else { Icon.Moon }, if tk is .Dark { "Light terminal theme" } else { "Dark terminal theme" }, false, Msg.Run(.ToggleTerminalTheme))
+            }
+            chrome_tool(app, mut v, "dock", Icon.SplitRight, app_command_tip(.TogglePanelDock), app.panel_right, Msg.Run(.TogglePanelDock))
+            chrome_tool(app, mut v, "max", Icon.Maximize, app_command_tip(.TogglePanelMaximize), app.panel_maximized, Msg.Run(.TogglePanelMaximize))
+            chrome_tool(app, mut v, "close", Icon.Close, app_command_tip(.TogglePanel), false, Msg.Run(.TogglePanel))
+        }
+        match app.panel {
+            .Terminal => if app.settings.terminal_enabled { term_ui_draw(app, mut v) } else { draw_module_off(app, "The terminal", mut v) }
+            .Problems => draw_problems(app, mut v)
+            .Output => draw_output(app, mut v)
+        }
+    }
+}
+
+/// Total diagnostics across buffers.
+pub fn app_diag_count(app: App) -> u64 {
+    let n: u64 = 0
+    for b in app.bufs { n += b.diags.len() }
+    n
+}
+
+/// `(errors, warnings)` across buffers.
+pub fn app_diag_counts(app: App) -> (u64, u64) {
+    let e: u64 = 0
+    let w: u64 = 0
+    for b in app.bufs {
+        for d in b.diags {
+            if d.severity <= 1 { e += 1 } else if d.severity == 2 { w += 1 }
+        }
+    }
+    (e, w)
+}
+
+priv fn draw_problems(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    if app_diag_count(app) == 0 {
+        chrome_empty(mut v, "none", Icon.Check, "No problems", "Diagnostics from language servers show up here", t)
+        return
+    }
+    v.scroll("problems", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+        let rows = chrome_rows(mut v, t, 8.0)
+        let k: u64 = 0
+        for bi in 0..app.bufs.len() {
+            let b = app.bufs[bi]
+            if b.diags.is_empty() { continue }
+            if k >= 500 { break }
+            v.row_ix(1_000_000 + bi, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                file_icon(mut v, "fi", b.name, false, false, t.dark, 14.0, t.text_muted)
+                chrome_text(mut v, "n", b.name, t.editor_foreground)
+                chrome_caption(mut v, "p", app.rel_path(b.path), t.text_dim)
+                chrome_count(mut v, "c", b.diags.len(), t)
+            }
+            for d in b.diags {
+                if k >= 500 { break }
+                let (ic, color): (Icon, ui.Color) = if d.severity <= 1 { (Icon.Error, t.error) } else if d.severity == 2 { (Icon.Warning, t.warning) } else { (Icon.Info, t.info) }
+                v.row_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 8.0, align: .Center, style: rows.plain }) { mut v =>
+                    v.on_click(Msg.ProblemOpen(k))
+                    v.spacer("ind", .Fixed { pt: 18.0 }, .Fixed { pt: 1.0 })
+                    icon(mut v, "i", ic, 13.0, color)
+                    chrome_text(mut v, "m", d.message.lines().get_cloned(0) ?? "", t.editor_foreground)
+                    chrome_caption(mut v, "l", "[${d.range.start.line + 1}, ${d.range.start.col + 1}]", t.text_dim)
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+priv fn draw_output(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    if app.output.is_empty() {
+        chrome_empty(mut v, "none", Icon.List, "No output yet", "Language servers, formatters and plugins log here", t)
+        return
+    }
+    v.scroll("output", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 4.0) }) { mut v =>
+        let st = chrome_text_style(mut v, t.text_muted, UI_SMALL_PT, FACE_CODE)
+        let n = app.output.len()
+        let from = if n > 300 { n - 300 } else { 0 }
+        for i in from..n {
+            v.row_ix(i, ui.Box { w: .Fill }) { mut v => v.text("t", app.output[i], st) }
+        }
+    }
+}
+
+// ---- status bar -------------------------------------------------------------------------------
+
+priv fn draw_status_bar(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets.xy(6.0, 0.0) })
+    let txt = chrome_text_style(mut v, t.text_muted, UI_SMALL_PT, FACE_UI)
+    let ib = ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 5.0, align: .Center, style: item }
+    v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: CHROME_STATUS_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if app.settings.git_enabled && app.git.loaded {
+            let s = app.git.status
+            let branch = if s.branch is .Some(b) { b.clone() } else if s.oid is .Some(o) { if o.len() > 7 { o[0..7].clone() } else { o.clone() } } else { "no branch" }
+            v.row("branch", ib) { mut v =>
+                v.on_click(Msg.Run(.ShowGit))
+                icon(mut v, "i", Icon.Branch, 12.0, t.text_muted)
+                v.text("t", branch, txt)
+                if s.behind > 0 { v.text("b", "↓${s.behind}", v.style(ui.Style { color: .Some(t.git_modified), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })) }
+                if s.ahead > 0 { v.text("a", "↑${s.ahead}", v.style(ui.Style { color: .Some(t.git_added), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })) }
+            }
+        }
+        let (ne, nw) = app_diag_counts(app)
+        v.row("diag", ib) { mut v =>
+            v.on_click(Msg.Run(.ShowProblems))
+            icon(mut v, "e", Icon.Error, 12.0, if ne > 0 { t.error } else { t.text_muted })
+            v.text("en", "${ne}", txt)
+            icon(mut v, "w", Icon.Warning, 12.0, if nw > 0 { t.warning } else { t.text_muted })
+            v.text("wn", "${nw}", txt)
+        }
+        if app.jobs_running > 0 {
+            v.row("busy", ib) { mut v =>
+                icon(mut v, "i", Icon.Sync, 12.0, t.accent)
+                v.text("t", "Working...", txt)
+            }
+        }
+        if app.vim.enabled {
+            let vbadge = vim_mode_badge(app.vim)
+            let vpending = vim_pending_keys(app.vim)
+            let vst = v.style(ui.Style { radius: 4.0, bg: .Some(t.accent_fill), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("vim", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: vst }) { mut v =>
+                chrome_label(mut v, "t", if vpending.is_empty() { vbadge } else { "${vbadge} ${vpending}" }, ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, app.ui_small_size() - 1.0, FACE_UI_SEMIBOLD)
+            }
+            if !app.vim.status_msg.is_empty() {
+                v.text("vmsg", app.vim.status_msg, txt)
+            }
+        }
+        if app.keymap.pending is .Some(pk) {
+            let pst = v.style(ui.Style { radius: 4.0, bg: .Some(t.hover), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("chord", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: pst }) { mut v =>
+                chrome_caption(mut v, "t", "${key_stroke_format(pk)} …", t.accent)
+            }
+        }
+        if !app.status.is_empty() {
+            let msg = chrome_text_style(mut v, t.editor_foreground, UI_SMALL_PT, FACE_UI)
+            v.text("msg", app.status, msg)
+        } else if app.active_buf() is .Some(bi) {
+            // File path breadcrumb on the left of status bar (Winc style).
+            if !app.bufs[bi].path.is_empty() {
+                v.text("crumb", app.rel_path(app.bufs[bi].path), txt)
+            }
+        }
+        v.space()
+        if app.active_editor() is .Some((vi, bi)) {
+            let b = app.bufs[bi]
+            let e = app.views[vi]
+            if b.doc.read_only {
+                v.row("ro", ib) { mut v =>
+                    v.on_click(Msg.Run(.ToggleReadOnly))
+                    v.text("t", tr(app.locale, "read_only"), v.style(ui.Style { color: .Some(t.warning), font: ui.Font.sized(UI_SMALL_PT, FACE_UI_MEDIUM) }))
+                }
+            }
+            let caret = e.caret()
+            let line = b.doc.line_of(caret)
+            let col = editor_col_of(b.doc, caret, app.settings.tab_size)
+            let nsel = e.sels.len()
+            let p = e.primary()
+            let sel_chars = if p.is_empty() { 0u64 } else { p.to() - p.from() }
+            let pos = if nsel > 1 { "${nsel} carets" } else if sel_chars > 0 { "Ln ${line + 1}, Col ${col + 1} (${sel_chars} selected)" } else { "Ln ${line + 1}, Col ${col + 1}" }
+            v.row("pos", ib) { mut v =>
+                v.on_click(Msg.Run(.GotoLine))
+                v.text("t", pos, txt)
+            }
+            v.row("indent", ib) { mut v =>
+                v.on_click(Msg.StatusIndentMenu { x: app.win_w - 320.0, y: app.win_h - 140.0 })
+                v.text("t", if app.settings.insert_spaces { "${tr(app.locale, "spaces")}: ${app.settings.tab_size}" } else { "${tr(app.locale, "tabs")}: ${app.settings.tab_size}" }, txt)
+            }
+            v.row("eol", ib) { mut v =>
+                v.on_click(Msg.StatusEolMenu { x: app.win_w - 220.0, y: app.win_h - 140.0 })
+                v.text("t", doc_eol_label(b.doc.eol), txt)
+            }
+            v.row("enc", ib) { mut v => v.text("t", doc_encoding_label(b.doc.encoding), txt) }
+            v.row("lang", ib) { mut v =>
+                v.on_click(Msg.StatusLangMenu { x: app.win_w - 180.0, y: app.win_h - 320.0 })
+                file_icon(mut v, "i", b.name, false, false, t.dark, 12.0, t.text_muted)
+                v.text("t", app.langs.spec(b.lang).name, txt)
+            }
+            if b.lsp is .Some(li) {
+                if li < app.lsps.len() {
+                    let s = app.lsps[li]
+                    let (dot, label): (ui.Color, str) = if !s.alive { (t.error, "${s.program} stopped") } else if s.ready { (t.git_added, s.program.clone()) } else { (t.warning, "${s.program} starting") }
+                    v.row("lsp", ib) { mut v =>
+                        v.on_click(Msg.Run(.ShowOutput))
+                        let ds = v.style(ui.Style { corners: .Circle, bg: .Some(dot) })
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: ds })
+                        v.text("t", label, txt)
+                    }
+                }
+            }
+        }
+        updates_status_item(app, mut v)
+        v.row("theme", ib) { mut v =>
+            v.on_click(Msg.Run(if t.dark { .ThemeLight } else { .ThemeDark }))
+            icon(mut v, "i", if t.dark { Icon.Sun } else { Icon.Moon }, 13.0, t.text_muted)
+        }
+        chrome_tip(app, mut v, "st_theme", if t.dark { "Switch to the light theme" } else { "Switch to the dark theme" })
+        v.row("panel", ib) { mut v =>
+            v.on_click(Msg.Run(.TogglePanel))
+            icon(mut v, "i", Icon.PanelBottom, 13.0, if app.panel_open { t.editor_foreground } else { t.text_muted })
+        }
+        chrome_tip(app, mut v, "st_panel", app_command_tip(.TogglePanel))
+        v.row("sidebar", ib) { mut v =>
+            v.on_click(Msg.Run(.ToggleSidebar))
+            icon(mut v, "i", Icon.SidebarLeft, 13.0, if app.side_open { t.editor_foreground } else { t.text_muted })
+        }
+        chrome_tip(app, mut v, "st_side", app_command_tip(.ToggleSidebar))
+    }
+}
+
+// ---- explorer ---------------------------------------------------------------------------------
+
+/// Git decorations for the explorer: absolute path -> `(letter, color)` for changed files, plus
+/// every folder that contains a change.
+priv struct ViewGitMarks {
+    priv files: Map<str, (str, ui.Color)> = Map.new()
+    priv dirs: Set<str> = Set.new()
+}
+
+priv fn view_git_marks(app: App) -> ViewGitMarks {
+    let out = ViewGitMarks {}
+    if !app.settings.git_enabled || !app.git.loaded || app.git.repos.len() == 0 { return out }
+    let t = app.theme
+    let repo = app.git.repos.get_cloned(app.git.repo_ix) ?? app.root.clone()
+    let n = std.num.min(app.git.status.entries.len(), 5000)
+    for i in 0..n {
+        let f = app.git.status.entries[i]
+        let (letter, color): (str, ui.Color) = if f.conflicted { ("!", t.git_conflict) } else if f.untracked { ("U", t.git_untracked) } else if f.index_state == GitChange.Added || f.worktree_state == GitChange.Added { ("A", t.git_added) } else if f.index_state == GitChange.Deleted || f.worktree_state == GitChange.Deleted { ("D", t.git_deleted) } else if f.index_state == GitChange.Renamed { ("R", t.git_modified) } else { ("M", t.git_modified) }
+        let abs = std.path.join(repo, f.path)
+        let p = abs.clone()
+        out.files.insert(move abs, (letter, color))
+        loop (d: str = std.path.parent(p) ?? "") {
+            if d.is_empty() || d.len() < app.root.len() || out.dirs.contains(d) { break }
+            let _ = out.dirs.insert(d.clone())
+            continue(std.path.parent(d) ?? "")
+        }
+    }
+    out
+}
+
+priv fn draw_explorer(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let tools: [(str, Icon, Command); 4] = [("newf", Icon.NewFile, .NewFile), ("newd", Icon.NewFolder, .NewFolder), ("collapse", Icon.CollapseAll, .CollapseExplorer), ("reveal", Icon.Locate, .RevealInExplorer)]
+    draw_side_header(app, mut v, "", tools)
+    // Inline tree filter box (Winc Explorer filter).
+    v.row("tflt", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(10.0, 2.0), align: .Center }) { mut v =>
+        chrome_field_sized(mut v, "q", "Filter files...", app.explorer_filter, t, .Fill, 24.0, app.ui_small_size(), { move q => Msg.ExplorerFilter(q) })
+    }
+    let all_rows = app.tree.visible_rows()
+    let flt = std.text.lower(app.explorer_filter.trim())
+    let rows: Vec<ProjectRow> = if flt.is_empty() {
+        move all_rows
+    } else {
+        let out: Vec<ProjectRow> = []
+        for r in all_rows {
+            if std.text.lower(r.name).contains(flt) { out.push(r.clone()) }
+        }
+        out
+    }
+    let active_path = if app.active_editor() is .Some((_, bi)) { app.bufs[bi].path.clone() } else { "" }
+    let marks = view_git_marks(app)
+    let row_styles = chrome_rows(mut v, t, 0.0)
+    let ui_pt = app.ui_font_size()
+    let sm_pt = app.ui_small_size()
+    let lbl = chrome_text_style(mut v, t.editor_foreground, ui_pt, FACE_UI)
+    let lbl_dim = chrome_text_style(mut v, t.text_dim, ui_pt, FACE_UI)
+    let lbl_dir_mod = chrome_text_style(mut v, ui.Color.over_srgb(t.editor_foreground, t.git_modified, 0.55), ui_pt, FACE_UI)
+    let lbl_mod = chrome_text_style(mut v, t.git_modified, ui_pt, FACE_UI)
+    let lbl_add = chrome_text_style(mut v, t.git_added, ui_pt, FACE_UI)
+    let lbl_del = chrome_text_style(mut v, t.git_deleted, ui_pt, FACE_UI)
+    let lbl_unt = chrome_text_style(mut v, t.git_untracked, ui_pt, FACE_UI)
+    let lbl_cfl = chrome_text_style(mut v, t.git_conflict, ui_pt, FACE_UI)
+    let dir_dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(t.git_modified.with_alpha(0.8)) })
+    // Virtualized row window (review P12): paint only the visible viewport slice.
+    let view_rows = std.num.max(((app.win_h - 140.0) / CHROME_ROW_H).to_u64() + 6, 30)
+    let first_row = std.num.min((app.tree_scroll / CHROME_ROW_H).to_u64(), if rows.len() > 0 { rows.len() - 1 } else { 0u64 })
+    let end_row = std.num.min(first_row + view_rows, rows.len())
+    v.col("tree", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+        for i in first_row..end_row {
+            let r = rows[i]
+            let ix = r.id.index()
+            let node = app.tree.nodes[ix]
+            let current = !node.is_dir && node.path == active_path
+            let selected = app.tree_sel == .Some(ix)
+            let st = if selected { row_styles.selected } else if current { row_styles.current } else { row_styles.plain }
+            v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, align: .Center, style: st }) { mut v =>
+                if r.is_dir { v.on_click(Msg.TreeToggle(ix)) } else { v.on_click(Msg.OpenPath(node.path.clone())) }
+                v.spacer("ind", .Fixed { pt: 6.0 + r.depth.to_f32() * VIEW_TREE_INDENT }, .Fixed { pt: 1.0 })
+                v.row("chev", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                    if r.is_dir { icon(mut v, "c", if r.expanded { Icon.ChevronDown } else { Icon.ChevronRight }, 11.0, t.text_dim) }
+                }
+                v.spacer("g1", .Fixed { pt: 3.0 }, .Fixed { pt: 1.0 })
+                file_icon(mut v, "fi", r.name, r.is_dir, r.expanded, t.dark, 15.0, t.text_muted)
+                v.spacer("g2", .Fixed { pt: 7.0 }, .Fixed { pt: 1.0 })
+                let mark: Option<(str, ui.Color)> = if r.is_dir { .None } else { marks.files.lookup(node.path) }
+                if r.ignored {
+                    v.text("n", r.name, lbl_dim)
+                } else if mark is .Some(mk) {
+                    let mst = match mk.0 {
+                        "A" => lbl_add
+                        "D" => lbl_del
+                        "U" => lbl_unt
+                        "!" => lbl_cfl
+                        _ => lbl_mod
+                    }
+                    v.text("n", r.name, mst)
+                } else if r.is_dir && marks.dirs.contains(node.path) {
+                    v.text("n", r.name, lbl_dir_mod)
+                } else {
+                    v.text("n", r.name, lbl)
+                }
+                v.space()
+                if mark is .Some(mk) {
+                    chrome_label(mut v, "g", mk.0, mk.1, sm_pt, FACE_UI_MEDIUM)
+                    v.spacer("g3", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                } else if r.is_dir && marks.dirs.contains(node.path) {
+                    v.rect("gd", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dir_dot_st })
+                    v.spacer("g3", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                match e.kind {
+                    .Down { button: .Right, .. } => .Send(Msg.Wb(.MenuOpen { target: .Tree(ix), x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                    _ => .Pass,
+                }
+            }
+        }
+        if end_row < rows.len() { chrome_caption(mut v, "more", "${rows.len() - end_row} more entries below (scroll)", t.text_dim) }
+        v.spacer("tail", .Fill, .Fixed { pt: 40.0 })
+        v.on_right_click(Msg.Wb(.MenuOpen { target: .TreeRoot, x: CHROME_GAP + 40.0, y: app.win_h - 160.0 }))
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Key)) { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(Msg.ExplorerWheel(dy))
+            .Key { key, .. } => match key {
+                .Up | .Down | .Left | .Right | .Enter | .Delete | .F { n: 2 } => .Send(Msg.ExplorerKey(key))
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    }
+}
+
+// ---- search -----------------------------------------------------------------------------------
+
+priv fn draw_search_panel(app: App, mut v: ui.View<Msg>) {
+    let tools: [(str, Icon, Command); 1] = [("dlg", Icon.Maximize, .SearchDialog)]
+    draw_side_header(app, mut v, "Search", tools)
+    draw_search_form(app, mut v)
+    draw_search_results(app, mut v)
+}
+
+/// A toggle drawn inside a field row (`Aa`, `ab`, `.*`).
+priv fn draw_field_toggle(app: App, mut v: ui.View<Msg>, key: str, ic: Icon, on: bool, move msg: Msg) {
+    chrome_icon_button_sized(mut v, key, ic, 22.0, app.theme, on, move msg)
+}
+
+/// The search inputs (shared by the sidebar and the dialog).
+pub fn draw_search_form(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let s = app.search
+    v.col("form", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+        v.row("qrow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+            chrome_icon_button_sized(mut v, "exp", if s.expanded { Icon.ChevronDown } else { Icon.ChevronRight }, 22.0, t, false, Msg.SearchToggle(.Expand))
+            chrome_field(mut v, "q", "Search", s.query, t, .Fill, { move q => Msg.SearchText(q) })
+            draw_field_toggle(app, mut v, "case", Icon.CaseSensitive, s.case, Msg.SearchToggle(.Case))
+            draw_field_toggle(app, mut v, "word", Icon.WholeWord, s.word, Msg.SearchToggle(.Word))
+            draw_field_toggle(app, mut v, "re", Icon.Regex, s.regex, Msg.SearchToggle(.Regex))
+        }
+        if s.expanded {
+            v.row("rrow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                v.spacer("ind", .Fixed { pt: 24.0 }, .Fixed { pt: 1.0 })
+                chrome_field(mut v, "r", "Replace", s.replacement, t, .Fill, { move r => Msg.SearchReplaceText(r) })
+                let can = s.result is .Some(res) && res.hits.len() > 0
+                chrome_icon_button_sized(mut v, "all", Icon.ReplaceAll, 22.0, t, false, if can { Msg.SearchReplaceAll } else { Msg.SearchRun })
+            }
+            v.row("irow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                v.spacer("ind", .Fixed { pt: 24.0 }, .Fixed { pt: 1.0 })
+                chrome_field(mut v, "inc", "Files to include", s.include, t, .Fill, { move x => Msg.SearchInclude(x) })
+            }
+            v.row("erow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                v.spacer("ind", .Fixed { pt: 24.0 }, .Fixed { pt: 1.0 })
+                chrome_field(mut v, "exc", "Files to exclude", s.exclude, t, .Fill, { move x => Msg.SearchExclude(x) })
+            }
+        }
+        if !s.error.is_empty() {
+            v.row("err", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                icon(mut v, "i", Icon.Warning, 12.0, t.error)
+                chrome_caption(mut v, "t", s.error, t.error)
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, Msg.SearchRun)
+}
+
+/// Search results as a list or a tree.
+pub fn draw_search_results(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let s = app.search
+    let .Some(res) = s.result else {
+        if s.query.is_empty() { chrome_empty(mut v, "hint", Icon.Search, "Search the project", "Matches follow .gitignore and files.exclude", t) }
+        return
+    }
+    v.row("sum", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        let running = s.job is .Some(_)
+        let summary = if res.hits.is_empty() { if running { "Searching..." } else { "No results" } } else { "${res.hits.len()} results in ${res.files_matched} files${if res.truncated { " (first ${res.hits.len()})" } else { "" }}${if running { "..." } else { "" }}" }
+        chrome_caption(mut v, "t", summary, t.text_dim)
+        v.space()
+        chrome_icon_button_sized(mut v, "mode", if s.as_tree { Icon.List } else { Icon.Tree }, 22.0, t, false, Msg.SearchToggle(.Tree))
+    }
+    let rows = chrome_rows(mut v, t, 8.0)
+    let path_st = chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_UI)
+    let dim_st = chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+    let code_st = chrome_text_style(mut v, t.text_muted, UI_SMALL_PT, FACE_CODE)
+    let hit_st = v.style(ui.Style { color: .Some(t.editor_foreground), bg: .Some(t.find_match), radius: 2.0, font: ui.Font.sized(UI_SMALL_PT, FACE_CODE) })
+    v.scroll("hits", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+        if s.as_tree {
+            let n = std.num.min(s.tree_rows.len(), 2000)
+            for i in 0..n {
+                let r = s.tree_rows[i]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, style: rows.plain }) { mut v =>
+                    if r.hit_ix is .Some(h) { v.on_click(Msg.SearchOpenHit(h)) }
+                    v.spacer("ind", .Fixed { pt: r.depth.to_f32() * VIEW_TREE_INDENT }, .Fixed { pt: 1.0 })
+                    if r.hit_ix is .Some(h) {
+                        draw_hit_preview(res.hits[h], mut v, code_st, hit_st)
+                    } else {
+                        file_icon(mut v, "fi", r.label, r.count > 0 && !r.label.contains("."), true, t.dark, 14.0, t.text_muted)
+                        v.text("l", r.label, path_st)
+                        v.space()
+                        chrome_count(mut v, "c", r.count, t)
+                    }
+                }
+            }
+        } else {
+            let n = std.num.min(res.hits.len(), 1500)
+            let last_path = ""
+            for i in 0..n {
+                let h = res.hits[i]
+                if h.path != last_path {
+                    last_path = h.path.clone()
+                    v.row_ix(1_000_000 + i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        file_icon(mut v, "fi", chrome_base_name(h.rel), false, false, t.dark, 14.0, t.text_muted)
+                        v.text("n", chrome_base_name(h.rel), path_st)
+                        let dir = std.path.parent(h.rel) ?? ""
+                        if !dir.is_empty() && dir != "." { v.text("d", dir, dim_st) }
+                    }
+                }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, style: rows.plain }) { mut v =>
+                    v.on_click(Msg.SearchOpenHit(i))
+                    v.spacer("ind", .Fixed { pt: 22.0 }, .Fixed { pt: 1.0 })
+                    draw_hit_preview(h, mut v, code_st, hit_st)
+                }
+            }
+            if res.hits.len() > n { chrome_caption(mut v, "more", "${res.hits.len() - n} more results", t.text_dim) }
+        }
+    }
+}
+
+/// A result line: text before the match, the match highlighted, then the rest.
+priv fn draw_hit_preview(h: ProjectSearchHit, mut v: ui.View<Msg>, base: ui.StyleId, hit: ui.StyleId) {
+    let p = h.preview
+    let a = std.num.min(h.col_start, p.len())
+    let z = std.num.min(std.num.max(h.col_end, a), p.len())
+    let a2 = p.floor_char_boundary(a)
+    let z2 = p.floor_char_boundary(z)
+    let lead = p[0..a2].trim_start()
+    let lead_short = if lead.len() > 24 { "...${lead[lead.floor_char_boundary(lead.len() - 20)..]}" } else { lead.clone() }
+    v.row("pv", ui.Box { w: .Fill, gap: 0.0, align: .Center }) { mut v =>
+        if !lead_short.is_empty() { v.text("a", lead_short, base) }
+        if z2 > a2 { v.text("m", p[a2..z2].clone(), hit) }
+        if z2 < p.len() { v.text("z", p[z2..].clone(), base) }
+    }
+}
+
+// ---- outline ----------------------------------------------------------------------------------
+
+/// A one-letter tag and color for a symbol kind.
+pub fn symbol_kind_tag(k: SymbolKind) -> str {
+    match k {
+        .Function => "fn"
+        .Method => "me"
+        .Struct => "st"
+        .Class => "cl"
+        .Enum => "en"
+        .Variant => "va"
+        .Trait => "tr"
+        .Interface => "if"
+        .Impl => "im"
+        .TypeAlias => "ty"
+        .Const => "co"
+        .Var => "vr"
+        .Field => "fd"
+        .Module => "md"
+        .Macro => "mc"
+        .Test => "ts"
+        .Heading => "#"
+        .Service => "sv"
+        .Layer => "ly"
+    }
+}
+
+/// The glyph letter and theme color of a symbol kind (outline and go-to-symbol rows).
+pub fn symbol_kind_mark(t: Theme, k: SymbolKind) -> (str, ui.Color) {
+    match k {
+        .Function | .Method | .Test | .Macro => ("f", t.tone(.Function).color)
+        .Struct | .Class | .Enum | .Trait | .Interface | .TypeAlias | .Impl | .Service | .Layer => ("T", t.tone(.Type).color)
+        .Variant | .Const => ("c", t.tone(.Number).color)
+        .Var | .Field => ("v", t.tone(.Property).color)
+        .Module => ("m", t.tone(.Keyword).color)
+        .Heading => ("#", t.accent)
+    }
+}
+
+/// A small rounded glyph for a symbol kind.
+pub fn draw_symbol_mark(mut v: ui.View<Msg>, key: str, t: Theme, k: SymbolKind) {
+    let (g, c) = symbol_kind_mark(t, k)
+    let st = v.style(ui.Style { radius: 4.0, bg: .Some(c.with_alpha(0.16)) })
+    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        chrome_label(mut v, "g", g, c, 11.0, FACE_CODE_BOLD)
+    }
+}
+
+priv fn draw_outline(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let none: [(str, Icon, Command); 0] = []
+    let .Some((vi, bi)) = app.active_editor() else {
+        draw_side_header(app, mut v, "Outline", none)
+        chrome_empty(mut v, "none", Icon.Outline, "No editor is active", "Open a file to see its symbols", t)
+        return
+    }
+    let b = app.bufs[bi]
+    draw_side_header(app, mut v, b.name, none)
+    if b.doc.len() > 4_194_304 {
+        chrome_empty(mut v, "big", Icon.Outline, "Outline is off for files over 4 MiB", "", t)
+        return
+    }
+    let syms = app.outline
+    if syms.is_empty() {
+        chrome_empty(mut v, "empty", Icon.Outline, "No symbols found", "", t)
+        return
+    }
+    let cur_line = b.doc.line_of(app.views[vi].caret())
+    let rows = chrome_rows(mut v, t, 8.0)
+    let lbl = chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_UI)
+    let dim = chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+    v.scroll("syms", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+        let n = std.num.min(syms.len(), 3000)
+        for i in 0..n {
+            let s = syms[i]
+            let next_line = if i + 1 < syms.len() { syms[i + 1].line } else { std.u64.MAX }
+            let active = cur_line >= s.line && cur_line < next_line
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 8.0, align: .Center, style: if active { rows.current } else { rows.plain } }) { mut v =>
+                v.on_click(Msg.OpenAt { path: b.path.clone(), line: s.line, col: s.col })
+                let depth: u64 = if s.detail is .Some(_) && s.kind != SymbolKind.Heading { 1 } else { 0 }
+                if depth > 0 { v.spacer("ind", .Fixed { pt: 14.0 }, .Fixed { pt: 1.0 }) }
+                draw_symbol_mark(mut v, "k", t, s.kind)
+                v.text("n", s.name, lbl)
+                v.space()
+                v.text("l", "${s.line + 1}", dim)
+            }
+        }
+    }
+}
+
+// ---- plugins ----------------------------------------------------------------------------------
+
+priv fn draw_plugins(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let tools: [(str, Icon, Command); 1] = [("reload", Icon.Refresh, .ReloadPlugins)]
+    draw_side_header(app, mut v, "Plugins", tools)
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        if app.plugins.manifests.len() == 0 {
+            chrome_empty(mut v, "none", Icon.Extensions, "No plugins installed", "Add ~/.config/brio/plugins/<name>/plugin.json", t)
+        }
+        let cst = v.style(ui.Style { pad: ui.Insets.all(12.0), radius: 10.0, bg: .Some(t.group_bg) })
+        for i in 0..app.plugins.manifests.len() {
+            let m = app.plugins.manifests[i]
+            let enabled = !app.disabled_plugins.contains(m.name)
+            v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, style: cst }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    chrome_badge(mut v, "b", m.name, 22.0, t)
+                    chrome_label(mut v, "n", m.name, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+                    chrome_caption(mut v, "v", m.version, t.text_dim)
+                    v.space()
+                    chrome_switch(mut v, "en", enabled, t, Msg.PluginToggle(i))
+                }
+                if !m.description.is_empty() { chrome_caption(mut v, "d", m.description, t.text_muted) }
+                chrome_caption(mut v, "c", "${m.commands.len()} commands · ${m.themes.len()} themes · ${m.languages.len()} languages · ${m.language_servers.len()} servers", t.text_dim)
+            }
+        }
+        if app.warnings.len() > 0 {
+            chrome_section(mut v, "wt", "Warnings", t)
+            for i in 0..app.warnings.len() {
+                v.row_ix(1000 + i, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    icon(mut v, "i", Icon.Warning, 12.0, t.warning)
+                    chrome_caption(mut v, "w", app.warnings[i], t.text_muted)
+                }
+            }
+        }
+    }
+}
+
+// ---- find bar ---------------------------------------------------------------------------------
+
+/// The floating find/replace card at the top right of the editor.
+priv fn draw_find_bar(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let f = app.find
+    v.row("findpos", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        let card = v.style(ui.Style { pad: ui.Insets.xy(6.0, 5.0), ..chrome_popup(t, 10.0) })
+        v.col("find", ui.Box { w: .Fixed { pt: 500.0 }, gap: 4.0, style: card }) { mut v =>
+            v.row("frow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                chrome_icon_button_sized(mut v, "exp", if f.replace { Icon.ChevronDown } else { Icon.ChevronRight }, 22.0, t, false, Msg.FindToggle(.Replace))
+                chrome_field(mut v, "q", "Find", f.query, t, .Fill, { move q => Msg.FindText(q) })
+                let count = if !f.error.is_empty() { f.error.clone() } else if f.query.is_empty() { "" } else if f.matches.len() == 0 { "No results" } else { "${f.current + 1} of ${f.matches.len()}" }
+                if !count.is_empty() { chrome_label(mut v, "n", count, if f.error.is_empty() && f.matches.len() > 0 { t.text_dim } else { t.error }, UI_SMALL_PT, FACE_UI) }
+                draw_field_toggle(app, mut v, "case", Icon.CaseSensitive, f.case, Msg.FindToggle(.Case))
+                draw_field_toggle(app, mut v, "word", Icon.WholeWord, f.word, Msg.FindToggle(.Word))
+                draw_field_toggle(app, mut v, "re", Icon.Regex, f.regex, Msg.FindToggle(.Regex))
+                draw_field_toggle(app, mut v, "sel", Icon.Filter, f.in_selection, Msg.FindToggle(.InSelection))
+                chrome_vdivider(mut v, "div", 16.0, t)
+                chrome_icon_button_sized(mut v, "prev", Icon.ArrowUp, 22.0, t, false, Msg.FindNav(-1))
+                chrome_icon_button_sized(mut v, "next", Icon.ArrowDown, 22.0, t, false, Msg.FindNav(1))
+                chrome_icon_button_sized(mut v, "close", Icon.Close, 22.0, t, false, Msg.CloseFind)
+            }
+            if f.replace {
+                v.row("rrow", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                    v.spacer("ind", .Fixed { pt: 24.0 }, .Fixed { pt: 1.0 })
+                    chrome_field(mut v, "r", "Replace", f.replacement, t, .Fill, { move r => Msg.ReplaceText(r) })
+                    chrome_icon_button_sized(mut v, "one", Icon.Replace, 22.0, t, false, Msg.ReplaceOne)
+                    chrome_icon_button_sized(mut v, "all", Icon.ReplaceAll, 22.0, t, false, Msg.ReplaceAll)
+                }
+            }
+        }
+        v.key(.Enter, ui.Mods {}, Msg.FindNav(1))
+        v.key(.Enter, ui.Mods { shift: true }, Msg.FindNav(-1))
+    }
+}
+
+// ---- overlays ---------------------------------------------------------------------------------
+
+/// One picker row.
+priv struct ViewPickRow {
+    priv title: str
+    priv detail: str
+    priv chord: str = ""
+    priv file: bool = false
+    priv symbol: Option<SymbolKind> = .None
+}
+
+priv fn draw_pick_list(app: App, mut v: ui.View<Msg>, placeholder: str, query: str, match_q: str, rows: [ViewPickRow], sel: u64, send: |move str| -> Msg) {
+    let t = app.theme
+    let vp = v.vp()
+    let w = std.num.min(VIEW_PICK_W, vp.w - 48.0)
+    let card = v.style(ui.Style { pad: ui.Insets.all(0.0), ..chrome_popup(t, 10.0) })
+    v.col("pick", ui.Box { w: .Fixed { pt: w }, max_h: std.num.min(480.0, vp.h - 120.0), style: card }) { mut v =>
+        v.on_click(Msg.PaletteText(query.clone()))
+        v.row("qrow", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            icon(mut v, "si", Icon.Search, 15.0, t.text_dim)
+            let fst = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0), bg: .Some(ui.Color.clear()), caret_ink: .Some(t.cursor), font: ui.Font.sized(14.0, FACE_UI) })
+            v.field("q", placeholder, query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: fst }, send)
+            if rows.len() > 0 { chrome_caption(mut v, "n", "${rows.len()}", t.text_dim) }
+        }
+        chrome_divider(mut v, "div", t)
+        let sel_st = v.style(ui.Style { radius: 6.0, bg: .Some(t.selected_inactive), pad: ui.Insets.xy(10.0, 0.0) })
+        let row_st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), pad: ui.Insets.xy(10.0, 0.0) })
+        let title_st = chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_UI)
+        let match_st = chrome_text_style(mut v, t.accent, UI_PT, FACE_UI_MEDIUM)
+        let detail_st = chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+        v.scroll("rows", ui.Box { w: .Fill, h: .Hug, max_h: std.num.min(420.0, vp.h - 180.0), pad: ui.Insets.all(6.0) }) { mut v =>
+            let n = std.num.min(rows.len(), 200)
+            for i in 0..n {
+                let r = rows[i]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: if i == sel { sel_st } else { row_st } }) { mut v =>
+                    v.on_click(Msg.PalettePick(i))
+                    if r.file { file_icon(mut v, "fi", r.title, false, false, t.dark, 15.0, t.text_muted) }
+                    if r.symbol is .Some(k) { draw_symbol_mark(mut v, "sk", t, k) }
+                    draw_matched(mut v, "t", r.title, match_q, title_st, match_st)
+                    if !r.detail.is_empty() { v.text("d", r.detail, detail_st) }
+                    v.space()
+                    chrome_keycap(mut v, "k", r.chord, t)
+                }
+            }
+            if rows.len() == 0 {
+                v.row("none", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    chrome_caption(mut v, "t", if query.is_empty() { "Nothing to show" } else { "No matching results" }, t.text_dim)
+                }
+            }
+        }
+    }
+    v.key(.Up, ui.Mods {}, Msg.PaletteMove(-1))
+    v.key(.Down, ui.Mods {}, Msg.PaletteMove(1))
+    v.key(.Enter, ui.Mods {}, Msg.PalettePick(sel))
+}
+
+/// `text` with the characters fuzzy-matched by `query` in the accent color.
+priv fn draw_matched(mut v: ui.View<Msg>, key: str, text: str, query: str, base: ui.StyleId, hit: ui.StyleId) {
+    let pos = chrome_match_positions(text, query)
+    if pos.is_empty() {
+        v.text(key, text, base)
+        return
+    }
+    v.row(key, ui.Box { w: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        let b: [u8] = text
+        let i: u64 = 0
+        let k: u64 = 0
+        let seg: u64 = 0
+        while i < b.len() {
+            let on = k < pos.len() && pos[k] == i
+            let j = i
+            if on {
+                while j < b.len() && k < pos.len() && pos[k] == j {
+                    j += 1
+                    k += 1
+                }
+            } else {
+                let stop = if k < pos.len() { pos[k] } else { b.len() }
+                j = stop
+            }
+            let a2 = text.floor_char_boundary(i)
+            let z2 = if j >= b.len() { b.len() } else { text.floor_char_boundary(j) }
+            if z2 > a2 { v.text("s${seg}", text[a2..z2].clone(), if on { hit } else { base }) }
+            seg += 1
+            i = if z2 > i { z2 } else { j }
+        }
+    }
+}
+
+/// Rows of the quick-open overlay (matches cached in `App.quick_hits`).
+priv fn quick_open_rows(app: App) -> Vec<ViewPickRow> {
+    let out: Vec<ViewPickRow> = []
+    for h in app.quick_hits {
+        let p = app.files[h.path_ix]
+        let dir = std.path.parent(p) ?? ""
+        out.push(ViewPickRow { title: chrome_base_name(p), detail: if dir == "." { "" } else { dir }, file: true })
+    }
+    out
+}
+
+priv fn draw_overlay(app: App, mut v: ui.View<Msg>) {
+    if app.overlay is .Hidden {
+        if app.search.dialog { draw_search_dialog(app, mut v) }
+        return
+    }
+    match app.overlay {
+        .Completion { items, sel, .. } => {
+            draw_completion(app, items.view_of(), sel, mut v)
+            return
+        }
+        .Hover { text } => {
+            draw_hover(app, text, mut v)
+            return
+        }
+        .ColorPicker { hsv, .. } => {
+            draw_picker_layer(app, mut v) { mut v => draw_color_picker(app, hsv, mut v) }
+            return
+        }
+        _ => ()
+    }
+    draw_picker_layer(app, mut v) { mut v =>
+        match app.overlay {
+            .Palette { query, sel } => {
+                let rows: Vec<ViewPickRow> = []
+                for r in app.palette_hits { rows.push(ViewPickRow { title: r.0.title.clone(), detail: "", chord: r.0.detail.clone() }) }
+                draw_pick_list(app, mut v, "Type a command", query, query, rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .QuickOpen { query, sel } => {
+                let rows = quick_open_rows(app)
+                let g = project_parse_goto(query)
+                draw_pick_list(app, mut v, "Go to file (path:line to jump to a line)", query, g.query, rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .GotoLine { text } => {
+                let lc = if app.active_buf() is .Some(bi) { app.bufs[bi].doc.line_count() } else { 0u64 }
+                let rows: Vec<ViewPickRow> = [ViewPickRow { title: if text.is_empty() { "Type a line number (line:column)" } else { "Go to line ${text}" }, detail: "of ${lc}" }]
+                draw_pick_list(app, mut v, "Line number", text, "", rows.view_of(), 0, { move q => Msg.PaletteText(q) })
+            }
+            .GotoSymbol { query, sel, items } => {
+                let rows: Vec<ViewPickRow> = []
+                for s in items {
+                    if chrome_match(s.name, query) is .Some(_) { rows.push(ViewPickRow { title: s.name.clone(), detail: "line ${s.line + 1}", symbol: .Some(s.kind) }) }
+                }
+                draw_pick_list(app, mut v, "Go to symbol in file", query, query, rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .RunPicker { query, sel } => {
+                let rows: Vec<ViewPickRow> = []
+                for r in run_picker_rows(app, query) { rows.push(ViewPickRow { title: r.0.title.clone(), detail: r.0.detail.clone() }) }
+                rows.push(ViewPickRow { title: "Run current file", detail: "", chord: Command.RunFile.chord() })
+                draw_pick_list(app, mut v, "Select a run configuration", query, query, rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .ThemePicker { query, sel } => {
+                let rows: Vec<ViewPickRow> = []
+                for r in theme_picker_rows(app, query) { rows.push(ViewPickRow { title: r.0.title.clone(), detail: r.0.detail.clone() }) }
+                draw_pick_list(app, mut v, "Select a color theme", query, query, rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .Locations { title, items, sel } => {
+                let rows: Vec<ViewPickRow> = []
+                for it in items { rows.push(ViewPickRow { title: it.label.clone(), detail: "${app.rel_path(it.path)}:${it.line + 1}" }) }
+                draw_pick_list(app, mut v, title, "", "", rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .CodeActions { items, sel } => {
+                let rows: Vec<ViewPickRow> = []
+                for it in items { rows.push(ViewPickRow { title: it.title.clone(), detail: it.kind.clone() }) }
+                draw_pick_list(app, mut v, "Code actions", "", "", rows.view_of(), sel, { move q => Msg.PaletteText(q) })
+            }
+            .Rename { text, .. } => {
+                let rows: Vec<ViewPickRow> = [ViewPickRow { title: "Press Enter to rename every reference", detail: "" }]
+                draw_pick_list(app, mut v, "New name", text, "", rows.view_of(), 0, { move q => Msg.RenameText(q) })
+            }
+            _ => ()
+        }
+    }
+}
+
+/// A modal layer for pickers: a faint scrim that closes on click, the card centered under the top bar.
+priv fn draw_picker_layer(app: App, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let t = app.theme
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, if t.dark { 0.18 } else { 0.04 })) })
+    v.stack("overlay", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: CHROME_GAP + CHROME_TOP_H + 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(Msg.Dismiss)
+            body(mut v)
+        }
+    }
+}
+
+/// Where the caret of the active editor is on screen, from the last code-area rectangle.
+priv fn view_caret_point(app: App) -> (f32, f32, f32) {
+    let lh = app.line_height()
+    let .Some((vi, bi)) = app.active_editor() else { return (app.win_w / 2.0, 120.0, lh) }
+    let e = app.views[vi]
+    let d = app.bufs[bi].doc
+    let caret = e.caret()
+    let line = d.line_of(caret)
+    let col = editor_col_of(d, caret, app.settings.tab_size)
+    let r = e.code_rect
+    let x = r.x + EDITOR_TEXT_PAD + col.to_f32() * app.cell_w - e.scroll_x
+    let row = if line >= e.top_line { (line - e.top_line).to_f32() } else { 0.0 }
+    let y = r.y + row * lh
+    (x, y, lh)
+}
+
+/// The completion list as a card under the caret (above it when there is no room below).
+priv fn draw_completion(app: App, items: [LspCompletionItem], sel: u64, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let vp = v.vp()
+    let (cx, cy, lh) = view_caret_point(app)
+    let n = std.num.min(items.len(), 10)
+    let h = n.to_f32() * 26.0 + 10.0
+    let w: f32 = 380.0
+    let x = std.num.max(8.0, std.num.min(cx - 28.0, vp.w - w - 8.0))
+    let below = cy + lh + 4.0
+    let y = if below + h > vp.h - 30.0 { std.num.max(8.0, cy - h - 4.0) } else { below }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("complete_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: layer }) { mut v =>
+        let card = v.style(ui.Style { pad: ui.Insets.all(5.0), ..chrome_popup(t, 8.0) })
+        let white = ui.Color.srgb(255, 255, 255, 1.0)
+        let row_on = v.style(ui.Style { radius: 6.0, bg: .Some(t.accent_fill), pad: ui.Insets.xy(8.0, 0.0) })
+        let row_off = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), pad: ui.Insets.xy(8.0, 0.0) })
+        let lbl_on = chrome_text_style(mut v, white, UI_PT, FACE_CODE)
+        let lbl_off = chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_CODE)
+        let det_on = chrome_text_style(mut v, white.with_alpha(0.8), UI_SMALL_PT, FACE_UI)
+        let det_off = chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+        let first = if sel >= n { sel + 1 - n } else { 0u64 }
+        v.col("complete", ui.Box { w: .Fixed { pt: w }, style: card }) { mut v =>
+            for i in first..std.num.min(first + n, items.len()) {
+                let it = items[i]
+                let on = i == sel
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center, style: if on { row_on } else { row_off } }) { mut v =>
+                    v.on_click(Msg.PalettePick(i))
+                    draw_symbol_mark(mut v, "k", t, lsp_symbol_kind_of(it.kind))
+                    v.text("l", it.label, if on { lbl_on } else { lbl_off })
+                    v.space()
+                    if !it.detail.is_empty() { v.text("d", it.detail, if on { det_on } else { det_off }) }
+                }
+            }
+        }
+    }
+}
+
+/// The symbol kind closest to an LSP completion item kind (for the row glyph).
+pub fn lsp_symbol_kind_of(kind: u64) -> SymbolKind {
+    match kind {
+        2 | 3 | 4 => .Function
+        5 | 10 => .Field
+        6 | 12 => .Var
+        7 | 8 | 22 | 25 => .Struct
+        9 => .Module
+        13 => .Enum
+        20 | 21 => .Const
+        15 => .Macro
+        _ => .Var
+    }
+}
+
+priv fn draw_hover(app: App, text: str, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let vp = v.vp()
+    let (cx, cy, lh) = view_caret_point(app)
+    let w = std.num.min(560.0, vp.w - 32.0)
+    let x = std.num.max(8.0, std.num.min(cx - 20.0, vp.w - w - 8.0))
+    let max_h = std.num.max(120.0, std.num.min(360.0, vp.h / 2.0))
+    let y = if cy > max_h + 60.0 { std.num.max(8.0, cy - 8.0 - std.num.min(max_h, 24.0 + text.lines().len().to_f32() * 18.0)) } else { cy + lh + 4.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("hover_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: layer }) { mut v =>
+        let card = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..chrome_popup(t, 8.0) })
+        let prose = chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_UI)
+        let code = chrome_text_style(mut v, t.tone(.Type).color, UI_PT, FACE_CODE)
+        v.scroll("hover", ui.Box { w: .Fixed { pt: w }, h: .Hug, max_h, gap: 3.0, style: card }) { mut v =>
+            let lines = text.lines()
+            let n = std.num.min(lines.len(), 160)
+            let in_code = false
+            for i in 0..n {
+                let l = lines[i]
+                if l.starts_with("```") {
+                    in_code = !in_code
+                    continue
+                }
+                if l.trim() == "---" {
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, align: .Center }) { mut v => chrome_divider(mut v, "d", t) }
+                    continue
+                }
+                let st = if in_code || l.starts_with("    ") { code } else { prose }
+                v.row_ix(i, ui.Box { w: .Fill }) { mut v => v.text("t", l, st) }
+            }
+        }
+    }
+}
+
+priv fn draw_search_dialog(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, if t.dark { 0.3 } else { 0.08 })) })
+    v.stack("sdialog_layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: CHROME_GAP + CHROME_TOP_H + 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(Msg.SearchDialogClose)
+            let card = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 }, bg: .Some(t.editor_background), radius: 12.0, border_w: 1.0, border: .Some(t.popup_border), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: t.shadow_alpha, clip_children: true, fade_enter: true })
+            let vp = v.vp()
+            v.col("sdialog", ui.Box { w: .Fixed { pt: std.num.min(780.0, vp.w - 64.0) }, h: .Fixed { pt: std.num.min(580.0, vp.h - 120.0) }, style: card }) { mut v =>
+                v.on_click(Msg.SearchText(app.search.query.clone()))
+                v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                    icon(mut v, "i", Icon.Search, 15.0, t.text_muted)
+                    chrome_label(mut v, "t", "Search in project", t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+                    v.space()
+                    chrome_icon_button(mut v, "close", Icon.Close, t, false, Msg.SearchDialogClose)
+                }
+                draw_search_form(app, mut v)
+                draw_search_results(app, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_color_picker(app: App, hsv: ThemeHsv, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let card = v.style(ui.Style { pad: ui.Insets.all(14.0), ..chrome_popup(t, 10.0) })
+    let color = hsv.to_color()
+    v.col("picker", ui.Box { w: .Fixed { pt: 320.0 }, gap: 10.0, style: card }) { mut v =>
+        v.on_click(Msg.ColorHsv { h: hsv.h, s: hsv.s, v: hsv.v, a: hsv.a })
+        v.row("top", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            let sw = v.style(ui.Style { bg: .Some(color), radius: 8.0, border_w: 1.0, border: .Some(t.popup_border) })
+            v.rect("swatch", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 52.0 }, style: sw })
+            v.col("txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                chrome_label(mut v, "hex", theme_format_hex(color), t.editor_foreground, 15.0, FACE_CODE)
+                chrome_caption(mut v, "rgb", theme_format_rgb(color), t.text_dim)
+                chrome_caption(mut v, "hsl", theme_format_hsl(color), t.text_dim)
+            }
+        }
+        draw_color_slider(app, mut v, "hue", "H", hsv.h / 360.0, 0, hsv)
+        draw_color_slider(app, mut v, "sat", "S", hsv.s, 1, hsv)
+        draw_color_slider(app, mut v, "val", "V", hsv.v, 2, hsv)
+        draw_color_slider(app, mut v, "alpha", "A", hsv.a, 3, hsv)
+        v.row("btns", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            chrome_button_kind(mut v, "cancel", "Cancel", t, .Normal, Msg.Dismiss)
+            chrome_button_kind(mut v, "apply", "Apply", t, .Primary, Msg.ColorApply)
+        }
+    }
+    v.key(.Enter, ui.Mods {}, Msg.ColorApply)
+}
+
+/// One HSV/alpha slider: a gradient track that sets the channel on press and while dragging.
+priv fn draw_color_slider(app: App, mut v: ui.View<Msg>, key: str, label: str, frac: f32, channel: u64, hsv: ThemeHsv) {
+    let t = app.theme
+    let track_w: f32 = 256.0
+    v.row(key, ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        chrome_label(mut v, "l", label, t.text_muted, UI_SMALL_PT, FACE_CODE)
+        let track_st = v.style(ui.Style { bg: .Some(t.hover), radius: 7.0, clip_children: true })
+        v.stack("track", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: 14.0 }, style: track_st }) { mut v =>
+            let steps: u64 = 32
+            let sw = track_w / steps.to_f32()
+            for k in 0..steps {
+                let f = (k.to_f32() + 0.5) / steps.to_f32()
+                let c = match channel {
+                    0 => ThemeHsv { h: f * 360.0, s: 1.0, v: 1.0, a: 1.0 }.to_color()
+                    1 => ThemeHsv { s: f, a: 1.0, ..hsv }.to_color()
+                    2 => ThemeHsv { v: f, a: 1.0, ..hsv }.to_color()
+                    _ => ThemeHsv { a: f, ..hsv }.to_color()
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(k.to_f32() * sw, 0.0, sw + 0.5, 14.0), fill: c })
+            }
+            let x = std.num.clamp(frac * track_w, 6.0, track_w - 6.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 6.0, 1.0, 12.0, 12.0), fill: ui.Color.srgb(255, 255, 255, 1.0), radius: 6.0, border_w: 1.5, border_color: ui.Color.srgb(0, 0, 0, 0.35) })
+        }
+        v.on_drag { e =>
+            let f = std.num.clamp(e.x / track_w, 0.0, 1.0)
+            match e.kind {
+                .Start | .Move => .Some(match channel {
+                    0 => Msg.ColorHsv { h: f * 360.0, s: hsv.s, v: hsv.v, a: hsv.a }
+                    1 => Msg.ColorHsv { h: hsv.h, s: f, v: hsv.v, a: hsv.a }
+                    2 => Msg.ColorHsv { h: hsv.h, s: hsv.s, v: f, a: hsv.a }
+                    _ => Msg.ColorHsv { h: hsv.h, s: hsv.s, v: hsv.v, a: f }
+                })
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Tooltip text for a command button: its palette title without the category, and its chord.
+pub fn app_command_tip(c: Command) -> str {
+    let title = c.title()
+    let short = if (try title.find(": ")).ok() is .Some(i) { title[i + 2..].clone() } else { title }
+    let chord = c.chord()
+    if chord.is_empty() { short } else { "${short} (${chord})" }
+}

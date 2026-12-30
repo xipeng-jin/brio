@@ -1,0 +1,418 @@
+/// Entry point: `brio [--screenshot OUT.png] [--size WxH] [--exec Cmd,Cmd] [PATH]`.
+/// Opens PATH (a folder becomes the project; a file opens inside its folder) in a native window,
+/// driving `ui.app.Runner` and draining the app's host requests (clipboard, image uploads, IME
+/// caret, font metrics) between turns. `--screenshot` renders headlessly to a PNG and exits.
+namespace brio
+
+pub const BRIO_VERSION: str = "brio 0.2.0"
+/// The version number alone (`BRIO_VERSION` without the program name).
+pub const BRIO_VERSION_NUMBER: str = "0.2.0"
+
+/// UI font candidates, best first (the first that fontconfig has wins).
+priv const BRIO_UI_FONTS: [str; 7] = ["Inter", "Inter Variable", "Geist", "Noto Sans", "Cantarell", "DejaVu Sans", "sans-serif"]
+/// Code font candidates with their italic PostScript names (`""` when the family has none).
+priv const BRIO_CODE_FONTS: [(str, str); 10] = [
+    ("JetBrains Mono", "JetBrainsMono-Italic"), ("Geist Mono", ""), ("Cascadia Code", "CascadiaCode-Italic"),
+    ("Fira Code", ""), ("Source Code Pro", "SourceCodePro-It"), ("Adwaita Mono", "Adwaita-Mono-Italic"),
+    ("Noto Sans Mono", ""), ("DejaVu Sans Mono", "DejaVuSansMono-Oblique"), ("Liberation Mono", "LiberationMono-Italic"),
+    ("monospace", ""),
+]
+/// Italic PostScript names for UI font families.
+priv const BRIO_UI_ITALICS: [(str, str); 4] = [("Inter", "Inter-Italic"), ("Noto Sans", "NotoSans-Italic"), ("DejaVu Sans", "DejaVuSans-Oblique"), ("Geist", "Geist-Italic")]
+
+/// Parsed command line.
+priv struct BrioArgs {
+    priv paths: Vec<str> = []
+    priv diff_pair: Option<(str, str)> = .None
+    priv read_stdin: bool = false
+    priv screenshot: str = ""
+    priv width: f32 = 1400.0
+    priv height: f32 = 900.0
+    priv exec: Vec<str> = []
+    priv help: bool = false
+    priv version: bool = false
+    priv error: str = ""
+}
+
+priv fn brio_parse_args(args: [str]) -> BrioArgs {
+    let out = BrioArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            out.help = true
+        } else if a == "-V" || a == "--version" {
+            out.version = true
+        } else if a == "-" {
+            out.read_stdin = true
+        } else if (a == "-a" || a == "--add") && i + 1 < args.len() {
+            out.paths.push(args[i + 1].clone())
+            i += 1
+        } else if (a == "-d" || a == "--diff") && i + 2 < args.len() {
+            out.diff_pair = .Some((args[i + 1].clone(), args[i + 2].clone()))
+            i += 2
+        } else if a == "--screenshot" && i + 1 < args.len() {
+            out.screenshot = args[i + 1].clone()
+            i += 1
+        } else if a == "--exec" && i + 1 < args.len() {
+            for c in args[i + 1].split(",") { out.exec.push(c.trim()) }
+            i += 1
+        } else if a == "--size" && i + 1 < args.len() {
+            let parts = args[i + 1].split("x")
+            if parts.len() == 2 {
+                out.width = (std.num.parse_u64(parts[0]) ?? 1400).to_f32()
+                out.height = (std.num.parse_u64(parts[1]) ?? 900).to_f32()
+            }
+            i += 1
+        } else if a.starts_with("-") {
+            out.error = "unknown option ${a}"
+        } else {
+            out.paths.push(a.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv const BRIO_HELP: str = """
+    usage: brio [options] [PATH[:LINE[:COL]]...]
+
+    Opens PATH (a folder, or files inside their folder) in the brio editor.
+
+    options:
+      -a, --add PATH         add folder or file to workspace
+      -d, --diff LEFT RIGHT  open two files side by side
+      -                      read stdin into an untitled buffer
+      --screenshot OUT.png   render one frame headlessly to a PNG and exit
+      --size WxH             window size in points (default 1400x900)
+      --exec A,B             run commands after opening (e.g. ShowGit,ToggleTerminal)
+      -V, --version          print the version
+      -h, --help             print this help
+    """
+
+/// Splits trailing `:LINE` or `:LINE:COL` off `arg` (`0` when absent).
+priv fn brio_split_line_col(arg: str) -> (str, u64, u64) {
+    let .Some(c2) = std.bytes.rfind_byte(std.bytes.of_str(arg).view_of(), ':') else { return (arg.clone(), 0, 0) }
+    let tail2 = arg[c2 + 1..].clone()
+    let n2 = std.num.parse_u64(tail2) ?? 0
+    if n2 == 0 { return (arg.clone(), 0, 0) }
+    let head2 = arg[..c2].clone()
+    if std.bytes.rfind_byte(std.bytes.of_str(head2).view_of(), ':') is .Some(c1) {
+        let n1 = std.num.parse_u64(head2[c1 + 1..].clone()) ?? 0
+        if n1 > 0 { return (head2[..c1].clone(), n1, n2) }
+    }
+    (head2, n2, 0)
+}
+
+/// The `Command` whose variant name is `name`.
+priv fn brio_command_named(name: str) -> Option<Command> {
+    for s in COMMANDS {
+        if std.text.show(s.cmd) == name || std.text.show(s.cmd) == "Command.${name}" { return .Some(s.cmd) }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost } {
+        std.sys.Process.ignore_sigpipe()
+        let parsed = brio_parse_args(std.os.args().view_of())
+        if parsed.help {
+            std.sys.Stdio.write_out(std.bytes.of_str(BRIO_HELP).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if parsed.version {
+            std.sys.Stdio.write_out(std.bytes.of_str("${BRIO_VERSION}\n").view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if !parsed.error.is_empty() {
+            std.sys.Stdio.eprintln("brio: ${parsed.error}")
+            return 2
+        }
+        // Resolve primary path (or `.` when none given).
+        let first_arg = if parsed.paths.len() > 0 { parsed.paths[0].clone() } else if parsed.diff_pair is .Some((l, _)) { l.clone() } else { "." }
+        let (path, at_line, at_col) = brio_split_line_col(first_arg)
+        let abs = std.path.resolve(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("brio: no such file or directory: ${first_arg}")
+                return 2
+            }
+        }
+        let is_dir = (std.sys.Fs.stat(abs) catch { std.sys.IoError { .. } => std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).kind is .Dir
+        let root = if is_dir { abs.clone() } else { std.path.parent(abs) ?? abs.clone() }
+        let app = App.open(root)
+        app.win_w = parsed.width
+        app.win_h = parsed.height
+        if parsed.read_stdin {
+            let stdin_bytes = std.sys.Stdio.read_all_bytes(16_777_216) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+            let stdin_text = std.text.from_utf8_lossy(stdin_bytes.view_of())
+            let lang = lang_detect_from_paste(app.langs, stdin_text)
+            let id = app.fresh_id()
+            app.bufs.push(Buffer { id, doc: Doc.from_str(stdin_text), path: "", name: "stdin", lang })
+            app_add_editor_tab(mut app, app.bufs.len() - 1)
+        } else if parsed.diff_pair is .Some((left_p, right_p)) {
+            if (try std.path.resolve(left_p)).ok() is .Some(lp) { let _ = app_open_path(mut app, lp) }
+            let cmds0 = ui.Cmds.new<Msg>()
+            app_run_command(mut app, .SplitRight, mut cmds0)
+            if (try std.path.resolve(right_p)).ok() is .Some(rp) { let _ = app_open_path(mut app, rp) }
+        } else if !is_dir {
+            if at_line > 0 { app_open_at(mut app, abs, at_line - 1, if at_col > 0 { at_col - 1 } else { 0 }) } else { let _ = app_open_path(mut app, abs) }
+            for k in 1..parsed.paths.len() {
+                let (p2, l2, c2) = brio_split_line_col(parsed.paths[k])
+                if (try std.path.resolve(p2)).ok() is .Some(a2) {
+                    if l2 > 0 { app_open_at(mut app, a2, l2 - 1, if c2 > 0 { c2 - 1 } else { 0 }) } else { let _ = app_open_path(mut app, a2) }
+                }
+            }
+        } else if parsed.screenshot.is_empty() {
+            brio_restore_session(mut app)
+            if app.settings.hot_exit { brio_restore_hot_exit(mut app) }
+        }
+        state_push_recent(mut app.state, root)
+        if parsed.screenshot.is_empty() { updates_startup(mut app) }
+        let host = BrioHost.new()
+        let rc = brio_run(mut app, mut host, parsed)
+        if parsed.screenshot.is_empty() {
+            if app.settings.hot_exit { brio_save_hot_exit(app) }
+            if !app.quitting { wb_store_session(mut app) }
+            app.state.last_version = BRIO_VERSION_NUMBER.clone()
+            state_save(app.state) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("brio: cannot save state: ${kind}") }
+        }
+        host.close()
+        rc
+    }
+}
+
+priv fn brio_run(mut app: App, mut host: BrioHost, parsed: BrioArgs) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, pty.PtySys, std.os.Libc } {
+    for name in parsed.exec {
+        if brio_command_named(name) is .Some(c) {
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut app, Msg.Run(c), mut cmds)
+        } else {
+            app.log("--exec: unknown command ${name}")
+        }
+    }
+    if !parsed.screenshot.is_empty() { return brio_screenshot(mut app, mut host, parsed.screenshot, parsed.width, parsed.height) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let w = parsed.width
+    let h = parsed.height
+    let started = false
+    while r.next(mut app, { s, mut sh =>
+        let title = brio_window_title(s)
+        sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: 640.0, h: 420.0 }), close: .Ask }
+            theme: if s.theme.dark { .Dark } else { .Light }
+            capacity: 32768
+        })
+        sh.on_close(Msg.Wb(.RequestQuit))
+        sh.on_quit(Msg.Wb(.RequestQuit))
+        sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
+        let animating = git_ui_animating(s)
+        let busy = animating || term_ui_busy(s) || preview_ui_busy(s) || s.lsp_ops.len() > 0 || wb_busy(s) || app_lsp_pending(s) || s.search.job is .Some(_)
+        sh.every("tick", std.time.millis(if animating { 16 } else if busy { 30 } else { 500 }), Msg.Tick)
+    }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => on(mut s, move m, mut c) }) {
+        if !started {
+            started = true
+            r.with_window(ui.app.MAIN) { mut sh =>
+                brio_fonts(app, mut sh)
+                brio_measure(mut app, sh)
+            }
+        }
+        brio_host_flush(mut r, mut app)
+        let msgs = brio_host_step(mut app, mut host)
+        for m in move msgs {
+            let _ = r.send(mut app, ui.app.MAIN, move m, { mut s, move m2, mut c => on(mut s, move m2, mut c) })
+        }
+    }
+    0
+}
+
+/// `file - project - brio`, with a dot for unsaved changes.
+priv fn brio_window_title(s: App) -> str {
+    let project = chrome_base_name(s.root)
+    let dirty = s.bufs.any { b => b.doc.is_dirty() }
+    let mark = if dirty { "\u{25CF} " } else { "" }
+    if s.active_buf() is .Some(bi) { "${mark}${s.bufs[bi].name} - ${project} - brio" } else { "${mark}${project} - brio" }
+}
+
+/// Reopens the files of the last session in this project.
+priv fn brio_restore_session(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(s) = app.state.session(app.root) else { return }
+    for f in s.files {
+        if std.sys.Fs.exists(f.path) ?? false { app_open_at(mut app, f.path, f.line, 0) }
+    }
+    if !s.active.is_empty() && (std.sys.Fs.exists(s.active) ?? false) { let _ = app_open_path(mut app, s.active) }
+}
+
+/// Saves dirty and untitled buffers as hot-exit backups under `<config_dir>/backups/`.
+priv fn brio_save_hot_exit(app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = settings_config_dir() else { return }
+    let dir = std.path.join(cfg, "backups")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return }
+    let idx: u64 = 0
+    for b in app.bufs {
+        if !b.doc.is_dirty() || b.doc.len() > 8_388_608 { continue }
+        let entry = HotExitEntry {
+            path: b.path.clone(), title: b.name.clone(), line: 0, col: 0,
+            eol: doc_eol_label(b.doc.eol), content: b.doc.to_text(),
+        }
+        let encoded = hot_exit_encode(entry)
+        std.sys.write_text(std.path.join(dir, "buf_${idx}.bak"), encoded) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("brio: hot-exit backup failed: ${kind}") }
+        idx += 1
+    }
+}
+
+/// Restores any saved hot-exit backups and removes consumed backup files.
+priv fn brio_restore_hot_exit(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = settings_config_dir() else { return }
+    let dir = std.path.join(cfg, "backups")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for de in entries {
+        if !de.name.ends_with(".bak") { continue }
+        let p = std.path.join(dir, de.name)
+        if (try std.sys.Fs.read_text(p)).ok() is .Some(raw) {
+            if hot_exit_decode(raw) is .Some(entry) {
+                let id = app.fresh_id()
+                let lang = if entry.path.is_empty() { lang_detect_from_paste(app.langs, entry.content) } else { app.langs.detect(entry.path, "") }
+                let doc = Doc.from_str(entry.content)
+                doc.saved_rev = std.u64.MAX
+                app.bufs.push(Buffer { id, doc, path: entry.path, name: entry.title, lang })
+                app_add_editor_tab(mut app, app.bufs.len() - 1)
+            }
+        }
+        std.sys.Fs.remove(p) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("brio: hot-exit cleanup failed: ${kind}") }
+    }
+}
+
+/// Runs queued process operations and collects the resulting messages.
+priv fn brio_host_step(mut app: App, mut host: BrioHost) -> Vec<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let out: Vec<Msg> = []
+    let ops = std.mem.take(mut app.lsp_ops)
+    if ops.len() > 0 { out.append_move(host.apply_lsp(move ops)) }
+    let tops = term_ui_take_ops(mut app)
+    if tops.len() > 0 { out.append_move(host.terms.apply(move tops)) }
+    let jops = std.mem.take(mut app.job_ops)
+    for op in move jops {
+        match move op {
+            .Spec(s) => { for d in move host.start_jobs([s]) { out.push(Msg.JobDone(d)) } }
+            .Command { id, kind, cmd, stdin } => { if move host.start_command(id, kind, cmd, stdin, 0) is .Some(d) { out.push(Msg.JobDone(d)) } }
+            .Cancel(id) => { if move host.cancel_job(id) is .Some(d) { out.push(Msg.JobDone(d)) } }
+        }
+    }
+    for d in move host.poll_jobs() { out.push(Msg.JobDone(d)) }
+    out.append_move(host.poll_lsp())
+    out.append_move(host.terms.poll())
+    out
+}
+
+/// Registers the UI and code faces (`FACE_UI*`, `FACE_CODE*`): the configured families first,
+/// then the built-in candidate lists. The code face always ends at fontconfig's `monospace`, so
+/// the editor grid never falls back to a proportional face.
+priv fn brio_fonts(app: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    let ui_family = ""
+    if !app.settings.ui_font_family.is_empty() && sh.font(FACE_UI, app.settings.ui_font_family, 0) { ui_family = app.settings.ui_font_family.clone() }
+    if ui_family.is_empty() {
+        for f in BRIO_UI_FONTS {
+            if sh.font(FACE_UI, f, 0) {
+                ui_family = f.clone()
+                break
+            }
+        }
+    }
+    let _ = sh.font(FACE_UI_MEDIUM, ui_family, 1)
+    let _ = sh.font(FACE_UI_SEMIBOLD, ui_family, 2)
+    let _ = sh.font(FACE_UI_BOLD, ui_family, 3)
+    let ui_italic = for p in BRIO_UI_ITALICS { if p.0 == ui_family { break p.1.clone() } } else { "" }
+    if ui_italic.is_empty() || !sh.font(FACE_UI_ITALIC, ui_italic, 0) { let _ = sh.font(FACE_UI_ITALIC, ui_family, 0) }
+    let code_family = ""
+    let code_italic = ""
+    if !app.settings.editor_font_family.is_empty() && sh.font(FACE_CODE, app.settings.editor_font_family, 0) { code_family = app.settings.editor_font_family.clone() }
+    if code_family.is_empty() {
+        for f in BRIO_CODE_FONTS {
+            if sh.font(FACE_CODE, f.0, 0) {
+                code_family = f.0.clone()
+                code_italic = f.1.clone()
+                break
+            }
+        }
+    }
+    let _ = sh.font(FACE_CODE_BOLD, code_family, 3)
+    if code_italic.is_empty() || !sh.font(FACE_CODE_ITALIC, code_italic, 0) { let _ = sh.font(FACE_CODE_ITALIC, code_family, 0) }
+}
+
+/// Measures the monospace advance at the current editor font size.
+priv fn brio_measure(mut app: App, sh: ui.Window) needs { ui.WindowHost } {
+    let sample = "0123456789abcdefghij0123456789abcdefghij"
+    let w = sh.measure_text(sample, app.font_size(), FACE_CODE, "")
+    if w > 1.0 { app.cell_w = w / 40.0 } else { app.cell_w = app.font_size() * 0.6 }
+    app.cell_w_for = app.font_size()
+}
+
+/// Drains window-bound requests queued by `on`.
+priv fn brio_host_flush(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let paste: Option<str> = .None
+    r.with_window(ui.app.MAIN) { mut sh =>
+        if std.mem.take(mut app.host.clipboard_write) is .Some(t) { let _ = sh.clipboard_write(t) }
+        if app.host.paste_request {
+            app.host.paste_request = false
+            paste = sh.clipboard_read()
+        }
+        brio_upload_images(mut app, mut sh)
+        if app.host.ime_rect is .Some(rect) {
+            if sh.has_cap(ui.CAP_IME) { let _ = sh.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)) }
+        }
+        if app.cell_w_for != app.font_size() { brio_measure(mut app, sh) }
+        preview_ui_measure(mut app, sh)
+    }
+    if move paste is .Some(t) {
+        let _ = r.send(mut app, ui.app.MAIN, Msg.Paste(t), { mut s, move m, mut c => on(mut s, move m, mut c) })
+    }
+}
+
+priv fn brio_upload_images(mut app: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    for id in std.mem.take(mut app.host.releases) { sh.release_image(id) }
+    for i in 0..app.images.len() {
+        if !app.images[i].uploaded {
+            let e = app.images[i]
+            let id = sh.upload_image(e.rgba.view_of(), e.width, e.height)
+            app.images[i].id = id
+            app.images[i].uploaded = true
+            app.images[i].rgba = []
+        }
+    }
+}
+
+/// Renders the current state headlessly into `path` (PNG).
+priv fn brio_screenshot(mut app: App, mut host: BrioHost, path: str, w: f32, h: f32) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, pty.PtySys, std.os.Libc } {
+    let sh = ui.Window.open(w, h, "brio", if app.theme.dark { .Dark } else { .Light }, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("brio: cannot open a headless surface")
+        return 2
+    }
+    brio_fonts(app, mut sh)
+    brio_measure(mut app, sh)
+    // Let terminals and previews produce output first.
+    for _ in 0..40u64 {
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, Msg.Tick, mut cmds)
+        preview_ui_measure(mut app, sh)
+        let msgs = brio_host_step(mut app, mut host)
+        for m in move msgs {
+            let c2 = ui.Cmds.new<Msg>()
+            on(mut app, move m, mut c2)
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    brio_upload_images(mut app, mut sh)
+    let scene = ui.Scene.open<Msg>(32768, w, h)
+    for _ in 0..4u64 {
+        let kind = scene.step_host_with(app, mut sh, draw)
+        let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+        scene.invalidate()
+    }
+    let ok = sh.screenshot(path)
+    sh.close()
+    if ok { 0 } else {
+        std.sys.Stdio.eprintln("brio: screenshot failed")
+        1
+    }
+}

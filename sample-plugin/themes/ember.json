@@ -1,0 +1,23 @@
+{
+  "name": "Ember",
+  "type": "dark",
+  "colors": {
+    "editor.background": "#1b1512",
+    "editor.foreground": "#e8d8c8",
+    "editor.lineHighlightBackground": "#2a201b",
+    "editor.selectionBackground": "#5a3a2a",
+    "editorCursor.foreground": "#ff9a3c",
+    "sideBar.background": "#15100e",
+    "statusBar.background": "#ff7a1a",
+    "statusBar.foreground": "#1b1512",
+    "focusBorder": "#ff9a3c"
+  },
+  "tokenColors": {
+    "keyword": "#ff7a5c",
+    "string": "#c6d67a",
+    "comment": { "foreground": "#7d6a5e", "fontStyle": "italic" },
+    "number": "#f2b45a",
+    "function": "#ffcf73",
+    "type": "#8fc9c0"
+  }
+}

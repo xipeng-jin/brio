@@ -1,0 +1,312 @@
+namespace brio
+
+/// A fake server: answers `initialize` (UTF-16), asks for configuration, publishes a diagnostic,
+/// logs, answers ids 2 (hover) and 3 (definition into the file named by `$2`), then records
+/// everything the client wrote into `$1` until its stdin closes.
+priv const LSP_FAKE_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","hoverProvider":true,"renameProvider":false}}}'
+send '{"jsonrpc":"2.0","id":"c1","method":"workspace/configuration","params":{"items":[{"section":"x"}]}}'
+send '{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///w/a.rs","diagnostics":[{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":5}},"severity":2,"message":"w"}]}}'
+send '{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"hello"}}'
+send '{"jsonrpc":"2.0","id":2,"result":{"contents":{"kind":"markdown","value":"**doc**"}}}'
+send "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"uri\":\"$2\",\"range\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":4}}}]}"
+cat > "$1"
+"#
+
+test "client talks to a utf-16 server converting columns both ways" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-lsp")?
+        defer std.test.TempDir.close_quiet(move td)
+        let log: str = std.path.join(td.path(), "sent.log")
+        let target: str = std.path.join(td.path(), "lib.rs")
+        std.sys.write_text(target, "x\n日本語x\n")?
+        let target_uri: str = lsp_path_to_uri(target)
+        let c: LspClient = LspClient.start("sh", ["-c", LSP_FAKE_SERVER, "sh", log.clone(), target_uri.clone()], td.path())?
+        assert c.state() == LspState.Starting
+        c.did_open("file:///w/a.rs", "rust", 1, "aé😀b = 1\n")
+        let hover_id: u64 = c.hover("file:///w/a.rs", 0, 7)
+        let def_id: u64 = c.definition("file:///w/a.rs", 0, 0)
+        let ready: bool = false
+        let diag: Option<LspDiagnostic> = .None
+        let hover: str = ""
+        let locations: Vec<LspLocation> = []
+        let logged: str = ""
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                match move ev {
+                    .Ready => ready = true,
+                    .Diagnostics { uri, items } => if uri == "file:///w/a.rs" { diag = items.get_cloned(0) },
+                    .Hover { id, text } => if id == hover_id { hover = text },
+                    .Locations { id, items } => if id == def_id { locations = items },
+                    .Log { message, .. } => logged = message,
+                    _ => {},
+                }
+            }
+            if ready && diag.is_some() && !hover.is_empty() && !locations.is_empty() && !logged.is_empty() { break }
+        }
+        let caps_hover: bool = c.supports("hoverProvider")
+        let caps_rename: bool = c.supports("renameProvider")
+        let enc: LspEncoding = c.encoding()
+        c.shutdown()
+        let sent: str = std.sys.Fs.read_text(log)?
+        assert ready
+        assert enc == LspEncoding.Utf16
+        assert caps_hover && !caps_rename
+        let d: LspDiagnostic = diag ?? LspDiagnostic { range: LspRange { start: LspPos { line: 9, col: 9 }, end: LspPos { line: 9, col: 9 } }, severity: 0, message: "", source: "", code: "", raw: "" }
+        assert d.range == LspRange { start: LspPos { line: 0, col: 7 }, end: LspPos { line: 0, col: 8 } }
+        assert d.severity == 2
+        assert hover == "**doc**"
+        assert locations == [LspLocation { uri: target_uri, range: LspRange { start: LspPos { line: 1, col: 9 }, end: LspPos { line: 1, col: 10 } } }]
+        assert logged == "hello"
+        let initialized: u64 = sent.find("\"method\":\"initialized\"") ?? std.u64.MAX
+        let opened: u64 = sent.find("\"method\":\"textDocument/didOpen\"") ?? 0
+        assert initialized < opened
+        assert sent.contains("\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.rs\"},\"position\":{\"line\":0,\"character\":4}}")
+        assert sent.contains("{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"result\":[null]}")
+        assert sent.contains("\"method\":\"shutdown\"}")
+        assert sent.contains("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    }
+}
+
+test "client reports a crashed server with its stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let c: LspClient = LspClient.start("sh", ["-c", "echo 'fatal: no workspace' >&2; exit 3"], "")?
+        let stderr: Option<str> = .None
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                if ev is .Exited { stderr: text } { stderr = .Some(text) }
+            }
+            if stderr.is_some() { break }
+        }
+        let state: LspState = c.state()
+        let id: u64 = c.hover("file:///x", 0, 0)
+        c.shutdown()
+        assert (stderr ?? "").contains("fatal: no workspace")
+        assert state == LspState.Stopped
+        assert id > 1
+    }
+}
+
+test "client start fails for a missing program" {
+    provide { std.sys.SystemProcess } {
+        let failed: bool = try {
+            let c: LspClient = LspClient.start("brio-no-such-language-server", [], "")?
+            c.shutdown()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed
+    }
+}
+
+/// Optional: `BRIO_LSP_SMOKE=1 blood test -k smoke ...` runs `clangd` on a scratch C file.
+test "smoke clangd answers hover and diagnostics when enabled" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.sys.Env.var("BRIO_LSP_SMOKE") != .Some("1") { return }
+        if std.sys.which("clangd", .BinaryOnly).is_none() { return }
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-clangd")?
+        defer std.test.TempDir.close_quiet(move td)
+        let file: str = std.path.join(td.path(), "main.c")
+        let text: str = "int answer(void) { return 42; }\nint main(void) { /* é */ return answer() + undefined_name; }\n"
+        std.sys.write_text(file, text)?
+        let uri: str = lsp_path_to_uri(file)
+        let c: LspClient = LspClient.start("clangd", [], td.path())?
+        c.did_open(uri, "c", 1, text)
+        let hover_id: u64 = c.hover(uri, 1, 35)
+        let got_diag: bool = false
+        let hover: str = ""
+        for _ in 0..200 {
+            for ev in move c.poll_within(50_000_000) {
+                match move ev {
+                    .Diagnostics { items, .. } => if !items.is_empty() { got_diag = true },
+                    .Hover { id, text } => if id == hover_id { hover = text },
+                    _ => {},
+                }
+            }
+            if got_diag && !hover.is_empty() { break }
+        }
+        c.shutdown()
+        assert got_diag
+        assert hover.contains("answer")
+    }
+}
+
+/// Answers `initialize` (UTF-8), asks to apply an edit outside the project (`e1`) and one inside
+/// it with edits out of order (`e2`, file `$2`), answers request 2 (a rename) with an edit to
+/// `/etc/hosts`, then records what the client wrote into `$1`.
+priv const LSP_EDIT_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}'
+send '{"jsonrpc":"2.0","id":"e1","method":"workspace/applyEdit","params":{"edit":{"changes":{"file:///etc/passwd":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"x"}]}}}}'
+send "{\"jsonrpc\":\"2.0\",\"id\":\"e2\",\"method\":\"workspace/applyEdit\",\"params\":{\"label\":\"fix\",\"edit\":{\"changes\":{\"$2\":[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":1}},\"newText\":\"b\"},{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"a\"}]}}}}"
+send '{"jsonrpc":"2.0","id":2,"result":{"changes":{"file:///etc/hosts":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"evil"}]}}}'
+cat > "$1"
+"#
+
+test "workspace edits outside the project are refused and inside ones arrive sorted" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-lsp-edit")?
+        defer std.test.TempDir.close_quiet(move td)
+        let log: str = std.path.join(td.path(), "sent.log")
+        let inside: str = std.path.join(td.path(), "lib.rs")
+        std.sys.write_text(inside, "x\ny\nz\n")?
+        let inside_uri: str = lsp_path_to_uri(inside)
+        let c: LspClient = LspClient.start("sh", ["-c", LSP_EDIT_SERVER, "sh", log.clone(), inside_uri.clone()], td.path())?
+        let rename_id: u64 = c.rename(inside_uri, 0, 0, "q")
+        let applied: Option<LspWorkspaceEdit> = .None
+        let refused_log: bool = false
+        let rename_error: str = ""
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                match move ev {
+                    .ApplyEdit { edit, .. } => applied = .Some(edit),
+                    .Log { level, message } => if level == 2 && message.contains("/etc/passwd") { refused_log = true },
+                    .Error { id, message } => if id == rename_id { rename_error = message },
+                    .Edit { .. } => rename_error = "accepted",
+                    _ => {},
+                }
+            }
+            if applied.is_some() && refused_log && !rename_error.is_empty() { break }
+        }
+        c.shutdown()
+        let sent: str = std.sys.Fs.read_text(log)?
+        assert refused_log
+        assert rename_error.starts_with("rename refused: /etc/hosts")
+        let we: LspWorkspaceEdit = applied ?? LspWorkspaceEdit { changes: [] }
+        assert we.changes.len() == 1
+        assert we.changes[0].uri == inside_uri
+        assert we.changes[0].edits.len() == 2
+        assert we.changes[0].edits[0].new_text == "a"
+        assert we.changes[0].edits[1].new_text == "b"
+        assert sent.contains("\"id\":\"e1\",\"result\":{\"applied\":false")
+        assert sent.contains("\"id\":\"e2\",\"result\":{\"applied\":true}")
+    }
+}
+
+test "an edit through a symlink leaving the project is refused" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-lsp-link")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(td.path(), "proj")
+        let outside: str = std.path.join(td.path(), "outside")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(outside, "secret.txt"), "s\n")?
+        std.sys.Fs.symlink(outside, std.path.join(proj, "link"))?
+        let target_uri: str = lsp_path_to_uri(std.path.join(proj, "link/secret.txt"))
+        let c: LspClient = LspClient.start("sh", ["-c", LSP_LINK_SERVER, "sh", target_uri.clone()], proj)?
+        let id: u64 = c.rename(target_uri, 0, 0, "q")
+        let verdict: str = ""
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                match move ev {
+                    .Error { id: got, message } => if got == id { verdict = message },
+                    .Edit { .. } => verdict = "accepted",
+                    _ => {},
+                }
+            }
+            if !verdict.is_empty() { break }
+        }
+        c.shutdown()
+        assert verdict.contains("outside the project")
+    }
+}
+
+/// Answers `initialize` (UTF-8), then answers request 2 with an empty edit to the file `$1`.
+priv const LSP_LINK_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}'
+send "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"changes\":{\"$1\":[]}}}"
+cat > /dev/null
+"#
+
+/// Answers `initialize` only after a pause (so requests queue up first), then records input.
+priv const LSP_SLOW_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+sleep 0.3
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}'
+cat > "$1"
+"#
+
+/// Answers `initialize` (UTF-8), then never reads its input.
+priv const LSP_DEAF_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}'
+sleep 30
+"#
+
+test "changes queued before initialize coalesce and a cancelled queued request is never sent" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-lsp-queue")?
+        defer std.test.TempDir.close_quiet(move td)
+        let log: str = std.path.join(td.path(), "sent.log")
+        let c: LspClient = LspClient.start("sh", ["-c", LSP_SLOW_SERVER, "sh", log.clone()], td.path())?
+        c.did_change("file:///w/never-opened.rs", 1, "ignored")
+        c.did_open("file:///w/a.rs", "rust", 5, "v5")
+        c.did_change("file:///w/a.rs", 6, "v6")
+        c.did_change("file:///w/a.rs", 7, "v7")
+        let hover: u64 = c.hover("file:///w/a.rs", 0, 0)
+        c.cancel(hover)
+        // An undo can lower the caller's counter; the version sent still grows.
+        c.did_change("file:///w/a.rs", 3, "v-after-undo")
+        let ready: bool = false
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                if ev is .Ready { ready = true }
+            }
+            if ready { break }
+        }
+        c.did_change("file:///w/a.rs", 2, "v-ready")
+        let version: Option<i64> = c.doc_version("file:///w/a.rs")
+        let pending: u64 = c.pending_count()
+        let _ = c.poll_within(50_000_000)
+        c.shutdown()
+        let sent: str = std.sys.Fs.read_text(log)?
+        assert ready
+        assert version == .Some(9)
+        assert pending == 0
+        assert !sent.contains("never-opened")
+        assert !sent.contains("textDocument/hover")
+        assert !sent.contains("$/cancelRequest")
+        assert !sent.contains("\"v6\"") && !sent.contains("\"v7\"")
+        assert sent.contains("\"version\":8},\"contentChanges\":[{\"text\":\"v-after-undo\"}]")
+        assert sent.contains("\"version\":9},\"contentChanges\":[{\"text\":\"v-ready\"}]")
+        assert sent.split("textDocument/didChange").len() == 3
+    }
+}
+
+test "a server that stops reading its input is reported as exited instead of growing memory" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let c: LspClient = LspClient.start("sh", ["-c", LSP_DEAF_SERVER], "")?
+        let ready: bool = false
+        for _ in 0..100 {
+            for ev in move c.poll_within(50_000_000) {
+                if ev is .Ready { ready = true }
+            }
+            if ready { break }
+        }
+        let big: str = ""
+        for _ in 0..65536 { big.push("0123456789abcdef") }
+        c.did_open("file:///w/big.txt", "plaintext", 1, big)
+        for v in 2..40u64 { c.did_change("file:///w/big.txt", v, big) }
+        let exited: str = ""
+        for ev in move c.poll() {
+            if ev is .Exited { stderr } { exited = stderr }
+        }
+        let unsent: u64 = c.unsent()
+        let state: LspState = c.state()
+        c.shutdown()
+        assert ready
+        assert exited.contains("stopped reading")
+        assert unsent == 0
+        assert state == LspState.Stopped
+    }
+}

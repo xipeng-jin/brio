@@ -1,0 +1,288 @@
+namespace brio
+
+priv fn lang_test_id(t: LangTable, id: LangId) -> str { t.spec(id).id.clone() }
+
+test "plain text is id zero and unknown files detect as plain text" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, LangId.plain()) == "plaintext"
+    assert lang_test_id(t, t.detect("notes/unknown.qqq", "hello")) == "plaintext"
+    assert lang_test_id(t, t.detect("", "")) == "plaintext"
+}
+
+test "extensions pick Blood, Rust, Go and friends case-insensitively" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("compiler/own/check.blood", "")) == "blood"
+    assert lang_test_id(t, t.detect("src/main.rs", "")) == "rust"
+    assert lang_test_id(t, t.detect("/home/u/x/server.go", "")) == "go"
+    assert lang_test_id(t, t.detect("a/B.GO", "")) == "go"
+    assert lang_test_id(t, t.detect("web/app.tsx", "")) == "typescriptreact"
+    assert lang_test_id(t, t.detect("web/types.d.ts", "")) == "typescript"
+    assert lang_test_id(t, t.detect("README.md", "")) == "markdown"
+    assert lang_test_id(t, t.detect("lib/x.hpp", "")) == "cpp"
+    assert lang_test_id(t, t.detect("C:\\src\\x.py", "")) == "python"
+}
+
+test "exact file names win over extensions" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("proj/Makefile", "")) == "makefile"
+    assert lang_test_id(t, t.detect("proj/Dockerfile", "")) == "dockerfile"
+    assert lang_test_id(t, t.detect("proj/Dockerfile.prod", "")) == "dockerfile"
+    assert lang_test_id(t, t.detect("proj/go.mod", "")) == "go.mod"
+    assert lang_test_id(t, t.detect("/home/u/.bashrc", "")) == "shellscript"
+}
+
+test "a dot-free file name with a suffix never beats a real extension" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("app/config.toml", "")) == "toml"
+    assert lang_test_id(t, t.detect("app/config.yaml", "")) == "yaml"
+    assert lang_test_id(t, t.detect("app/config.json", "")) == "json"
+    assert lang_test_id(t, t.detect(".git/config", "")) == "ini"
+    assert lang_test_id(t, t.detect("LICENSE.md", "")) == "markdown"
+    assert lang_test_id(t, t.detect("proj/Makefile.am", "")) == "makefile"
+}
+
+test "common markup, data and config files are recognized" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("tsconfig.json", "")) == "jsonc"
+    assert lang_test_id(t, t.detect(".vscode/settings.json", "")) == "jsonc"
+    assert lang_test_id(t, t.detect("logs/events.jsonl", "")) == "json"
+    assert lang_test_id(t, t.detect("repo/.gitignore", "")) == "ignore"
+    assert lang_test_id(t, t.detect("CMakeLists.txt", "")) == "cmake"
+    assert lang_test_id(t, t.detect("infra/main.tf", "")) == "terraform"
+    assert lang_test_id(t, t.detect("api/v1.proto", "")) == "proto"
+    assert lang_test_id(t, t.detect("schema.graphql", "")) == "graphql"
+    assert lang_test_id(t, t.detect("flake.nix", "")) == "nix"
+    assert lang_test_id(t, t.detect("src/Program.cs", "")) == "csharp"
+    assert lang_test_id(t, t.detect("Cargo.lock", "")) == "toml"
+    assert lang_test_id(t, t.detect("icons/a.svg", "")) == "xml"
+}
+
+test "jsonc highlights comments that plain json would not" {
+    let t = LangTable.builtin()
+    let id = t.detect("tsconfig.json", "")
+    let st = t.start_state(id)
+    let out: Vec<syntax.Span> = []
+    t.highlight_line(id, mut st, "{ \"a\": 1 } // note", mut out)
+    assert out[out.len() - 1].tone == syntax.Tone.Comment
+}
+
+test "blood keywords follow the compiler's token kinds" {
+    let t = LangTable.builtin()
+    let id = t.by_id("blood") ?? LangId.plain()
+    assert t.spec(id).pkg_syntax == "blood"
+    let st = t.start_state(id)
+    let out: Vec<syntax.Span> = []
+    let line = "errdefer with_timeout shareable unsafe String"
+    t.highlight_line(id, mut st, line, mut out)
+    let kw_errdefer: bool = false
+    let kw_timeout: bool = false
+    let kw_shareable: bool = false
+    let kw_unsafe: bool = false
+    let ty_string: bool = false
+    for s in out {
+        let tok = line[s.start..s.end]
+        if tok == "errdefer" && s.tone == syntax.Tone.Keyword { kw_errdefer = true }
+        if tok == "with_timeout" && s.tone == syntax.Tone.Keyword { kw_timeout = true }
+        if tok == "shareable" && s.tone == syntax.Tone.Keyword { kw_shareable = true }
+        if tok == "unsafe" && s.tone == syntax.Tone.Keyword { kw_unsafe = true }
+        if tok == "String" && s.tone == syntax.Tone.Type { ty_string = true }
+    }
+    assert kw_errdefer && kw_timeout && kw_shareable && !kw_unsafe && ty_string
+}
+
+test "a shebang may set environment variables before the interpreter" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("bin/tool", "#!/usr/bin/env PYTHONPATH=. python3")) == "python"
+    assert lang_test_id(t, t.detect("bin/tool", "#!/usr/bin/perl -w")) == "perl"
+}
+
+test "a shebang names the language of an extensionless script" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, t.detect("bin/tool", "#!/usr/bin/env python3")) == "python"
+    assert lang_test_id(t, t.detect("bin/tool", "#!/bin/bash -e")) == "shellscript"
+    assert lang_test_id(t, t.detect("bin/tool", "#!/usr/bin/env -S node --flag")) == "javascript"
+    assert lang_test_id(t, t.detect("bin/tool", "#!/usr/bin/python3.12")) == "python"
+    assert lang_test_id(t, t.detect("page", "<?xml version=\"1.0\"?>")) == "xml"
+}
+
+test "by_id and by_name find languages by id, display name and extension" {
+    let t = LangTable.builtin()
+    let go = t.by_id("go") ?? LangId.plain()
+    assert lang_test_id(t, go) == "go"
+    assert t.by_id("golang") == .None
+    assert (t.by_name("rs") ?? LangId.plain()) == (t.by_id("rust") ?? LangId.plain())
+    assert lang_test_id(t, t.by_name("Rust") ?? LangId.plain()) == "rust"
+    assert lang_test_id(t, t.by_name("ts") ?? LangId.plain()) == "typescript"
+}
+
+test "first-class languages carry their formatter and language server" {
+    let t = LangTable.builtin()
+    let blood = t.spec(t.by_id("blood") ?? LangId.plain())
+    let ok_blood: bool = if blood.language_server is .Some(s) { s.program == "blood" && s.args.len() == 1 && s.args[0] == "lsp" } else { false }
+    assert ok_blood
+    let go = t.spec(t.by_id("go") ?? LangId.plain())
+    let ok_go: bool = if go.formatter is .Some(f) { f.program == "gofmt" } else { false }
+    assert ok_go
+    let py = t.spec(t.by_id("python") ?? LangId.plain())
+    let ok_py: bool = if py.language_server is .Some(s) { s.program == "pyright-langserver" && s.args[0] == "--stdio" } else { false }
+    assert ok_py
+}
+
+test "add_json registers a plugin language and detects its files" {
+    let t = LangTable.builtin()
+    let before = t.len()
+    let json = """
+        {"id":"toyplug","name":"ToyPlug","extensions":["toyplug"],"lineComment":"#","blockComment":["#[","]#"],
+         "strings":["\\""],"keywords":["proc","let","var"],"types":["int"],"builtins":["echo"],
+         "formatter":{"command":"toyfmt","args":[]},"languageServer":{"command":"toylsp","args":["--stdio"]}}
+        """
+    let id = t.add_json(json) ?? LangId.plain()
+    assert t.len() == before + 1
+    assert lang_test_id(t, id) == "toyplug"
+    assert t.detect("src/app.toyplug", "") == id
+    let spec = t.spec(id)
+    assert spec.name == "ToyPlug"
+    assert spec.line_comments.len() == 1
+    assert spec.block_comments.len() == 1
+    let ok_server: bool = if spec.language_server is .Some(s) { s.program == "toylsp" } else { false }
+    assert ok_server
+}
+
+test "add_json with an existing id replaces that language in place" {
+    let t = LangTable.builtin()
+    let go = t.by_id("go") ?? LangId.plain()
+    let before = t.len()
+    let id = t.add_json("{\"id\":\"go\",\"name\":\"Go Custom\",\"extensions\":[\"go\"]}") ?? LangId.plain()
+    assert id == go
+    assert t.len() == before
+    assert t.spec(go).name == "Go Custom"
+}
+
+test "add_json refuses malformed json and a missing id" {
+    let t = LangTable.builtin()
+    let bad_json: bool = try { let _ = t.add_json("{not json")?; false } catch { std.json.Bad { .. } => true, LangError.MissingId => false }
+    assert bad_json
+    let no_id: bool = try { let _ = t.add_json("{\"name\":\"X\"}")?; false } catch { std.json.Bad { .. } => false, LangError.MissingId => true }
+    assert no_id
+}
+
+test "builtin table covers 100+ languages with unique ids" {
+    let t = LangTable.builtin()
+    assert t.len() >= 100
+    let seen: Set<str> = Set.new()
+    for i in 0..t.len() {
+        let id = t.spec(LangId.from_raw(i.to_u32())).id
+        assert !id.is_empty()
+        assert seen.insert(id.clone())
+    }
+}
+
+test "expanded systems, functional, scripting, shader and config languages detect by extension and filename" {
+    let t = LangTable.builtin()
+    // Systems & low-level
+    assert lang_test_id(t, t.detect("src/main.zig", "")) == "zig"
+    assert lang_test_id(t, t.detect("src/main.odin", "")) == "odin"
+    assert lang_test_id(t, t.detect("src/app.nim", "")) == "nim"
+    assert lang_test_id(t, t.detect("src/app.d", "")) == "d"
+    assert lang_test_id(t, t.detect("src/unit.adb", "")) == "ada"
+    assert lang_test_id(t, t.detect("src/prog.pas", "")) == "pascal"
+    assert lang_test_id(t, t.detect("sim/solver.f90", "")) == "fortran"
+    assert lang_test_id(t, t.detect("arch/boot.asm", "")) == "assembly"
+    assert lang_test_id(t, t.detect("arch/start.S", "")) == "assembly"
+    assert lang_test_id(t, t.detect("out/module.ll", "")) == "llvm"
+    assert lang_test_id(t, t.detect("wasm/add.wat", "")) == "wat"
+    assert lang_test_id(t, t.detect("mac/view.mm", "")) == "objective-c"
+    assert lang_test_id(t, t.detect("src/app.v", "")) == "v"
+    assert lang_test_id(t, t.detect("src/app.cr", "")) == "crystal"
+    assert lang_test_id(t, t.detect("src/main.mbt", "")) == "moonbit"
+    // JVM, app, smart contracts
+    assert lang_test_id(t, t.detect("src/App.scala", "")) == "scala"
+    assert lang_test_id(t, t.detect("Jenkinsfile", "")) == "groovy"
+    assert lang_test_id(t, t.detect("build.gradle", "")) == "groovy"
+    assert lang_test_id(t, t.detect("src/win.vala", "")) == "vala"
+    assert lang_test_id(t, t.detect("lib/main.dart", "")) == "dart"
+    assert lang_test_id(t, t.detect("contracts/Token.sol", "")) == "solidity"
+    assert lang_test_id(t, t.detect("scripts/player.gd", "")) == "gdscript"
+    // Functional & logic
+    assert lang_test_id(t, t.detect("lib/server.ex", "")) == "elixir"
+    assert lang_test_id(t, t.detect("src/worker.erl", "")) == "erlang"
+    assert lang_test_id(t, t.detect("src/app.gleam", "")) == "gleam"
+    assert lang_test_id(t, t.detect("src/Main.elm", "")) == "elm"
+    assert lang_test_id(t, t.detect("src/Main.hs", "")) == "haskell"
+    assert lang_test_id(t, t.detect("lib/parser.ml", "")) == "ocaml"
+    assert lang_test_id(t, t.detect("src/Program.fs", "")) == "fsharp"
+    assert lang_test_id(t, t.detect("src/core.clj", "")) == "clojure"
+    assert lang_test_id(t, t.detect("deps.edn", "")) == "clojure"
+    assert lang_test_id(t, t.detect("src/eval.scm", "")) == "scheme"
+    assert lang_test_id(t, t.detect("src/app.rkt", "")) == "scheme"
+    assert lang_test_id(t, t.detect("src/init.lisp", "")) == "common-lisp"
+    assert lang_test_id(t, t.detect("rules/facts.pro", "")) == "prolog"
+    assert lang_test_id(t, t.detect("rules/logic.pl", "")) == "prolog"
+    // Scientific & shells
+    assert lang_test_id(t, t.detect("model.jl", "")) == "julia"
+    assert lang_test_id(t, t.detect("analysis.R", "")) == "r"
+    assert lang_test_id(t, t.detect("filter.m", "")) == "matlab"
+    assert lang_test_id(t, t.detect("parse.awk", "")) == "awk"
+    assert lang_test_id(t, t.detect("config.fish", "")) == "fish"
+    assert lang_test_id(t, t.detect("deploy.ps1", "")) == "powershell"
+    assert lang_test_id(t, t.detect("build.bat", "")) == "batch"
+    assert lang_test_id(t, t.detect("env.nu", "")) == "nushell"
+    // Shaders & web
+    assert lang_test_id(t, t.detect("shaders/main.vert", "")) == "glsl"
+    assert lang_test_id(t, t.detect("shaders/lit.hlsl", "")) == "hlsl"
+    assert lang_test_id(t, t.detect("shaders/quad.wgsl", "")) == "wgsl"
+    assert lang_test_id(t, t.detect("src/App.vue", "")) == "vue"
+    assert lang_test_id(t, t.detect("src/App.svelte", "")) == "svelte"
+    assert lang_test_id(t, t.detect("src/index.astro", "")) == "astro"
+    assert lang_test_id(t, t.detect("styles/a.sass", "")) == "sass"
+    assert lang_test_id(t, t.detect("styles/a.less", "")) == "less"
+    assert lang_test_id(t, t.detect("docs/intro.mdx", "")) == "mdx"
+    // Config, docs & data
+    assert lang_test_id(t, t.detect("config.kdl", "")) == "kdl"
+    assert lang_test_id(t, t.detect("schema.cue", "")) == "cue"
+    assert lang_test_id(t, t.detect("Justfile", "")) == "justfile"
+    assert lang_test_id(t, t.detect("tasks.just", "")) == "justfile"
+    assert lang_test_id(t, t.detect("meson.build", "")) == "meson"
+    assert lang_test_id(t, t.detect("etc/nginx.conf", "")) == "nginx"
+    assert lang_test_id(t, t.detect("Caddyfile", "")) == "caddy"
+    assert lang_test_id(t, t.detect("book/ch1.adoc", "")) == "asciidoc"
+    assert lang_test_id(t, t.detect("docs/index.rst", "")) == "restructuredtext"
+    assert lang_test_id(t, t.detect("paper.typ", "")) == "typst"
+    assert lang_test_id(t, t.detect("flow.mmd", "")) == "mermaid"
+    assert lang_test_id(t, t.detect("api/requests.http", "")) == "http"
+    assert lang_test_id(t, t.detect("api/test.rest", "")) == "http"
+    assert lang_test_id(t, t.detect("prisma/schema.prisma", "")) == "prisma"
+    assert lang_test_id(t, t.detect("idl/api.thrift", "")) == "thrift"
+    assert lang_test_id(t, t.detect("app.properties", "")) == "properties"
+    assert lang_test_id(t, t.detect(".env", "")) == "dotenv"
+    assert lang_test_id(t, t.detect(".env.local", "")) == "dotenv"
+    assert lang_test_id(t, t.detect(".gitattributes", "")) == "gitattributes"
+    assert lang_test_id(t, t.detect("CODEOWNERS", "")) == "codeowners"
+    assert lang_test_id(t, t.detect("var/app.log", "")) == "log"
+    assert lang_test_id(t, t.detect("data/table.csv", "")) == "csv"
+    assert lang_test_id(t, t.detect("data/table.tsv", "")) == "tsv"
+}
+
+test "lang_detect_from_paste identifies pasted code and structured data" {
+    let t = LangTable.builtin()
+    assert lang_test_id(t, lang_detect_from_paste(t, "{\"name\": \"brio\", \"version\": 1}")) == "json"
+    assert lang_test_id(t, lang_detect_from_paste(t, "[1, 2, 3]")) == "json"
+    assert lang_test_id(t, lang_detect_from_paste(t, "<!DOCTYPE html>\n<html><body>Hi</body></html>")) == "html"
+    assert lang_test_id(t, lang_detect_from_paste(t, "<?xml version=\"1.0\"?>\n<root/>")) == "xml"
+    assert lang_test_id(t, lang_detect_from_paste(t, "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b")) == "diff"
+    assert lang_test_id(t, lang_detect_from_paste(t, "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-old\n+new")) == "diff"
+    assert lang_test_id(t, lang_detect_from_paste(t, "#!/bin/bash\nset -e\necho hi")) == "shellscript"
+    assert lang_test_id(t, lang_detect_from_paste(t, "fn main() {\n    println!(\"hello\");\n}")) == "rust"
+    assert lang_test_id(t, lang_detect_from_paste(t, "impl Server {\n    fn start(&self) {}\n}")) == "rust"
+    assert lang_test_id(t, lang_detect_from_paste(t, "namespace brio\n\npub fn run() -> u64 { 1 }")) == "blood"
+    assert lang_test_id(t, lang_detect_from_paste(t, "def greet(name):\n    return name")) == "python"
+    assert lang_test_id(t, lang_detect_from_paste(t, "import os\nimport sys\n")) == "python"
+    assert lang_test_id(t, lang_detect_from_paste(t, "package main\n\nimport \"fmt\"\n\nfunc main() {}")) == "go"
+    assert lang_test_id(t, lang_detect_from_paste(t, "SELECT id, name FROM users WHERE active = 1;")) == "sql"
+    assert lang_test_id(t, lang_detect_from_paste(t, "# Notes\n\n```rust\nfn main() {}\n```")) == "markdown"
+    assert lang_test_id(t, lang_detect_from_paste(t, "GET https://api.example.com/v1/items HTTP/1.1\nAccept: application/json")) == "http"
+    assert lang_test_id(t, lang_detect_from_paste(t, "[package]\nname = \"brio\"\nversion = \"0.1.0\"")) == "toml"
+    assert lang_test_id(t, lang_detect_from_paste(t, "name: brio\nversion: 0.1.0\n")) == "yaml"
+    assert lang_test_id(t, lang_detect_from_paste(t, "Just a plain sentence with no code.")) == "plaintext"
+    assert lang_test_id(t, lang_detect_from_paste(t, "   \n\t  ")) == "plaintext"
+}

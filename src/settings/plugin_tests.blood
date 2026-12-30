@@ -1,0 +1,132 @@
+namespace brio
+
+priv fn plugin_sample_manifest() -> str {
+    """
+    {
+      // a JSONC comment
+      "name": "nimkit",
+      "version": "1.2.0",
+      "description": "Nim support",
+      "commands": [
+        {"id": "nimkit.hello", "title": "Say Hello", "run": "echo hello $${file}", "key": "ctrl+alt+h", "output": "terminal"},
+        {"id": "nimkit.fmt", "run": "nimpretty $${file}"},
+      ],
+      "themes": ["themes/x.json"],
+      "languages": [{"id": "nim", "extensions": [".nim"], "comment": {"line": "#"}}],
+      "languageServers": [{"language": "nim", "command": "nimlangserver", "args": []}],
+      "formatters": [{"language": "nim", "command": "nimpretty", "args": ["$${file}"], "stdin": false}]
+    }
+    """
+}
+
+test "a manifest parses commands, themes, raw languages and tools" {
+    let m = plugin_parse_manifest(plugin_sample_manifest(), "/home/u/.config/brio/plugins/nimkit")?
+    assert m.name == "nimkit" && m.version == "1.2.0" && m.description == "Nim support"
+    assert m.commands.len() == 2
+    assert m.commands[0].title == "Say Hello" && m.commands[0].output == .Terminal
+    assert m.commands[0].key is .Some(k) && k.ctrl && k.alt && !k.shift && k.key == "h"
+    assert m.commands[1].title == "nimkit.fmt" && m.commands[1].output == .Panel && m.commands[1].key is .None
+    assert m.commands[1].plugin == "nimkit"
+    assert m.themes == ["/home/u/.config/brio/plugins/nimkit/themes/x.json"]
+    assert m.languages.len() == 1
+    let lang = std.json.Cursor.new(m.languages[0])
+    assert lang.str_or("id", "")? == "nim"
+    assert m.languages[0].starts_with("{") && m.languages[0].ends_with("}")
+    assert m.language_servers == [PluginTool { language: "nim", command: "nimlangserver" }]
+    assert m.formatters[0].args == [r"${file}"] && !m.formatters[0].stdin
+}
+
+test "invalid manifests fail with a reason" {
+    assert (try plugin_parse_manifest("{}", "/p")) is .Err(e1) && e1.message.contains("name")
+    assert (try plugin_parse_manifest("{\"name\": \"x\", \"commands\": [{\"id\": \"a\"}]}", "/p")) is .Err(e2) && e2.message.contains("run")
+    assert (try plugin_parse_manifest("{\"name\": \"x\", \"commands\": [{\"id\": \"a\", \"run\": \"b\", \"output\": \"popup\"}]}", "/p")) is .Err(e3) && e3.message.contains("popup")
+    assert (try plugin_parse_manifest("{\"name\": \"x\", \"commands\": [{\"id\": \"a\", \"run\": \"b\", \"key\": \"ctrl+a+b\"}]}", "/p")) is .Err(_)
+    assert (try plugin_parse_manifest("{\"name\": ", "/p")) is .Err(e5) && e5.message.len() > 0
+    assert (try plugin_parse_manifest("{\"name\": \"x\", \"languages\": [\"nim\"]}", "/p")) is .Err(_)
+}
+
+test "key chords parse modifiers and named keys" {
+    assert plugin_parse_key("ctrl+alt+h") == .Some(PluginKey { ctrl: true, alt: true, key: "h" })
+    assert plugin_parse_key("Shift+F5") == .Some(PluginKey { shift: true, key: "f5" })
+    assert plugin_parse_key("cmd+=") == .Some(PluginKey { cmd: true, key: "=" })
+    assert plugin_parse_key("ctrl++") == .Some(PluginKey { ctrl: true, key: "+" })
+    assert plugin_parse_key("ctrl+Esc") == .Some(PluginKey { ctrl: true, key: "escape" })
+    assert plugin_parse_key("ctrl") is .None
+    assert plugin_parse_key("ctrl+a+b") is .None
+    assert plugin_parse_key("ctrl+bogus") is .None
+    assert plugin_parse_key("") is .None
+    let k = plugin_parse_key("alt+shift+pageDown") ?? PluginKey { key: "" }
+    assert k.format() == "alt+shift+pagedown"
+}
+
+test "variables expand verbatim or shell-quoted" {
+    let v = PluginVars.for_file("/w/src/my file.nim", 3, 7, "it's", "/w")
+    assert v.file_dir == "/w/src" && v.file_name == "my file.nim" && v.file_stem == "my file"
+    assert plugin_expand_vars(r"${file_stem}:${line}:${column} ${unknown} $$x", v) == r"my file:3:7 ${unknown} $$x"
+    assert plugin_expand_vars(r"${workspaceFolder}/${fileBasenameNoExtension}", v) == "/w/my file"
+    assert plugin_expand_command(r"echo ${file} ${selection} ${workspace}", v) == "echo '/w/src/my file.nim' 'it'\\''s' /w"
+    assert plugin_shell_quote("plain-arg_1.txt") == "plain-arg_1.txt"
+    assert plugin_shell_quote("") == "''"
+}
+
+test "plugin discovery loads folders and later folders replace same-named plugins" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_plugins")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let user = std.path.join(root, "user")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(std.path.join(user, "nimkit"))?
+        std.sys.Fs.make_dir_all(std.path.join(user, "broken"))?
+        std.sys.Fs.make_dir_all(std.path.join(user, "empty"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj, "nimkit2"))?
+        std.sys.write_text(std.path.join(user, "nimkit/plugin.json"), plugin_sample_manifest())?
+        std.sys.write_text(std.path.join(user, "broken/plugin.json"), "{\"name\": 1}")?
+        std.sys.write_text(std.path.join(proj, "nimkit2/plugin.json"), "{\"name\": \"nimkit\", \"version\": \"2.0\"}")?
+        let set = plugin_discover([user, proj, std.path.join(root, "missing")])
+        assert set.manifests.len() == 1
+        assert set.manifests[0].version == "2.0"
+        assert set.errors.len() == 1 && set.errors[0].contains("broken")
+        let dirs = plugin_dirs_with(root, true)
+        assert dirs[dirs.len() - 1] == std.path.join(root, ".brio/plugins")
+        assert !plugin_dirs_with(root, false).contains(std.path.join(root, ".brio/plugins"))
+    }
+}
+
+test "manifest paths must stay inside the plugin folder" {
+    let dir = "/home/u/.config/brio/plugins/p"
+    for bad in ["../../../../etc/passwd", "/etc/passwd", "themes/../../q/x.json", "~/x.json", ""] {
+        let doc = "{\"name\": \"p\", \"themes\": [\"$bad\"]}"
+        assert (try plugin_parse_manifest(doc, dir)) is .Err(e) && e.message.contains("theme")
+    }
+    let ok = plugin_parse_manifest("{\"name\": \"p\", \"themes\": [\"a/./b/../t.json\"]}", dir)?
+    assert ok.themes == ["/home/u/.config/brio/plugins/p/a/t.json"]
+}
+
+test "a tool command written as a path resolves inside the plugin folder" {
+    let dir = "/p/nim"
+    let m = plugin_parse_manifest("{\"name\": \"n\", \"languageServers\": [{\"language\": \"nim\", \"command\": \"bin/nimls\"}], \"formatters\": [{\"language\": \"nim\", \"command\": \"nimpretty\"}]}", dir)?
+    assert m.language_servers[0].command == "/p/nim/bin/nimls"
+    assert m.formatters[0].command == "nimpretty"
+    for bad in ["../bin/x", "/usr/bin/x", "./../x"] {
+        let doc = "{\"name\": \"n\", \"formatters\": [{\"language\": \"nim\", \"command\": \"$bad\"}]}"
+        assert (try plugin_parse_manifest(doc, dir)) is .Err(e) && e.message.contains("command")
+    }
+}
+
+test "plugin discovery refuses a theme symlinked out of the plugin folder" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_plugin_link")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let plugins = std.path.join(root, "plugins")
+        std.sys.Fs.make_dir_all(std.path.join(plugins, "p"))?
+        std.sys.write_text(std.path.join(root, "secret.json"), "{}")?
+        std.sys.Fs.symlink(std.path.join(root, "secret.json"), std.path.join(plugins, "p/theme.json"))?
+        std.sys.write_text(std.path.join(plugins, "p/plugin.json"), "{\"name\": \"p\", \"themes\": [\"theme.json\"]}")?
+        let set = plugin_discover([plugins])
+        assert set.manifests.is_empty()
+        assert set.errors.len() == 1 && set.errors[0].contains("outside the plugin folder")
+    }
+}

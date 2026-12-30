@@ -1,0 +1,380 @@
+namespace brio
+
+/// Highlights `lines` in order from the language's start state.
+priv fn highlight_test_run(t: LangTable, lang: str, lines: [str]) -> Vec<Vec<syntax.Span>> {
+    let id = t.by_id(lang) ?? LangId.plain()
+    let st = t.start_state(id)
+    let all: Vec<Vec<syntax.Span>> = []
+    for line in lines {
+        let out: Vec<syntax.Span> = []
+        t.highlight_line(id, mut st, line, mut out)
+        all.push(out)
+    }
+    all
+}
+
+/// The tone of the single span covering the first occurrence of `needle` in `line`.
+priv fn highlight_test_tone(line: str, spans: Vec<syntax.Span>, needle: str) -> Option<syntax.Tone> {
+    let at = line.find(needle) ?? line.len()
+    if at == line.len() { return .None }
+    let end = at + needle.len()
+    for s in spans {
+        if s.start <= at && end <= s.end { return .Some(s.tone) }
+    }
+    .None
+}
+
+/// Whether `spans` are contiguous, non-empty and cover `line` exactly.
+priv fn check_highlight_covers(line: str, spans: Vec<syntax.Span>) -> bool {
+    let at: u64 = 0
+    for s in spans {
+        if s.start != at || s.end <= s.start { return false }
+        at = s.end
+    }
+    at == line.len()
+}
+
+priv fn check_highlight_tone(line: str, spans: Vec<syntax.Span>, needle: str, tone: syntax.Tone) -> bool {
+    highlight_test_tone(line, spans, needle) == .Some(tone)
+}
+
+test "go keywords, types, builtins, calls and constants get their tones" {
+    let t = LangTable.builtin()
+    let line = "func (s *Server) Handle(w http.ResponseWriter, n int) error { return len(xs) + nil }"
+    let out = highlight_test_run(t, "go", [line.clone()])
+    assert check_highlight_covers(line, out[0])
+    assert check_highlight_tone(line, out[0], "func", .Keyword)
+    assert check_highlight_tone(line, out[0], "Handle", .Function)
+    assert check_highlight_tone(line, out[0], "ResponseWriter", .Type)
+    assert check_highlight_tone(line, out[0], "http", .Variable)
+    assert check_highlight_tone(line, out[0], "Server", .Type)
+    assert check_highlight_tone(line, out[0], "int", .Type)
+    assert check_highlight_tone(line, out[0], "error", .Type)
+    assert check_highlight_tone(line, out[0], "return", .Keyword)
+    assert check_highlight_tone(line, out[0], "len", .Function)
+    assert check_highlight_tone(line, out[0], "nil", .Constant)
+    assert check_highlight_tone(line, out[0], "xs", .Variable)
+}
+
+test "go declarations name their types and functions" {
+    let t = LangTable.builtin()
+    let line = "type Point struct { X int }"
+    let out = highlight_test_run(t, "go", [line.clone()])
+    assert check_highlight_tone(line, out[0], "Point", .Type)
+    assert check_highlight_tone(line, out[0], "struct", .Keyword)
+}
+
+test "go names in type positions are types, other names are not" {
+    let t = LangTable.builtin()
+    let lines = [
+        "func (r *Repo) Get(ctx context.Context, ids ...ID) (*Item, error) {",
+        "\tm := map[string]*Node{}; xs := []Entry{}; p := &Point{X: 1}",
+        "\ty := a*b + f(*ptr) + Count",
+        "\tch := make(chan Event, 1)",
+    ]
+    let out = highlight_test_run(t, "go", lines)
+    assert check_highlight_tone(lines[0], out[0], "Repo", .Type)
+    assert check_highlight_tone(lines[0], out[0], "Get", .Function)
+    assert check_highlight_tone(lines[0], out[0], "Context", .Type)
+    assert check_highlight_tone(lines[0], out[0], "ID", .Type)
+    assert check_highlight_tone(lines[0], out[0], "Item", .Type)
+    assert check_highlight_tone(lines[0], out[0], "ctx", .Variable)
+    assert check_highlight_tone(lines[1], out[1], "Node", .Type)
+    assert check_highlight_tone(lines[1], out[1], "Entry", .Type)
+    assert check_highlight_tone(lines[1], out[1], "Point", .Type)
+    assert check_highlight_tone(lines[2], out[2], "b", .Variable)
+    assert check_highlight_tone(lines[2], out[2], "ptr", .Variable)
+    assert check_highlight_tone(lines[2], out[2], "Count", .Variable)
+    assert check_highlight_tone(lines[3], out[3], "Event", .Type)
+    for i in 0..lines.len() { assert check_highlight_covers(lines[i], out[i]) }
+}
+
+test "rust macros, attributes and byte or c string prefixes get their tones" {
+    let t = LangTable.builtin()
+    let lines = [
+        "#[derive(Debug)] #![allow(dead_code)]",
+        "println!(\"{}\", x); let v = vec![1]; m!{ a } macro_rules! name { }",
+        "let a = b'x'; let s = b\"bytes\"; let c = c\"z\"; let ne = lhs != rhs;",
+    ]
+    let out = highlight_test_run(t, "rust", lines)
+    assert check_highlight_tone(lines[0], out[0], "#[derive", .Keyword)
+    assert check_highlight_tone(lines[0], out[0], "#![allow", .Keyword)
+    assert check_highlight_tone(lines[0], out[0], "Debug", .Type)
+    assert check_highlight_tone(lines[1], out[1], "println!", .Function)
+    assert check_highlight_tone(lines[1], out[1], "vec!", .Function)
+    assert check_highlight_tone(lines[1], out[1], "m!", .Function)
+    assert check_highlight_tone(lines[1], out[1], "macro_rules", .Keyword)
+    assert check_highlight_tone(lines[2], out[2], "b'x'", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "b\"bytes\"", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "c\"z\"", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "lhs", .Variable)
+    for i in 0..lines.len() { assert check_highlight_covers(lines[i], out[i]) }
+}
+
+test "rust nested block comments and raw strings span lines" {
+    let t = LangTable.builtin()
+    let lines = ["/* a /* b */", "still */ let x = r#\"raw", "fn \"# + 1;"]
+    let out = highlight_test_run(t, "rust", lines)
+    assert check_highlight_tone(lines[1], out[1], "still */", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "let", .Keyword)
+    assert check_highlight_tone(lines[2], out[2], "fn \"#", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "1", .Number)
+}
+
+test "blood attributes, effects and literals get their tones" {
+    let t = LangTable.builtin()
+    let line = "@derive(Copy) pub fn Doc.len(d: Doc) -> u64 needs { std.sys.Fs } fails { E } { r\"x\" }"
+    let out = highlight_test_run(t, "blood", [line.clone()])
+    assert check_highlight_tone(line, out[0], "@derive", .Keyword)
+    assert check_highlight_tone(line, out[0], "len", .Function)
+    assert check_highlight_tone(line, out[0], "needs", .Keyword)
+    assert check_highlight_tone(line, out[0], "fails", .Keyword)
+    assert check_highlight_tone(line, out[0], "r\"x\"", .StringLit)
+}
+
+test "go numbers cover hex, underscores, exponents and imaginary literals" {
+    let t = LangTable.builtin()
+    let line = "x := 0x1F + 1_000 + 1.5e-3 + 3i + 0b101 + 0x1p-2 // done"
+    let out = highlight_test_run(t, "go", [line.clone()])
+    assert check_highlight_covers(line, out[0])
+    assert check_highlight_tone(line, out[0], "0x1F", .Number)
+    assert check_highlight_tone(line, out[0], "1_000", .Number)
+    assert check_highlight_tone(line, out[0], "1.5e-3", .Number)
+    assert check_highlight_tone(line, out[0], "3i", .Number)
+    assert check_highlight_tone(line, out[0], "0b101", .Number)
+    assert check_highlight_tone(line, out[0], "0x1p-2", .Number)
+    assert check_highlight_tone(line, out[0], "// done", .Comment)
+}
+
+test "go strings keep escapes and runes stay strings" {
+    let t = LangTable.builtin()
+    let line = "r := 'a'; s := \"q\\\"x\" + y"
+    let out = highlight_test_run(t, "go", [line.clone()])
+    assert check_highlight_tone(line, out[0], "'a'", .StringLit)
+    assert check_highlight_tone(line, out[0], "\"q\\\"x\"", .StringLit)
+    assert check_highlight_tone(line, out[0], "y", .Variable)
+}
+
+test "go block comments span lines and close mid-line" {
+    let t = LangTable.builtin()
+    let lines = ["a := 1 /* start", "middle func", "end */ b := 2"]
+    let out = highlight_test_run(t, "go", lines)
+    assert check_highlight_tone(lines[0], out[0], "/* start", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "middle func", .Comment)
+    assert check_highlight_tone(lines[2], out[2], "end */", .Comment)
+    assert check_highlight_tone(lines[2], out[2], "b", .Variable)
+    assert check_highlight_covers(lines[2], out[2])
+}
+
+test "go raw strings span lines without escapes" {
+    let t = LangTable.builtin()
+    let lines = ["s := `raw \\", "func still raw", "end` + x"]
+    let out = highlight_test_run(t, "go", lines)
+    assert check_highlight_tone(lines[0], out[0], "`raw \\", .StringLit)
+    assert check_highlight_tone(lines[1], out[1], "func still raw", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "end`", .StringLit)
+    assert check_highlight_tone(lines[2], out[2], "x", .Variable)
+}
+
+test "go states converge once a raw string closes" {
+    let t = LangTable.builtin()
+    let go = t.by_id("go") ?? LangId.plain()
+    let start = t.start_state(go)
+    let st = start
+    let out: Vec<syntax.Span> = []
+    t.highlight_line(go, mut st, "s := `open", mut out)
+    assert st != start
+    t.highlight_line(go, mut st, "close`", mut out)
+    assert st == start
+}
+
+test "rust uses pkg syntax including multi-line block comments" {
+    let t = LangTable.builtin()
+    let lines = ["/* a", "b */ fn x() -> u64 { 1 }"]
+    let out = highlight_test_run(t, "rust", lines)
+    assert check_highlight_tone(lines[0], out[0], "/* a", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "fn", .Keyword)
+    assert check_highlight_tone(lines[1], out[1], "u64", .Type)
+    assert check_highlight_covers(lines[1], out[1])
+}
+
+test "blood uses pkg syntax" {
+    let t = LangTable.builtin()
+    let line = "pub fn main() -> u64 { let s = \"hi\" } // note"
+    let out = highlight_test_run(t, "blood", [line.clone()])
+    assert check_highlight_tone(line, out[0], "pub", .Keyword)
+    assert check_highlight_tone(line, out[0], "main", .Function)
+    assert check_highlight_tone(line, out[0], "\"hi\"", .StringLit)
+    assert check_highlight_tone(line, out[0], "// note", .Comment)
+}
+
+test "markdown headings, emphasis, code spans and links" {
+    let t = LangTable.builtin()
+    let lines = ["## Title here", "Some *em* and **strong** with `code` and [link](http://x.y).", "- item", "> quoted"]
+    let out = highlight_test_run(t, "markdown", lines)
+    assert check_highlight_tone(lines[0], out[0], "Title here", .Keyword)
+    assert check_highlight_tone(lines[0], out[0], "##", .Punctuation)
+    assert check_highlight_tone(lines[1], out[1], "*em*", .Parameter)
+    assert check_highlight_tone(lines[1], out[1], "**strong**", .Constant)
+    assert check_highlight_tone(lines[1], out[1], "`code`", .StringLit)
+    assert check_highlight_tone(lines[1], out[1], "[link]", .Function)
+    assert check_highlight_tone(lines[1], out[1], "(http://x.y)", .Info)
+    assert check_highlight_tone(lines[2], out[2], "-", .Operator)
+    assert check_highlight_tone(lines[3], out[3], "quoted", .Comment)
+    for i in 0..lines.len() { assert check_highlight_covers(lines[i], out[i]) }
+}
+
+test "markdown fences highlight their language and close" {
+    let t = LangTable.builtin()
+    let lines = ["```go", "func main() { /* c", "c */ }", "```", "after *x*"]
+    let out = highlight_test_run(t, "markdown", lines)
+    assert check_highlight_tone(lines[0], out[0], "go", .Type)
+    assert check_highlight_tone(lines[1], out[1], "func", .Keyword)
+    assert check_highlight_tone(lines[1], out[1], "main", .Function)
+    assert check_highlight_tone(lines[2], out[2], "c */", .Comment)
+    assert check_highlight_tone(lines[3], out[3], "```", .Punctuation)
+    assert check_highlight_tone(lines[4], out[4], "*x*", .Parameter)
+}
+
+test "markdown fences with a pkg syntax language and with none" {
+    let t = LangTable.builtin()
+    let lines = ["~~~rust", "let x = 1;", "~~~", "```", "plain code", "```"]
+    let out = highlight_test_run(t, "markdown", lines)
+    assert check_highlight_tone(lines[1], out[1], "let", .Keyword)
+    assert check_highlight_tone(lines[4], out[4], "plain code", .StringLit)
+}
+
+test "a plugin language from add_json is highlighted by the rule lexer" {
+    let t = LangTable.builtin()
+    let json = "{\"id\":\"nim\",\"extensions\":[\"nim\"],\"lineComment\":\"#\",\"blockComment\":[\"#[\",\"]#\"],\"strings\":[\"\\\"\"],\"keywords\":[\"proc\"],\"types\":[\"int\"]}"
+    let _ = t.add_json(json) ?? LangId.plain()
+    let lines = ["proc add(a: int): int = a # sum", "#[ doc", "more ]# echo \"s\""]
+    let out = highlight_test_run(t, "nim", lines)
+    assert check_highlight_tone(lines[0], out[0], "proc", .Keyword)
+    assert check_highlight_tone(lines[0], out[0], "add", .Function)
+    assert check_highlight_tone(lines[0], out[0], "int", .Type)
+    assert check_highlight_tone(lines[0], out[0], "# sum", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "#[ doc", .Comment)
+    assert check_highlight_tone(lines[2], out[2], "more ]#", .Comment)
+    assert check_highlight_tone(lines[2], out[2], "\"s\"", .StringLit)
+}
+
+test "html tags, attributes, entities, comments and an embedded script" {
+    let t = LangTable.builtin()
+    let lines = ["<a href=\"/x\" class='c'>T &amp; U</a> <!-- note", "end -->", "<script>", "let x = 1;", "</script><p>"]
+    let out = highlight_test_run(t, "html", lines)
+    assert check_highlight_tone(lines[0], out[0], "a", .Type)
+    assert check_highlight_tone(lines[0], out[0], "href", .Property)
+    assert check_highlight_tone(lines[0], out[0], "\"/x\"", .StringLit)
+    assert check_highlight_tone(lines[0], out[0], "&amp;", .Constant)
+    assert check_highlight_tone(lines[0], out[0], "<!-- note", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "end -->", .Comment)
+    assert check_highlight_tone(lines[3], out[3], "let", .Keyword)
+    assert check_highlight_tone(lines[4], out[4], "script", .Type)
+    assert check_highlight_tone(lines[4], out[4], "p", .Type)
+    for i in 0..lines.len() { assert check_highlight_covers(lines[i], out[i]) }
+}
+
+test "css selectors, properties and values" {
+    let t = LangTable.builtin()
+    let lines = [".btn:hover, #main > a {", "  color: #fff; margin: 0 4px !important;", "}"]
+    let out = highlight_test_run(t, "css", lines)
+    assert check_highlight_tone(lines[0], out[0], ".btn", .Type)
+    assert check_highlight_tone(lines[0], out[0], ":hover", .Function)
+    assert check_highlight_tone(lines[0], out[0], "#main", .Constant)
+    assert check_highlight_tone(lines[1], out[1], "color", .Property)
+    assert check_highlight_tone(lines[1], out[1], "#fff", .Number)
+    assert check_highlight_tone(lines[1], out[1], "4px", .Number)
+    assert check_highlight_tone(lines[1], out[1], "!important", .Keyword)
+}
+
+test "latex commands, environments, math and comments" {
+    let t = LangTable.builtin()
+    let lines = [r"\begin{document} $x^2$ % note", r"$$ a +", r"b $$ \section{Intro}"]
+    let out = highlight_test_run(t, "latex", lines)
+    assert check_highlight_tone(lines[0], out[0], "\\begin", .Keyword)
+    assert check_highlight_tone(lines[0], out[0], "document", .Type)
+    assert check_highlight_tone(lines[0], out[0], r"$x^2$", .Constant)
+    assert check_highlight_tone(lines[0], out[0], "% note", .Comment)
+    assert check_highlight_tone(lines[1], out[1], "a +", .Constant)
+    assert check_highlight_tone(lines[2], out[2], r"b $$", .Constant)
+    assert check_highlight_tone(lines[2], out[2], "\\section", .Keyword)
+}
+
+test "ini sections, keys and comments; makefile targets and variables" {
+    let t = LangTable.builtin()
+    let ini = ["[core]", "editor = vim ; c", "# whole"]
+    let io = highlight_test_run(t, "ini", ini)
+    assert check_highlight_tone(ini[0], io[0], "[core]", .Type)
+    assert check_highlight_tone(ini[1], io[1], "editor", .Property)
+    assert check_highlight_tone(ini[2], io[2], "# whole", .Comment)
+    let mk = ["CC ?= cc", "all: main.o $(OBJS)", "\t$(CC) -o $@ $^ # link"]
+    let mo = highlight_test_run(t, "makefile", mk)
+    assert check_highlight_tone(mk[0], mo[0], "CC", .Property)
+    assert check_highlight_tone(mk[1], mo[1], "all", .Function)
+    assert check_highlight_tone(mk[1], mo[1], "$(OBJS)", .Parameter)
+    assert check_highlight_tone(mk[2], mo[2], "$(CC)", .Parameter)
+    assert check_highlight_tone(mk[2], mo[2], "$@", .Parameter)
+    assert check_highlight_tone(mk[2], mo[2], "# link", .Comment)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn highlight_test_no_alloc(t: LangTable, id: LangId, start: HlState, lines: [str], mut out: Vec<syntax.Span>) -> u64 {
+    let st: HlState = start
+    let total: u64 = 0
+    for line in lines {
+        t.highlight_line(id, mut st, line, mut out)
+        total += out.len()
+    }
+    total
+}
+
+test "rule, markdown and pkg syntax highlighting allocate nothing into a reserved buffer" {
+    let t = LangTable.builtin()
+    let out: Vec<syntax.Span> = Vec.with_capacity(256)
+    let go = t.by_id("go") ?? LangId.plain()
+    let go_lines = ["func (s *S) F(x int) error { /* c */ return fmt.Errorf(\"%d\", 0x1F) }", "s := `raw", "end` // tail"]
+    assert highlight_test_no_alloc(t, go, t.start_state(go), go_lines, mut out) > 0
+    let md = t.by_id("markdown") ?? LangId.plain()
+    let md_lines = ["# Head", "*em* `code` [l](u) <b>", "```go", "func x() {}", "```"]
+    assert highlight_test_no_alloc(t, md, t.start_state(md), md_lines, mut out) > 0
+    let rs = t.by_id("rust") ?? LangId.plain()
+    assert highlight_test_no_alloc(t, rs, t.start_state(rs), ["fn main() { let x = 1; }", "#[cfg(test)] println!(\"{}\", b'x');"], mut out) > 0
+}
+
+test "pathological long lines stay linear and covered" {
+    let t = LangTable.builtin()
+    let md_line: str = ""
+    let go_line: str = ""
+    for _ in 0..20000 {
+        md_line.push("[*_`<")
+        go_line.push("a.")
+    }
+    let out: Vec<syntax.Span> = []
+    let md = t.by_id("markdown") ?? LangId.plain()
+    let st = t.start_state(md)
+    t.highlight_line(md, mut st, md_line, mut out)
+    assert check_highlight_covers(md_line, out)
+    let go = t.by_id("go") ?? LangId.plain()
+    let gs = t.start_state(go)
+    t.highlight_line(go, mut gs, go_line, mut out)
+    assert check_highlight_covers(go_line, out)
+}
+
+test "every language covers odd bytes, unicode and unterminated constructs" {
+    let t = LangTable.builtin()
+    let lines = [
+        "", " ", "\t\tx", "héllo wörld → ünïcode 日本語", "\"unterminated", "'", "`", "/*", "<!--", "<a b=\"",
+        "$", "$(", "@", "#", "\\", "0x", "1e+", "``` x", "[x](", "**", "<", "&", "$${a", "--[[", "\"\"\"",
+        "~~~", "| a | b |", "\\begin{", "a.b.c(d)", "@@ -1,2 +1,3 @@",
+    ]
+    for i in 0..t.len() {
+        let id = LangId.from_raw(i.to_u32())
+        let st = t.start_state(id)
+        let out: Vec<syntax.Span> = []
+        for line in lines {
+            t.highlight_line(id, mut st, line, mut out)
+            assert check_highlight_covers(line, out)
+        }
+    }
+}

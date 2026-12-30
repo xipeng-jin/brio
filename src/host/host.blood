@@ -1,0 +1,643 @@
+/// `BrioHost`: the linear process resources the window loop owns outside `App` (the runner's
+/// state must be discardable). After each turn `main` hands it the queued operations, then polls
+/// it and feeds the answers back as messages. Terminal sessions live in `TermHost` (`term_ui`).
+///
+/// Nothing here blocks the UI loop: language-server pipes are non-blocking, servers stopped by
+/// `LspOp.StopAll` wind down across later polls, and background jobs (`start_jobs`,
+/// `poll_jobs`) run external programs (git, formatters) while the window stays live. Only
+/// `close` (on quit) waits, bounded to about 1.5 s for all servers together.
+namespace brio
+
+/// One request a language server has not answered yet, and what it was for.
+pub struct BrioAsk {
+    pub id: u64
+    pub ask: LspAsk
+    pub uri: str
+}
+
+/// One running language server and the requests awaiting answers.
+pub struct BrioLsp {
+    pub slot: u64
+    pub client: LspClient
+    pub pending: Vec<BrioAsk>
+}
+
+/// A server winding down without blocking the UI (`LspClient.shutdown_begin` and friends).
+priv struct BrioStopping {
+    priv client: LspClient
+    priv polls: u64
+    priv exit_sent: bool
+}
+
+pub struct BrioHost {
+    pub lsps: Vec<BrioLsp> = []
+    pub terms: TermHost
+    priv stopping: Vec<BrioStopping> = []
+    priv jobs: Vec<HostJob> = []
+}
+
+/// Unanswered requests kept per server; older ones are cancelled.
+priv const BRIO_PENDING_MAX: u64 = 256
+
+/// Polls a stopping server gets to answer `shutdown` before it is sent `exit` anyway.
+priv const BRIO_STOP_ANSWER_POLLS: u64 = 40
+
+/// Polls a stopping server gets to exit after `exit` before it is killed.
+priv const BRIO_STOP_EXIT_POLLS: u64 = 20
+
+pub fn BrioHost.new() -> BrioHost { BrioHost { terms: TermHost.new() } }
+
+/// Stops every child process: language servers get `shutdown`/`exit` together (about 1.5 s at
+/// most for all of them, then stragglers are killed), background jobs are killed.
+pub fn BrioHost.close(move h: BrioHost) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let BrioHost { lsps, terms, stopping, jobs } = move h
+    let all: Vec<LspClient> = []
+    for s in move lsps {
+        let BrioLsp { client, .. } = move s
+        client.shutdown_begin()
+        all.push(client)
+    }
+    for s in move stopping {
+        let BrioStopping { client, .. } = move s
+        all.push(client)
+    }
+    brio_stop_together(mut all)
+    for c in move all { c.release(0) }
+    for j in move jobs {
+        let _ = j.finish(.Cancelled)
+    }
+    terms.close()
+}
+
+/// Waits (bounded) for every server to answer `shutdown`, sends `exit`, and waits (bounded)
+/// for them to exit. Each round blocks on one server only, so the total stays bounded
+/// whatever the number of servers.
+priv fn brio_stop_together(mut all: Vec<LspClient>) needs { std.sys.Process } {
+    for _ in 0..20 {
+        let waiting: u64 = 0
+        for c in mut all {
+            if !c.shutdown_poll(if waiting == 0 { 50_000_000 } else { 0 }) { waiting += 1 }
+        }
+        if waiting == 0 { break }
+    }
+    for c in mut all { c.send_exit() }
+    for _ in 0..10 {
+        let alive: u64 = 0
+        for c in mut all {
+            if !c.exited(if alive == 0 { 50_000_000 } else { 0 }) { alive += 1 }
+        }
+        if alive == 0 { break }
+    }
+}
+
+priv fn BrioHost.lsp_ix(h: BrioHost, slot: u64) -> Option<u64> {
+    for i in 0..h.lsps.len() {
+        if h.lsps[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a new `ask` makes an older unanswered one of the same kind useless (the UI only
+/// shows the latest answer).
+priv fn brio_ask_supersedes(ask: LspAsk) -> bool {
+    match ask {
+        .Completion | .Hover | .Definition | .References | .CodeActions | .InlayHints | .Formatting => true,
+        .Rename => false,
+    }
+}
+
+/// Whether superseding is per document (else per server).
+priv fn brio_ask_per_doc(ask: LspAsk) -> bool {
+    match ask {
+        .InlayHints | .Formatting => true,
+        .Completion | .Hover | .Definition | .References | .CodeActions | .Rename => false,
+    }
+}
+
+/// Cancels the requests a new `ask` on `uri` supersedes.
+priv fn brio_cancel_stale(mut l: BrioLsp, ask: LspAsk, uri: str) {
+    if !brio_ask_supersedes(ask) { return }
+    let per_doc: bool = brio_ask_per_doc(ask)
+    let k: u64 = 0
+    while k < l.pending.len() {
+        let stale: bool = l.pending[k].ask == ask && (!per_doc || l.pending[k].uri == uri)
+        if stale {
+            l.client.cancel(l.pending[k].id)
+            let _ = l.pending.try_remove(k)
+        } else {
+            k += 1
+        }
+    }
+}
+
+/// Performs queued language-server operations; returns messages to deliver (start failures).
+pub fn BrioHost.apply_lsp(mut h: BrioHost, move ops: Vec<LspOp>) -> Vec<Msg> needs { std.sys.Process } {
+    let out: Vec<Msg> = []
+    for op in move ops {
+        match move op {
+            .Start { slot, program, args, root } => {
+                if h.lsp_ix(slot) is .Some(_) { continue }
+                let client = LspClient.start(program, args, root) catch {
+                    std.sys.IoError { kind, .. } => {
+                        out.push(Msg.LspFailed { slot, message: "cannot start ${program}: ${kind}" })
+                        continue
+                    }
+                }
+                h.lsps.push(BrioLsp { slot, client, pending: [] })
+            }
+            .Open { slot, uri, lang, version, text } => {
+                if h.lsp_ix(slot) is .Some(i) { h.lsps[i].client.did_open(uri, lang, version, text) }
+            }
+            .Change { slot, uri, version, text } => {
+                if h.lsp_ix(slot) is .Some(i) { h.lsps[i].client.did_change(uri, version, text) }
+            }
+            .Save { slot, uri } => if h.lsp_ix(slot) is .Some(i) { h.lsps[i].client.did_save(uri) }
+            .Close { slot, uri } => if h.lsp_ix(slot) is .Some(i) { h.lsps[i].client.did_close(uri) }
+            .Ask { slot, ask, uri, line, col, new_name, diags } => {
+                let .Some(i) = h.lsp_ix(slot) else { continue }
+                brio_cancel_stale(mut h.lsps[i], ask, uri)
+                let id = match ask {
+                    .Completion => h.lsps[i].client.completion(uri, line, col)
+                    .Hover => h.lsps[i].client.hover(uri, line, col)
+                    .Definition => h.lsps[i].client.definition(uri, line, col)
+                    .References => h.lsps[i].client.references(uri, line, col)
+                    .Rename => h.lsps[i].client.rename(uri, line, col, new_name)
+                    .CodeActions => h.lsps[i].client.code_action(uri, LspRange { start: LspPos { line, col }, end: LspPos { line, col } }, diags)
+                    .InlayHints => h.lsps[i].client.inlay_hints(uri, line, col)
+                    .Formatting => h.lsps[i].client.formatting(uri, line, col != 0)
+                }
+                h.lsps[i].pending.push(BrioAsk { id, ask, uri: uri.clone() })
+                if h.lsps[i].pending.len() > BRIO_PENDING_MAX {
+                    let oldest: u64 = h.lsps[i].pending[0].id
+                    h.lsps[i].client.cancel(oldest)
+                    let _ = h.lsps[i].pending.try_remove(0)
+                }
+            }
+            .Exec { slot, command, arguments } => {
+                if h.lsp_ix(slot) is .Some(i) { let _ = h.lsps[i].client.execute_command(command, arguments) }
+            }
+            .StopAll => {
+                let old = std.mem.replace(mut h.lsps, [])
+                for s in move old {
+                    let BrioLsp { client, .. } = move s
+                    client.shutdown_begin()
+                    h.stopping.push(BrioStopping { client, polls: 0, exit_sent: false })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Polls every server; returns one message per server with events. A server that exited is
+/// reaped right after its `LspEvent.Exited` is reported (later ops for its slot are ignored),
+/// and servers stopped by `StopAll` advance one step.
+pub fn BrioHost.poll_lsp(mut h: BrioHost) -> Vec<Msg> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Msg> = []
+    let i: u64 = 0
+    while i < h.lsps.len() {
+        let events = h.lsps[i].client.poll()
+        if events.len() > 0 {
+            let items: Vec<(Option<LspAsk>, str, LspEvent)> = []
+            let ready = h.lsps[i].client.state() is .Ready
+            let inlay = h.lsps[i].client.supports("inlayHintProvider")
+            let utf8 = h.lsps[i].client.encoding() is .Utf8
+            for ev in move events {
+                let id: Option<u64> = match ev {
+                    .Completion { id, .. } | .Hover { id, .. } | .Locations { id, .. } | .Edit { id, .. } | .CodeActions { id, .. } | .InlayHints { id, .. } | .Formatting { id, .. } | .Result { id, .. } | .Error { id, .. } => .Some(id)
+                    _ => .None
+                }
+                let uri_of = ""
+                let ask: Option<LspAsk> = if id is .Some(rid) {
+                    let found: Option<LspAsk> = .None
+                    for k in 0..h.lsps[i].pending.len() {
+                        if h.lsps[i].pending[k].id == rid {
+                            found = .Some(h.lsps[i].pending[k].ask)
+                            uri_of = h.lsps[i].pending[k].uri.clone()
+                            let _ = h.lsps[i].pending.try_remove(k)
+                            break
+                        }
+                    }
+                    found
+                } else {
+                    .None
+                }
+                items.push((ask, uri_of, move ev))
+            }
+            out.push(Msg.LspEvents { slot: h.lsps[i].slot, ready, inlay, utf8, items })
+        }
+        if h.lsps[i].client.state() is .Stopped {
+            match move h.lsps.try_remove(i) {
+                .Some(gone) => {
+                    let BrioLsp { client, .. } = move gone
+                    client.release(0)
+                }
+                .None => {}
+            }
+            continue
+        }
+        i += 1
+    }
+    h.poll_stopping()
+    out
+}
+
+/// Advances every stopping server one step; reaps (or kills) the finished ones.
+priv fn BrioHost.poll_stopping(mut h: BrioHost) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < h.stopping.len() {
+        if !brio_stop_step(mut h.stopping[i]) {
+            i += 1
+            continue
+        }
+        match move h.stopping.try_remove(i) {
+            .Some(s) => {
+                let BrioStopping { client, .. } = move s
+                client.release(0)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// One non-blocking step of a graceful stop; true when the process can be released.
+priv fn brio_stop_step(mut s: BrioStopping) -> bool needs { std.sys.Process } {
+    s.polls += 1
+    if !s.exit_sent {
+        if s.client.shutdown_poll(0) || s.polls >= BRIO_STOP_ANSWER_POLLS {
+            s.client.send_exit()
+            s.exit_sent = true
+            s.polls = 0
+        }
+        return false
+    }
+    s.client.exited(0) || s.polls >= BRIO_STOP_EXIT_POLLS
+}
+
+/// True while any server process runs, is being stopped, or a background job runs.
+pub fn BrioHost.busy(h: BrioHost) -> bool { h.lsps.len() > 0 || h.stopping.len() > 0 || h.jobs.len() > 0 }
+
+// ---- Background jobs ----
+
+/// Default wall-clock budget for a background job.
+pub const HOST_JOB_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// Default cap on each captured stream of a background job.
+pub const HOST_JOB_MAX_OUTPUT: u64 = 16_777_216
+
+/// Steps a job may keep its pipes open after its process exited (a backgrounded grandchild)
+/// before it is finished anyway, killing its process group.
+priv const HOST_JOB_LINGER_STEPS: u64 = 50
+
+/// Reads per stream per step.
+priv const HOST_JOB_READS_PER_STEP: u64 = 16
+
+/// An external program to run without blocking the UI loop. The program is executed
+/// directly with `args` as its argv (no shell), so file names never need quoting. On POSIX it
+/// starts in a new session without a controlling terminal, so nothing it runs can prompt there.
+@derive(Eq, Show)
+pub struct HostJobSpec {
+    /// Caller-chosen id, echoed in `HostJobDone` and used by `cancel_job`; keep it unique
+    /// among running jobs.
+    pub id: u64
+    /// Caller-chosen routing tag, echoed back (for example `"git.push"` or `"format"`).
+    pub kind: str = ""
+    pub program: str
+    pub args: Vec<str> = []
+    /// Working directory; empty for the editor's own.
+    pub cwd: str = ""
+    /// Variables set on top of the inherited environment.
+    pub env: Vec<(str, str)> = []
+    /// Bytes written to the program's stdin, which is then closed (closed at once when empty).
+    pub stdin: str = ""
+    /// Wall-clock budget; the process group is killed when it runs out (`0` means the default).
+    pub timeout_ns: u64 = HOST_JOB_TIMEOUT_NS
+    /// Cap for stdout and for stderr each; a job printing more is killed (`OutputLimit`).
+    pub max_output: u64 = HOST_JOB_MAX_OUTPUT
+}
+
+/// How a background job ended.
+@derive(Copy, Eq, Show)
+pub enum HostJobEnd {
+    /// The program exited; `HostJobDone.code` is its exit code (`-1` when unknown).
+    Exited,
+    /// The program was killed by a signal; `code` is 128 + the signal number.
+    Signaled,
+    /// It ran past `timeout_ns` and was killed.
+    TimedOut,
+    /// It printed more than `max_output` bytes on one stream and was killed.
+    OutputLimit,
+    /// It could not be started (usually not installed); `stderr` says why.
+    SpawnFailed,
+    /// `cancel_job` (or the host closing) stopped it.
+    Cancelled,
+}
+
+/// A finished background job.
+pub struct HostJobDone {
+    pub id: u64
+    pub kind: str
+    pub end: HostJobEnd
+    /// Exit code for `Exited`, 128 + signal for `Signaled`, else `-1`.
+    pub code: i64
+    /// Raw stdout (check UTF-8 with `stdout.to_str()` when it matters).
+    pub stdout: std.bytes.Bytes
+    /// Stderr, decoded lossily.
+    pub stderr: str
+}
+
+/// Whether the job exited with status 0.
+pub fn HostJobDone.ok(d: HostJobDone) -> bool { d.end == HostJobEnd.Exited && d.code == 0 }
+
+/// Stdout decoded lossily as UTF-8.
+pub fn HostJobDone.stdout_text(d: HostJobDone) -> str { std.text.from_utf8_lossy(d.stdout.view_of()) }
+
+/// A running job. Structurally linear (it owns the child process): end it with `finish`.
+priv struct HostJob {
+    priv id: u64
+    priv kind: str
+    priv child: std.sys.IoChild
+    priv stdin: std.bytes.Bytes
+    priv stdin_at: u64
+    priv out: std.bytes.Bytes
+    priv err: std.bytes.Bytes
+    priv out_eof: bool
+    priv err_eof: bool
+    priv exit: Option<std.sys.Exit>
+    priv after_exit: u64
+    priv max_output: u64
+}
+
+/// The full environment for a job: the inherited one (entries that are not UTF-8 are left out)
+/// with `overrides` set on top; `.None` (inherit as is) when there are no overrides.
+pub fn host_job_env(overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if overrides.is_empty() { return .None }
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let .Some(k) = (try e.key.to_str()).ok() else { continue }
+        let replaced: bool = for o in overrides {
+            if o.0 == k { break true }
+        } else {
+            false
+        }
+        if replaced { continue }
+        let .Some(v) = (try e.value.to_str()).ok() else { continue }
+        out.push("$k=$v")
+    }
+    for o in overrides { out.push("${o.0}=${o.1}") }
+    .Some(out)
+}
+
+/// Spawns `spec` with environment `env` (from `host_job_env`); a failure comes back as the
+/// finished job.
+priv fn host_job_spawn(spec: HostJobSpec, move env: Option<Vec<str>>) -> Result<HostJob, HostJobDone> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(spec.program)
+    cmd.args = spec.args.clone()
+    cmd.cwd = spec.cwd.clone()
+    cmd.env = env
+    cmd.timeout_ns = spec.timeout_ns
+    host_job_spawn_command(spec.id, spec.kind, cmd, spec.stdin, spec.max_output)
+}
+
+/// Spawns prepared command `cmd` (a `timeout_ns` of 0 gets `HOST_JOB_TIMEOUT_NS`) as job `id`.
+priv fn host_job_spawn_command(id: u64, kind: str, cmd: std.sys.Command, stdin: str, max_output: u64) -> Result<HostJob, HostJobDone> needs { std.sys.Process } {
+    let run: std.sys.Command = cmd.clone()
+    if run.timeout_ns == 0 { run.timeout_ns = HOST_JOB_TIMEOUT_NS }
+    // A new session on POSIX: no controlling terminal, so git, ssh or a credential helper cannot
+    // prompt on the terminal brio was started from and hang (they fail instead). Windows keeps
+    // its kill-on-close job object, which also ends grandchildren.
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.detached = !(std.os.target() is .Windows)
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(run, opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move spawned {
+        .Err(e) => .Err(HostJobDone {
+            id, kind: kind.clone(), end: .SpawnFailed, code: -1,
+            stdout: std.bytes.Bytes.new(), stderr: "cannot start ${cmd.program}: ${e.kind}",
+        }),
+        .Ok(child) => {
+            let j: HostJob = HostJob {
+                id,
+                kind: kind.clone(),
+                child,
+                stdin: std.bytes.Bytes.new(),
+                stdin_at: 0,
+                out: std.bytes.Bytes.new(),
+                err: std.bytes.Bytes.new(),
+                out_eof: false,
+                err_eof: false,
+                exit: .None,
+                after_exit: 0,
+                max_output: if max_output == 0 { HOST_JOB_MAX_OUTPUT } else { max_output },
+            }
+            j.stdin.push_str(stdin)
+            if j.stdin.is_empty() { j.child.close_stdin() }
+            .Ok(j)
+        },
+    }
+}
+
+/// Writes as much pending stdin as the pipe takes without blocking; closes stdin when done or
+/// when the program stopped reading.
+priv fn HostJob.feed(mut j: HostJob) needs { std.sys.Process } {
+    while j.stdin_at < j.stdin.len() {
+        let end: u64 = std.num.min(j.stdin_at + 65536, j.stdin.len())
+        let chunk: Vec<u8> = j.stdin.view_range(j.stdin_at, end).to_vec()
+        let wrote: Result<u64, std.sys.IoError> = try {
+            .Ok(j.child.write_some(chunk)?)
+        } catch {
+            e => .Err(e),
+        }
+        match wrote {
+            .Ok(n) => {
+                if n == 0 { return }
+                j.stdin_at += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                j.stdin_at = j.stdin.len()
+            },
+        }
+    }
+    if !j.stdin.is_empty() {
+        j.stdin.clear()
+        j.child.close_stdin()
+    }
+}
+
+/// Moves available bytes of one stream into `into`, waiting up to `wait_ns` for the first;
+/// true at end of stream.
+priv fn host_job_drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stdout: bool, wait_ns: u64) -> bool {
+    for i in 0..HOST_JOB_READS_PER_STEP {
+        let timeout: u64 = if i == 0 { wait_ns } else { 0 }
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(if stdout { child.read_stdout_within(mut into, timeout)? } else { child.read_stderr_within(mut into, timeout)? })
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(n) => if n == 0 { return true },
+            .Err(e) => return !(e.kind is .TimedOut | .WouldBlock),
+        }
+    }
+    false
+}
+
+/// One step: feeds stdin, drains output, and checks for exit, waiting at most about `wait_ns`.
+/// `.Some(end)` once the job is over (then call `finish`).
+priv fn HostJob.step(mut j: HostJob, wait_ns: u64) -> Option<HostJobEnd> needs { std.sys.Process } {
+    j.feed()
+    let wait: u64 = if j.stdin_at < j.stdin.len() { 0 } else { wait_ns }
+    let waited: bool = false
+    if !j.out_eof {
+        j.out_eof = host_job_drain(mut j.child, mut j.out, true, wait)
+        waited = wait > 0
+    }
+    if !j.err_eof {
+        j.err_eof = host_job_drain(mut j.child, mut j.err, false, if waited { 0 } else { wait })
+        waited = waited || wait > 0
+    }
+    if j.out.len() > j.max_output || j.err.len() > j.max_output { return .Some(.OutputLimit) }
+    if j.exit.is_none() {
+        let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(j.child.wait_within(if waited { 0 } else { wait })?)
+        } catch {
+            e => .Err(e),
+        }
+        match r {
+            .Ok(ex) => j.exit = ex,
+            .Err(e) => {
+                if e.kind is .TimedOut { return .Some(.TimedOut) }
+                j.exit = .Some(std.sys.Exit.Unknown)
+            },
+        }
+    }
+    let .Some(ex) = j.exit else { return .None }
+    let end: HostJobEnd = if ex is .Signal { .Signaled } else { .Exited }
+    if j.out_eof && j.err_eof { return .Some(end) }
+    j.after_exit += 1
+    if j.after_exit > HOST_JOB_LINGER_STEPS { return .Some(end) }
+    .None
+}
+
+/// Ends the job: reaps a process that exited with both pipes drained, else kills its process
+/// group (timeouts, output limits, cancellation, lingering grandchildren).
+priv fn HostJob.finish(move j: HostJob, end: HostJobEnd) -> HostJobDone needs { std.sys.Process } {
+    let HostJob { id, kind, child, out, err, out_eof, err_eof, exit, .. } = move j
+    let code: i64 = match end {
+        .Exited | .Signaled => match exit {
+            .Some(.Code { code }) => code.to_i64(),
+            .Some(.Signal { number }) => 128 + number.to_i64(),
+            _ => -1,
+        },
+        .TimedOut | .OutputLimit | .SpawnFailed | .Cancelled => -1,
+    }
+    if (end is .Exited | .Signaled) && out_eof && err_eof {
+        let _ = child.close_exit() ?? std.sys.Exit.Unknown
+    } else {
+        child.abort()
+    }
+    HostJobDone { id, kind, end, code, stdout: out, stderr: std.text.from_utf8_lossy(err.view_of()) }
+}
+
+/// Starts background jobs; returns the ones that could not be started (`SpawnFailed`). The
+/// rest report through `poll_jobs`.
+pub fn BrioHost.start_jobs(mut h: BrioHost, move specs: Vec<HostJobSpec>) -> Vec<HostJobDone> needs { std.sys.Process, std.sys.Env } {
+    let failed: Vec<HostJobDone> = []
+    for spec in specs {
+        match move host_job_spawn(spec, host_job_env(spec.env.view_of())) {
+            .Ok(j) => h.jobs.push(j),
+            .Err(done) => failed.push(done),
+        }
+    }
+    failed
+}
+
+/// Starts a background job from a prepared command (program, args, cwd, env and `timeout_ns`
+/// as the caller built them, for example `GitCmd.command()`; a `timeout_ns` of 0 gets
+/// `HOST_JOB_TIMEOUT_NS`). `stdin` and `max_output` work as in `HostJobSpec` (`0` for the
+/// default cap). Returns the result at once when it cannot start (`SpawnFailed`); otherwise it
+/// reports through `poll_jobs`.
+pub fn BrioHost.start_command(mut h: BrioHost, id: u64, kind: str, cmd: std.sys.Command, stdin: str, max_output: u64) -> Option<HostJobDone> needs { std.sys.Process } {
+    match move host_job_spawn_command(id, kind, cmd, stdin, max_output) {
+        .Ok(j) => {
+            h.jobs.push(j)
+            .None
+        },
+        .Err(done) => .Some(done),
+    }
+}
+
+/// Advances every job without blocking; returns the ones that finished.
+pub fn BrioHost.poll_jobs(mut h: BrioHost) -> Vec<HostJobDone> needs { std.sys.Process } {
+    let done: Vec<HostJobDone> = []
+    let i: u64 = 0
+    while i < h.jobs.len() {
+        let .Some(end) = h.jobs[i].step(0) else {
+            i += 1
+            continue
+        }
+        match move h.jobs.try_remove(i) {
+            .Some(j) => done.push(j.finish(end)),
+            .None => {},
+        }
+    }
+    done
+}
+
+/// Kills job `id`; its `Cancelled` result, or `.None` when no such job runs.
+pub fn BrioHost.cancel_job(mut h: BrioHost, id: u64) -> Option<HostJobDone> needs { std.sys.Process } {
+    for i in 0..h.jobs.len() {
+        if h.jobs[i].id != id { continue }
+        return match move h.jobs.try_remove(i) {
+            .Some(j) => .Some(j.finish(.Cancelled)),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// Whether job `id` is still running.
+pub fn BrioHost.job_running(h: BrioHost, id: u64) -> bool {
+    for j in h.jobs {
+        if j.id == id { return true }
+    }
+    false
+}
+
+/// Runs `spec` to completion, blocking the caller (for tools and tests; the UI uses
+/// `start_jobs`/`poll_jobs`). Same limits and results as a background job.
+pub fn host_job_run(spec: HostJobSpec) -> HostJobDone needs { std.sys.Process, std.sys.Env } {
+    host_job_run_with(spec, host_job_env(spec.env.view_of()))
+}
+
+/// `host_job_run` with a prepared environment (`.None` inherits), so callers without
+/// `std.sys.Env` can run jobs that set no variables.
+priv fn host_job_run_with(spec: HostJobSpec, move env: Option<Vec<str>>) -> HostJobDone needs { std.sys.Process } {
+    match move host_job_spawn(spec, env) {
+        .Err(done) => done,
+        .Ok(started) => {
+            let j: HostJob = started
+            j.feed_all()
+            let end: Option<HostJobEnd> = .None
+            while end.is_none() {
+                end = j.step(20_000_000)
+            }
+            j.finish(end ?? .Cancelled)
+        },
+    }
+}
+
+/// Writes all pending stdin, blocking but draining output meanwhile (bounded by the job's
+/// timeout), then closes stdin.
+priv fn HostJob.feed_all(mut j: HostJob) needs { std.sys.Process } {
+    if j.stdin_at >= j.stdin.len() { return }
+    let data: Vec<u8> = j.stdin.view_range(j.stdin_at, j.stdin.len()).to_vec()
+    let _ = (try j.child.write_all(data)).is_ok()
+    j.stdin_at = j.stdin.len()
+    j.stdin.clear()
+    j.child.close_stdin()
+}

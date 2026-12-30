@@ -1,0 +1,331 @@
+/// The commit graph tab: a branch tree, lane-drawn history with ref pills, and the selected
+/// commit's message and changed files. History pages in as the list scrolls, and only the rows
+/// that fit are drawn, each with one pure lane canvas.
+namespace brio
+
+/// Commit row height.
+pub const GIT_UI_ROW_H: f32 = 22.0
+/// Distance between lane centers.
+priv const GIT_UI_LANE_W: f32 = 12.0
+/// Lanes beyond this are not drawn (their commits still list).
+pub const GIT_UI_MAX_LANES: u64 = 10
+/// Height of the graph tab's header, divider, and column captions.
+pub const GIT_UI_GRAPH_CHROME_H: f32 = 61.0
+/// Badge colors in lane order (the first lane is blue).
+priv const GIT_UI_LANE_ORDER: [u64; 10] = [6, 3, 0, 7, 4, 1, 8, 5, 2, 9]
+/// Fixed column widths: author, date, hash; the branch tree and details panes.
+priv const GIT_UI_AUTHOR_W: f32 = 150.0
+priv const GIT_UI_DATE_W: f32 = 96.0
+priv const GIT_UI_HASH_W: f32 = 64.0
+priv const GIT_UI_TREE_W: f32 = 210.0
+priv const GIT_UI_DETAIL_W: f32 = 320.0
+
+/// The color of lane color index `ix`.
+priv fn git_ui_lane_color(t: Theme, ix: u64) -> ui.Color {
+    t.badge(GIT_UI_LANE_ORDER[ix % 10])
+}
+
+/// Center x of lane `l` in the lane column.
+priv fn git_ui_lane_x(l: u64) -> f32 { 10.0 + l.to_f32() * GIT_UI_LANE_W }
+
+/// The most lanes rows `from..to` use (their nodes and the edges through them).
+pub fn git_ui_lanes_used(rows: [GitGraphRow], from: u64, to: u64) -> u64 {
+    let n: u64 = 1
+    for k in from..std.num.min(to, rows.len()) {
+        let r = rows[k]
+        n = std.num.max(n, std.num.max(r.lane + 1, std.num.max(r.lanes_before.len(), r.lanes_after.len())))
+    }
+    n
+}
+
+/// Width of the lane column for `lanes` used lanes (capped at `GIT_UI_MAX_LANES`).
+pub fn git_ui_lane_width(lanes: u64) -> f32 {
+    let n = std.num.max(1, std.num.min(lanes, GIT_UI_MAX_LANES))
+    git_ui_lane_x(n - 1) + 10.0
+}
+
+priv fn git_ui_plural(n: i64, unit: str) -> str {
+    if n == 1 { "1 ${unit} ago" } else { "${n} ${unit}s ago" }
+}
+
+/// How long before `now` the Unix time `t` was, in words.
+priv fn git_ui_relative_time(now: i64, t: i64) -> str {
+    let d = now - t
+    if d < 60 { return "just now" }
+    if d < 3600 { return git_ui_plural(d / 60, "minute") }
+    if d < 86400 { return git_ui_plural(d / 3600, "hour") }
+    if d < 86400 * 30 { return git_ui_plural(d / 86400, "day") }
+    if d < 86400 * 365 { return git_ui_plural(d / (86400 * 30), "month") }
+    git_ui_plural(d / (86400 * 365), "year")
+}
+
+/// Strokes one row of lanes: straight segments, lane changes as rails with rounded corners that
+/// meet the neighbouring rows' verticals, and the commit dot (hollow for `HEAD`).
+priv fn git_ui_paint_lanes(mut c: ui.canvas.Ctx, t: Theme, r: GitGraphRow, head: bool) {
+    let h = GIT_UI_ROW_H
+    let mid = h / 2.0
+    for e in r.edges {
+        if e.from_lane >= GIT_UI_MAX_LANES || e.to_lane >= GIT_UI_MAX_LANES { continue }
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: git_ui_lane_color(t, e.color_ix), caps: ui.CAP_ROUND }
+        let xa = git_ui_lane_x(e.from_lane)
+        let xb = git_ui_lane_x(e.to_lane)
+        let s: f32 = if xb > xa { 1.0 } else { -1.0 }
+        let rr = std.num.min(6.0, std.num.min((xb - xa).abs(), mid))
+        match e.kind {
+            .Pass => c.line(ui.canvas.Pt.new(xa, 0.0), ui.canvas.Pt.new(xa, h), st)
+            .In => {
+                if e.from_lane == e.to_lane {
+                    c.line(ui.canvas.Pt.new(xa, 0.0), ui.canvas.Pt.new(xa, mid), st)
+                } else {
+                    c.line(ui.canvas.Pt.new(xa, 0.0), ui.canvas.Pt.new(xa, mid - rr), st)
+                    c.quad_bezier(ui.canvas.Pt.new(xa, mid - rr), ui.canvas.Pt.new(xa, mid), ui.canvas.Pt.new(xa + s * rr, mid), st)
+                    c.line(ui.canvas.Pt.new(xa + s * rr, mid), ui.canvas.Pt.new(xb, mid), st)
+                }
+            }
+            .Out => {
+                if e.from_lane == e.to_lane {
+                    c.line(ui.canvas.Pt.new(xa, mid), ui.canvas.Pt.new(xa, h), st)
+                } else {
+                    c.line(ui.canvas.Pt.new(xa, mid), ui.canvas.Pt.new(xb - s * rr, mid), st)
+                    c.quad_bezier(ui.canvas.Pt.new(xb - s * rr, mid), ui.canvas.Pt.new(xb, mid), ui.canvas.Pt.new(xb, mid + rr), st)
+                    c.line(ui.canvas.Pt.new(xb, mid + rr), ui.canvas.Pt.new(xb, h), st)
+                }
+            }
+        }
+    }
+    if r.lane >= GIT_UI_MAX_LANES { return }
+    let col = git_ui_lane_color(t, r.color_ix)
+    let p = ui.canvas.Pt.new(git_ui_lane_x(r.lane), mid)
+    let full: f32 = 6.2832
+    if head {
+        c.arc(p, 1.75, 0.0, full, ui.canvas.StrokeStyle { width: 3.5, ink: t.editor_background, caps: ui.CAP_ROUND })
+        c.arc(p, 3.75, 0.0, full, ui.canvas.StrokeStyle { width: 1.5, ink: col, caps: ui.CAP_ROUND })
+    } else {
+        c.arc(p, 2.0, 0.0, full, ui.canvas.StrokeStyle { width: 4.5, ink: col, caps: ui.CAP_ROUND })
+    }
+}
+
+/// Styles the commit list interns once per frame.
+priv struct GitUiGraphStyles {
+    pub rows: ChromeRows
+    pub clip: ui.StyleId
+    pub pill_head: ui.StyleId
+    pub pill: ui.StyleId
+    pub pill_tag: ui.StyleId
+    pub ink_white: ui.StyleId
+    pub ink_text: ui.StyleId
+    pub ink_muted: ui.StyleId
+    pub avatar_ink: ui.StyleId
+    pub avatars: Vec<ui.StyleId>
+}
+
+priv fn git_ui_graph_styles(mut v: ui.View<Msg>, t: Theme) -> GitUiGraphStyles {
+    let pill = ui.Style { corners: .Capsule, pad: ui.Insets.xy(7.0, 0.0), clip_children: true }
+    let avatars: Vec<ui.StyleId> = []
+    for i in 0..10 { avatars.push(v.style(ui.Style { corners: .Circle, bg: .Some(t.badge(i)) })) }
+    let font = ui.Font.sized(11.5, FACE_UI_MEDIUM)
+    GitUiGraphStyles {
+        rows: chrome_rows(mut v, t, 0.0)
+        clip: v.style(ui.Style { clip_children: true })
+        pill_head: v.style(ui.Style { bg: .Some(t.accent_fill), ..pill })
+        pill: v.style(ui.Style { bg: .Some(t.selected_inactive), ..pill })
+        pill_tag: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.editor_background, t.warning, if t.dark { 0.22 } else { 0.18 })), ..pill })
+        ink_white: v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font })
+        ink_text: v.style(ui.Style { color: .Some(t.editor_foreground), font })
+        ink_muted: v.style(ui.Style { color: .Some(t.text_muted), font })
+        avatar_ink: v.style(ui.Style { color: .Some(t.badge_ink), font: ui.Font.sized(7.5, FACE_UI_SEMIBOLD) })
+        avatars
+    }
+}
+
+/// A ref pill: the checked-out branch in accent, tags tinted, other branches neutral.
+priv fn git_ui_ref_pill(mut v: ui.View<Msg>, k: u64, r: GitRefLabel, st: GitUiGraphStyles) {
+    let (bg, ink) = match r.kind {
+        .Head => (st.pill_head, st.ink_white)
+        .Branch => (st.pill, st.ink_text)
+        .Remote => (st.pill, st.ink_muted)
+        .Tag => (st.pill_tag, st.ink_text)
+    }
+    v.row_ix(k, ui.Box { w: .Hug, max_w: 160.0, h: .Fixed { pt: 18.0 }, align: .Center, style: bg }) { mut v =>
+        v.text("t", r.name, ink)
+    }
+}
+
+/// A 16 pt initials avatar colored by the author's email.
+priv fn git_ui_avatar(mut v: ui.View<Msg>, key: str, info: GitUiCommitInfo, size: f32, st: GitUiGraphStyles) {
+    let bg = if st.avatars.len() > 0 { st.avatars[info.avatar % st.avatars.len()] } else { st.clip }
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: bg }) { mut v =>
+        v.text("t", info.initials, st.avatar_ink)
+    }
+}
+
+/// One line of `text` painted into a `w` wide strip (ellipsized when longer).
+priv fn git_ui_fit_label(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8, w: f32, st: ui.StyleId) {
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: GIT_UI_ROW_H }, style: st }) { mut v =>
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(0.0, 0.0, w, GIT_UI_ROW_H), color, font: ui.Font.sized(size, face) })
+    }
+}
+
+priv fn git_ui_commit_row(app: App, k: u64, gw: f32, subj_w: f32, st: GitUiGraphStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git.graph
+    let r = g.rows[k]
+    if r.commit_ix >= g.commits.len() || r.commit_ix >= g.infos.len() { return }
+    let c = g.commits[r.commit_ix]
+    let info = g.infos[r.commit_ix]
+    let selected = g.selected is .Some(s) && s == r.commit_ix
+    let head = c.refs.any { x => x.kind == GitRefKind.Head }
+    v.row_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: GIT_UI_ROW_H }, gap: 8.0, align: .Center, style: if selected { st.rows.selected } else { st.rows.plain } }) { mut v =>
+        v.on_click(Msg.Git(.GraphSelect(r.commit_ix)))
+        v.canvas_static("g", ui.Size { w: gw, h: GIT_UI_ROW_H }) { mut cx => git_ui_paint_lanes(mut cx, t, r, head) }
+        v.row("subj", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, style: st.clip }) { mut v =>
+            let shown = std.num.min(c.refs.len(), 2)
+            let used: f32 = 0.0
+            for i in 0..shown {
+                git_ui_ref_pill(mut v, i, c.refs[i], st)
+                used += std.num.min(160.0, v.measure_text(c.refs[i].name, ui.Font.sized(11.5, FACE_UI_MEDIUM)) + 14.0) + 4.0
+            }
+            if c.refs.len() > shown {
+                chrome_label(mut v, "more", "+${c.refs.len() - shown}", t.text_dim, 11.5, FACE_UI)
+                used += 24.0
+            }
+            v.stack("s", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+                let _ = v.paint_text(c.subject, ui.PaintText { at: ui.Rect.new(0.0, 0.0, std.num.max(60.0, subj_w - used), GIT_UI_ROW_H), color: t.editor_foreground, font: ui.Font.sized(UI_PT, FACE_UI) })
+            }
+        }
+        v.row("who", ui.Box { w: .Fixed { pt: GIT_UI_AUTHOR_W }, gap: 6.0, align: .Center }) { mut v =>
+            git_ui_avatar(mut v, "av", info, 16.0, st)
+            git_ui_fit_label(mut v, "a", c.author, t.text_muted, UI_SMALL_PT, FACE_UI, GIT_UI_AUTHOR_W - 22.0, st.clip)
+        }
+        git_ui_fit_label(mut v, "d", info.date, t.text_muted, UI_SMALL_PT, FACE_UI, GIT_UI_DATE_W, st.clip)
+        git_ui_fit_label(mut v, "h", info.short, t.text_dim, 11.5, FACE_CODE, GIT_UI_HASH_W, st.clip)
+    }
+}
+
+/// The selected commit: message, author and date, parents, and changed files (click to diff).
+priv fn git_ui_draw_commit_detail(app: App, s: u64, st: GitUiGraphStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git.graph
+    let c = g.commits[s]
+    let rows = st.rows
+    v.col("detail", ui.Box { w: .Fixed { pt: GIT_UI_DETAIL_W }, h: .Fill, gap: 8.0, pad: ui.Insets { left: 18.0, top: 14.0, right: 14.0, bottom: 8.0 }, style: st.clip }) { mut v =>
+        chrome_label(mut v, "subj", c.subject, t.editor_foreground, 14.0, FACE_UI_MEDIUM)
+        if !g.body.is_empty() { chrome_label(mut v, "body", g.body, t.text_muted, UI_SMALL_PT, FACE_UI) }
+        v.row("who", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            if s < g.infos.len() { git_ui_avatar(mut v, "av", g.infos[s], 20.0, st) }
+            v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                chrome_label(mut v, "n", c.author, t.editor_foreground, UI_PT, FACE_UI)
+                chrome_caption(mut v, "e", if s < g.infos.len() { "${g.infos[s].date}  ·  ${c.email}" } else { c.email.clone() }, t.text_dim)
+            }
+        }
+        v.row("hash", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            icon(mut v, "ic", Icon.Commit, 13.0, t.text_dim)
+            chrome_label(mut v, "h", git_ui_short(c.hash), t.text_muted, 12.0, FACE_CODE)
+            chrome_icon_button_sized(mut v, "copy", Icon.Copy, 20.0, t, false, Msg.Wb(.CopyText(c.hash.clone())))
+            for pi in 0..std.num.min(c.parents.len(), 2) {
+                chrome_ghost_button(mut v, "p${pi}", "parent ${git_ui_short(c.parents[pi])}", t, false, Msg.Git(.GraphSelectHash(c.parents[pi].clone())))
+            }
+        }
+        chrome_divider(mut v, "div", t)
+        v.row("cmp", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+            chrome_ghost_button(mut v, "own", "This commit", t, !g.compare_wt, Msg.Git(.GraphCompare(false)))
+            chrome_ghost_button(mut v, "wt", "vs working tree", t, g.compare_wt, Msg.Git(.GraphCompare(true)))
+            v.space()
+            chrome_count(mut v, "n", g.files.len(), t)
+        }
+        if g.files.is_empty() {
+            chrome_caption(mut v, "none", if g.compare_wt { "The working tree matches this commit." } else { "No file changes (a merge, or an empty commit)." }, t.text_dim)
+        }
+        v.scroll("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let n = std.num.min(g.files.len(), 2000)
+            for i in 0..n {
+                let f = g.files[i]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, style: rows.plain }) { mut v =>
+                    v.on_click(Msg.Git(.GraphOpen(f.path.clone())))
+                    v.spacer("in", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+                    file_icon(mut v, "fi", chrome_base_name(f.path), false, false, t.dark, 14.0, t.text_muted)
+                    chrome_label(mut v, "n", chrome_base_name(f.path), t.editor_foreground, UI_PT, FACE_UI)
+                    let dir = git_ui_dir_of(f.path)
+                    if !dir.is_empty() { git_ui_fit_label(mut v, "d", dir, t.text_dim, UI_SMALL_PT, FACE_UI, 120.0, st.clip) }
+                    v.space()
+                    chrome_label(mut v, "s", f.status.code(), git_ui_change_color(t, f.status), UI_SMALL_PT, FACE_UI_MEDIUM)
+                    v.spacer("out", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+                }
+            }
+        }
+    }
+}
+
+/// The branch tree column.
+priv fn git_ui_draw_graph_tree(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let rows = chrome_rows(mut v, t, 0.0)
+    v.col("tree", ui.Box { w: .Fixed { pt: GIT_UI_TREE_W }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 6.0, top: 8.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            chrome_section(mut v, "t", "Branches", t)
+            v.space()
+            chrome_icon_button_sized(mut v, "new", Icon.Plus, 20.0, t, false, Msg.Git(.NewBranch))
+        }
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let tr = git_ui_tree_rows(app.git.branch_tree.view_of(), app.git.branch_folds, GIT_UI_TREE_ROWS)
+            for i in 0..tr.len() { git_ui_branch_row(app, i, tr[i], true, rows, mut v) }
+        }
+    }
+}
+
+/// The commit graph tab.
+priv fn git_ui_draw_graph(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git.graph
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        icon(mut v, "ic", Icon.Graph, 14.0, t.text_muted)
+        chrome_label(mut v, "t", "Commit graph", t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        if !g.repo.is_empty() { chrome_caption(mut v, "r", git_ui_repo_label(app, g.repo), t.text_dim) }
+        chrome_caption(mut v, "n", if g.more { "${g.commits.len()}+ commits" } else if g.commits.len() == 1 { "1 commit" } else { "${g.commits.len()} commits" }, t.text_dim)
+        v.space()
+        chrome_icon_button(mut v, "reload", Icon.Refresh, t, false, Msg.Git(.ReloadGraph))
+    }
+    chrome_divider(mut v, "div", t)
+    if !g.error.is_empty() {
+        chrome_empty(mut v, "err", Icon.Error, "Could not read the history", g.error, t)
+        return
+    }
+    let st = git_ui_graph_styles(mut v, t)
+    let page = git_ui_page_rows(app, GIT_UI_ROW_H, GIT_UI_GRAPH_CHROME_H)
+    let top = if g.rows.is_empty() { 0 } else { std.num.min(g.top, g.rows.len() - 1) }
+    let end = std.num.min(g.rows.len(), top + page + 2)
+    let gw = git_ui_lane_width(git_ui_lanes_used(g.rows.view_of(), top, end))
+    let selected: Option<u64> = if g.selected is .Some(s) && s < g.commits.len() { .Some(s) } else { .None }
+    let detail_w = if selected.is_some() { GIT_UI_DETAIL_W + 1.0 } else { 0.0 }
+    let list_w = app.editor_column_w() - GIT_UI_TREE_W - 1.0 - detail_w - 12.0
+    let subj_w = list_w - gw - GIT_UI_AUTHOR_W - GIT_UI_DATE_W - GIT_UI_HASH_W - 4.0 * 8.0 - 16.0
+    let line = v.style(ui.Style { bg: .Some(t.border) })
+    v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        git_ui_draw_graph_tree(app, mut v)
+        v.rect("sep1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+        v.col("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.row("cols", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.spacer("g", .Fixed { pt: gw }, .Fixed { pt: 1.0 })
+                v.row("s", ui.Box { w: .Fill }) { mut v => chrome_caption(mut v, "t", "Description", t.text_dim) }
+                v.row("a", ui.Box { w: .Fixed { pt: GIT_UI_AUTHOR_W } }) { mut v => chrome_caption(mut v, "t", "Author", t.text_dim) }
+                v.row("d", ui.Box { w: .Fixed { pt: GIT_UI_DATE_W } }) { mut v => chrome_caption(mut v, "t", "Date", t.text_dim) }
+                v.row("h", ui.Box { w: .Fixed { pt: GIT_UI_HASH_W } }) { mut v => chrome_caption(mut v, "t", "Commit", t.text_dim) }
+            }
+            if g.rows.is_empty() {
+                if g.loaded { chrome_empty(mut v, "none", Icon.Commit, "No commits yet", "Make the first commit from the Source Control panel.", t) }
+            } else {
+                v.stack("view", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+                    v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        for k in top..end { git_ui_commit_row(app, k, gw, subj_w, st, mut v) }
+                    }
+                    git_ui_scroll_thumb(mut v, t, top, g.rows.len(), page, page.to_f32() * GIT_UI_ROW_H)
+                }
+                git_ui_on_wheel(mut v, .Graph)
+            }
+        }
+        if selected is .Some(s) {
+            v.rect("sep2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            git_ui_draw_commit_detail(app, s, st, mut v)
+        }
+    }
+}

@@ -1,0 +1,597 @@
+/// The Source Control sidebar: a header (repository badge and picker, branch, sync button, tool
+/// buttons), the change list grouped Conflicts / Staged / Changes / Untracked with actions on
+/// hover, collapsible Branches / Stashes / Worktrees sections, and the commit card pinned at the
+/// bottom.
+namespace brio
+
+/// Most file rows drawn per status group.
+priv const GIT_UI_PANEL_ROWS: u64 = 1000
+/// Most branch-tree rows drawn.
+priv const GIT_UI_TREE_ROWS: u64 = 600
+/// Rows a pinned section shows before it scrolls.
+priv const GIT_UI_SECTION_ROWS: u64 = 7
+
+/// One visible row of the branch tree; `key` (`L:path` / `R:path`) names folders in
+/// `GitUi.branch_folds`.
+pub struct GitUiTreeRow {
+    pub node: u64
+    pub depth: u64
+    pub key: str
+    pub folder: bool
+    pub open: bool
+}
+
+/// Visible branch-tree rows, depth first, skipping folded folders and empty groups; at most `max`.
+priv fn git_ui_tree_rows(nodes: [GitBranchNode], folds: Vec<str>, max: u64) -> Vec<GitUiTreeRow> {
+    let out: Vec<GitUiTreeRow> = []
+    if nodes.len() <= GIT_BRANCH_REMOTE { return out }
+    let stack: Vec<(u64, u64, bool)> = [(GIT_BRANCH_REMOTE, 0, true), (GIT_BRANCH_LOCAL, 0, false)]
+    while (try stack.pop()).ok() is .Some(top) {
+        if out.len() >= max { break }
+        let (ix, depth, remote) = top
+        let n = nodes[ix]
+        let folder = n.branch.is_none()
+        if folder && n.children.is_empty() { continue }
+        let key = if remote { "R:${n.path}" } else { "L:${n.path}" }
+        let open = !folds.contains(key)
+        out.push(GitUiTreeRow { node: ix, depth, key, folder, open })
+        if folder && open {
+            let k = n.children.len()
+            while k > 0 {
+                k -= 1
+                stack.push((n.children[k], depth + 1, remote))
+            }
+        }
+    }
+    out
+}
+
+/// The color for a change letter.
+priv fn git_ui_change_color(t: Theme, c: GitChange) -> ui.Color {
+    match c {
+        .Added | .Copied | .Renamed => t.git_added
+        .Deleted => t.git_deleted
+        .Untracked => t.git_untracked
+        .Unmerged => t.git_conflict
+        .Modified | .TypeChanged | .Unmodified => t.git_modified
+    }
+}
+
+/// Letter and color for `f` in group `grp`.
+priv fn git_ui_status_letter(t: Theme, f: GitFileStatus, grp: GitStatusGroup) -> (str, ui.Color) {
+    match grp {
+        .Conflicts => ("!", t.git_conflict)
+        .Untracked => ("U", t.git_untracked)
+        .Staged => (f.index_state.code(), git_ui_change_color(t, f.index_state))
+        .Changes => (f.worktree_state.code(), git_ui_change_color(t, f.worktree_state))
+    }
+}
+
+/// `^a vb` for `a` commits ahead and `b` behind (empty when both are zero).
+priv fn git_ui_ahead_behind(ahead: u64, behind: u64) -> str {
+    let out = ""
+    if ahead > 0 { out.push("^${ahead}") }
+    if behind > 0 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("v${behind}")
+    }
+    out
+}
+
+/// A dim directory part of a repo-relative path (`""` at the top level).
+priv fn git_ui_dir_of(path: str) -> str {
+    let d = std.path.parent(git_ui_trim_dir(path)) ?? ""
+    if d == "." { "" } else { d }
+}
+
+/// Display label for repository root `r`.
+priv fn git_ui_repo_label(app: App, r: str) -> str {
+    let rel = app.rel_path(r)
+    if rel.is_empty() || rel == "." || rel == r { chrome_base_name(r) } else { rel }
+}
+
+/// A group's title.
+priv fn git_ui_group_title(grp: GitStatusGroup) -> str {
+    match grp {
+        .Conflicts => "Merge conflicts"
+        .Staged => "Staged"
+        .Changes => "Changes"
+        .Untracked => "Untracked"
+    }
+}
+
+/// Styles the panel interns once per frame.
+@derive(Copy)
+priv struct GitUiPanelStyles {
+    pub rows: ChromeRows
+    pub reveal: ui.StyleId
+    pub acts: ui.StyleId
+    pub fade: ui.StyleId
+    pub clip: ui.StyleId
+    pub name: ui.StyleId
+    pub name_dim: ui.StyleId
+    pub caption: ui.StyleId
+}
+
+priv fn git_ui_panel_styles(mut v: ui.View<Msg>, t: Theme) -> GitUiPanelStyles {
+    GitUiPanelStyles {
+        rows: chrome_rows(mut v, t, 0.0)
+        reveal: v.style(ui.Style { inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0) })
+        acts: v.style(ui.Style { inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0), bg: .Some(t.hover), radius: 6.0 })
+        fade: v.style(ui.Style { gradient: .Some(ui.Gradient { from: t.hover.with_alpha(0.0), to: t.hover }) })
+        clip: v.style(ui.Style { clip_children: true })
+        name: chrome_text_style(mut v, t.editor_foreground, UI_PT, FACE_UI)
+        name_dim: chrome_text_style(mut v, t.text_dim, UI_PT, FACE_UI)
+        caption: chrome_text_style(mut v, t.text_dim, UI_SMALL_PT, FACE_UI)
+    }
+}
+
+/// A 24 pt icon button that opens a menu below itself (the click position anchors the menu).
+priv fn git_ui_menu_button(mut v: ui.View<Msg>, key: str, ic: Icon, t: Theme) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive) })
+    let dim = v.style(icon_hover_style())
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        icon_styled(mut v, "i", ic, 14.0, t.editor_foreground, dim)
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(Msg.Git(.MoreMenu { x: e.rect.x + e.rect.w - 232.0, y: e.rect.y + e.rect.h + 4.0 })),
+            _ => .Pass,
+        }
+    }
+}
+
+/// The sync button: a busy pill while a remote job runs, `Publish` for an unpublished branch,
+/// behind/ahead counts when there are some, else a plain fetch icon.
+priv fn git_ui_sync_button(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let s = app.git.status
+    if git_ui_busy(app) is .Some(op) {
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.over_srgb(t.editor_background, t.accent, 0.14)), pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("sync", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+            icon(mut v, "i", Icon.Sync, 12.0, t.accent)
+            chrome_label(mut v, "t", match op {
+                .Fetch => "Fetching"
+                .Pull => "Pulling"
+                .Push => "Pushing"
+            }, t.accent, UI_SMALL_PT, FACE_UI_MEDIUM)
+        }
+        return
+    }
+    if s.branch.is_none() { return }
+    let publish = git_ui_needs_publish(s)
+    if !publish && s.ahead == 0 && s.behind == 0 {
+        chrome_icon_button(mut v, "sync", Icon.Sync, t, false, Msg.Git(.Sync))
+        return
+    }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(t.hover), hover_bg: .Some(t.selected_inactive), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets.xy(7.0, 0.0) })
+    v.row("sync", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, gap: 3.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.Git(.Sync))
+        if publish {
+            icon(mut v, "i", Icon.Push, 12.0, t.text_muted)
+            chrome_label(mut v, "t", "Publish", t.editor_foreground, UI_SMALL_PT, FACE_UI)
+        } else {
+            if s.behind > 0 {
+                icon(mut v, "bi", Icon.ArrowDown, 11.0, t.git_modified)
+                chrome_label(mut v, "b", "${s.behind}", t.editor_foreground, UI_SMALL_PT, FACE_UI)
+            }
+            if s.behind > 0 && s.ahead > 0 { v.spacer("g", .Fixed { pt: 3.0 }, .Fixed { pt: 1.0 }) }
+            if s.ahead > 0 {
+                icon(mut v, "ai", Icon.ArrowUp, 11.0, t.git_added)
+                chrome_label(mut v, "a", "${s.ahead}", t.editor_foreground, UI_SMALL_PT, FACE_UI)
+            }
+        }
+    }
+}
+
+/// Row 2 of the sidebar: repository badge (a picker when there are several), branch, sync, and
+/// tool buttons.
+priv fn git_ui_panel_header(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    if g.repos.is_empty() {
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            chrome_label(mut v, "name", "Source control", t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+            v.space()
+            chrome_icon_button(mut v, "refresh", Icon.Refresh, t, false, Msg.Git(.Refresh))
+        }
+        return
+    }
+    v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        let root = git_ui_root(app)
+        let repo_name = chrome_base_name(root)
+        let many = g.repos.len() > 1
+        let pick = v.style(ui.Style { radius: 6.0, hover_bg: .Some(if many { t.hover } else { ui.Color.clear() }), pressed_bg: .Some(if many { t.selected_inactive } else { ui.Color.clear() }), pad: ui.Insets.xy(2.0, 0.0) })
+        let branch = if g.status.branch is .Some(b) { b.clone() } else if g.status.oid is .Some(o) { "detached at ${git_ui_short(o)}" } else if g.loaded { "no commits yet" } else { repo_name.clone() }
+        let tools_w: f32 = 4.0 * 24.0 + 3.0 * 2.0
+        let sync_w: f32 = if git_ui_busy(app).is_some() { 82.0 } else if git_ui_needs_publish(g.status) { 72.0 } else if g.status.ahead > 0 || g.status.behind > 0 { 60.0 } else { 24.0 }
+        let label_w = std.num.max(40.0, app.side_w - 20.0 - 4.0 - 20.0 - 6.0 * 3.0 - (if many { 16.0 } else { 0.0 }) - sync_w - tools_w)
+        v.row("repo", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center, style: pick }) { mut v =>
+            if many { v.on_click(Msg.Git(.ToggleRepos)) }
+            chrome_badge(mut v, "badge", repo_name, 20.0, t)
+            v.stack("name", ui.Box { w: .Fixed { pt: std.num.min(label_w, v.measure_text(branch, ui.Font.sized(UI_PT, FACE_UI_MEDIUM)) + 4.0) }, h: .Fixed { pt: 24.0 } }) { mut v =>
+                let _ = v.paint_text(branch, ui.PaintText { at: ui.Rect.new(0.0, 0.0, label_w, 24.0), color: t.editor_foreground, font: ui.Font.sized(UI_PT, FACE_UI_MEDIUM) })
+            }
+            if many { icon(mut v, "chev", if g.repos_open { Icon.ChevronUp } else { Icon.ChevronDown }, 10.0, t.text_dim) }
+        }
+        v.space()
+        git_ui_sync_button(app, mut v)
+        v.row("tools", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            chrome_icon_button(mut v, "graph", Icon.Graph, t, false, Msg.Git(.ShowGraph))
+            chrome_icon_button(mut v, "changes", Icon.Diff, t, false, Msg.Git(.ShowChanges))
+            chrome_icon_button(mut v, "refresh", Icon.Refresh, t, false, Msg.Git(.Refresh))
+            git_ui_menu_button(mut v, "more", Icon.More, t)
+        }
+    }
+}
+
+/// The repository picker, shown under the header when opened.
+priv fn git_ui_repo_picker(app: App, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    v.col("repos", ui.Box { w: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+        let n = std.num.min(g.repos.len(), 24)
+        for i in 0..n {
+            let active = i == g.repo_ix
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: if active { st.rows.current } else { st.rows.plain } }) { mut v =>
+                v.on_click(Msg.Git(.SelectRepo(i)))
+                chrome_badge(mut v, "b", chrome_base_name(g.repos[i]), 16.0, t)
+                v.text("n", git_ui_repo_label(app, g.repos[i]), st.name)
+                v.space()
+                if active { icon(mut v, "ck", Icon.Check, 12.0, t.accent) }
+            }
+        }
+    }
+    chrome_divider(mut v, "repos_div", t)
+}
+
+/// A 20 pt row action.
+priv fn git_ui_act(mut v: ui.View<Msg>, key: str, ic: Icon, t: Theme, move msg: Msg) {
+    chrome_icon_button_sized(mut v, key, ic, 20.0, t, false, move msg)
+}
+
+/// One change row: checkbox, icon, name, dim folder (ellipsized), and the status letter, with
+/// actions that cover the folder while the row is hovered. Right-click opens its menu.
+priv fn git_ui_file_row(app: App, k: u64, f: GitFileStatus, grp: GitStatusGroup, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let (letter, color) = git_ui_status_letter(t, f, grp)
+    let folder = f.path.ends_with("/")
+    let shown = git_ui_trim_dir(f.path)
+    let name = chrome_base_name(shown)
+    let dir = if grp == GitStatusGroup.Conflicts { f.conflict_label() } else { git_ui_dir_of(f.path) }
+    let deleted = (grp == GitStatusGroup.Staged && f.index_state == GitChange.Deleted) || (grp == GitStatusGroup.Changes && f.worktree_state == GitChange.Deleted)
+    let path = f.path.clone()
+    let font = ui.Font.sized(UI_PT, FACE_UI)
+    let name_w = v.measure_text(name, font)
+    let text_w = std.num.max(30.0, app.side_w - 12.0 - 8.0 - 14.0 - 8.0 - 14.0 - 8.0 - 8.0 - 14.0 - 8.0)
+    v.stack_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, style: st.rows.plain }) { mut v =>
+        match grp {
+            .Conflicts => v.on_click(Msg.OpenAt { path: std.path.join(git_ui_root(app), f.path), line: 0, col: 0 })
+            .Staged => v.on_click(Msg.Git(.OpenDiff { path: path.clone(), target: .Whole }))
+            .Changes => v.on_click(Msg.Git(.OpenDiff { path: path.clone(), target: .Whole }))
+            .Untracked => if !folder { v.on_click(Msg.Git(.OpenDiff { path: path.clone(), target: .Untracked })) } else { v.on_click(Msg.Git(.Check(path.clone()))) }
+        }
+        v.row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            if grp == GitStatusGroup.Conflicts {
+                icon(mut v, "cf", Icon.Warning, 13.0, t.git_conflict)
+            } else {
+                chrome_checkbox(mut v, "cb", g.checked.contains(f.path), t, Msg.Git(.Check(path.clone())))
+            }
+            file_icon(mut v, "fi", name, folder, false, t.dark, 14.0, t.text_muted)
+            v.stack("nm", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+                let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(0.0, 0.0, std.num.min(name_w + 4.0, text_w), CHROME_ROW_H), color: if deleted { t.text_dim } else { t.editor_foreground }, font })
+                if !dir.is_empty() && name_w + 30.0 < text_w {
+                    let _ = v.paint_text(dir, ui.PaintText { at: ui.Rect.new(name_w + 6.0, 0.0, text_w - name_w - 6.0, CHROME_ROW_H), color: t.text_dim, font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+                }
+            }
+            v.row("sl", ui.Box { w: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                chrome_label(mut v, "s", letter, color, UI_SMALL_PT, FACE_UI_MEDIUM)
+            }
+        }
+        v.row("hover", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 30.0, bottom: 0.0 } }) { mut v =>
+            v.rect("fade", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: CHROME_ROW_H }, style: st.reveal })
+            v.row("acts", ui.Box { w: .Hug, h: .Fixed { pt: CHROME_ROW_H }, gap: 1.0, align: .Center, style: st.acts }) { mut v =>
+                if !folder && grp != GitStatusGroup.Conflicts && !deleted { git_ui_act(mut v, "open", Icon.File, t, Msg.OpenPath(std.path.join(git_ui_root(app), f.path))) }
+                match grp {
+                    .Staged => git_ui_act(mut v, "u", Icon.Minus, t, Msg.Git(.Unstage(path.clone())))
+                    .Changes | .Untracked => {
+                        git_ui_act(mut v, "x", Icon.Discard, t, Msg.Git(.Discard { path: path.clone(), untracked: grp == GitStatusGroup.Untracked }))
+                        git_ui_act(mut v, "a", Icon.Plus, t, Msg.Git(.Stage(path.clone())))
+                    }
+                    .Conflicts => git_ui_act(mut v, "a", Icon.Check, t, Msg.Git(.Stage(path.clone())))
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(Msg.Git(.RowMenu { path: path.clone(), group: grp, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+            _ => .Pass,
+        }
+    }
+}
+
+/// A collapsible header (chevron, title, count chip) with `acts` revealed on hover.
+priv fn git_ui_group_header(mut v: ui.View<Msg>, key: str, t: Theme, title: str, count: u64, open: bool, st: GitUiPanelStyles, move msg: Msg, acts: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st.rows.plain }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "chev", if open { Icon.ChevronDown } else { Icon.ChevronRight }, 11.0, t.text_dim)
+        chrome_section(mut v, "t", title, t)
+        chrome_count(mut v, "n", count, t)
+        v.space()
+        v.row("acts", ui.Box { w: .Hug, gap: 1.0, align: .Center, style: st.reveal }) { mut v => acts(mut v) }
+    }
+}
+
+priv fn git_ui_draw_group(app: App, grp: GitStatusGroup, idx: Vec<u64>, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let open = !g.folded.contains(grp)
+    git_ui_group_header(mut v, "hdr", t, git_ui_group_title(grp), idx.len(), open, st, Msg.Git(.Fold(grp))) { mut v =>
+        match grp {
+            .Staged => git_ui_act(mut v, "all", Icon.Minus, t, Msg.Git(.UnstageAll))
+            .Changes | .Untracked => git_ui_act(mut v, "all", Icon.Plus, t, Msg.Git(.StageAll))
+            .Conflicts => {}
+        }
+    }
+    if open {
+        let n = std.num.min(idx.len(), GIT_UI_PANEL_ROWS)
+        for k in 0..n {
+            if idx[k] < g.status.entries.len() { git_ui_file_row(app, k, g.status.entries[idx[k]], grp, st, mut v) }
+        }
+        if idx.len() > n { chrome_caption(mut v, "more", "${idx.len() - n} more files: open All Changes to see them", t.text_dim) }
+    }
+}
+
+/// The change list (inside the panel's scroll).
+priv fn git_ui_draw_changes_list(app: App, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let groups: [(GitStatusGroup, str); 4] = [(.Conflicts, "conflicts"), (.Staged, "staged"), (.Changes, "changes"), (.Untracked, "untracked")]
+    let any = false
+    for gr in groups {
+        let idx = g.status.group(gr.0)
+        if idx.is_empty() { continue }
+        any = true
+        v.col(gr.1, ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v => git_ui_draw_group(app, gr.0, idx, st, mut v) }
+    }
+    if !any && g.loaded { chrome_empty(mut v, "clean", Icon.Check, "No changes", "The working tree matches HEAD.", t) }
+}
+
+/// Visible rows of a pinned section, as a fixed height (it scrolls past `GIT_UI_SECTION_ROWS`).
+priv fn git_ui_section_h(n: u64) -> f32 { std.num.min(n, GIT_UI_SECTION_ROWS).to_f32() * CHROME_ROW_H }
+
+/// The branches section: the branch tree, plus the new-branch field while it is open.
+priv fn git_ui_draw_branches(app: App, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let n_local: u64 = 0
+    for b in g.branches {
+        if !b.remote { n_local += 1 }
+    }
+    v.col("branches", ui.Box { w: .Fill }) { mut v =>
+        git_ui_group_header(mut v, "hdr", t, "Branches", n_local, g.branches_open, st, Msg.Git(.ToggleBranches)) { mut v =>
+            git_ui_act(mut v, "new", Icon.Plus, t, Msg.Git(.NewBranch))
+        }
+        if g.branches_open {
+            if g.new_branch_open {
+                v.row("nb", ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 6.0, top: 2.0, right: 2.0, bottom: 2.0 } }) { mut v =>
+                    chrome_field(mut v, "name", "New branch name", g.new_branch, t, .Fill, { move s => Msg.Git(.NewBranchText(s)) })
+                    v.on_key(.Enter, ui.Mods {}, Msg.Git(.NewBranchCreate))
+                    v.on_key(.Escape, ui.Mods {}, Msg.Git(.NewBranchCancel))
+                    chrome_icon_button(mut v, "ok", Icon.Check, t, false, Msg.Git(.NewBranchCreate))
+                    chrome_icon_button(mut v, "x", Icon.Close, t, false, Msg.Git(.NewBranchCancel))
+                }
+                if !g.new_branch_error.is_empty() {
+                    v.row("nb_err", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 2.0) }) { mut v => chrome_caption(mut v, "e", g.new_branch_error, t.error) }
+                }
+            }
+            let rows = git_ui_tree_rows(g.branch_tree.view_of(), g.branch_folds, GIT_UI_TREE_ROWS)
+            v.scroll("rows", ui.Box { w: .Fill, h: .Fixed { pt: git_ui_section_h(rows.len()) } }) { mut v =>
+                for i in 0..rows.len() { git_ui_branch_row(app, i, rows[i], false, st.rows, mut v) }
+            }
+        }
+    }
+}
+
+/// One branch-tree row. Clicking a branch selects it (in the graph: its commit); double-click
+/// switches to it (asking first when there are uncommitted changes); right-click opens its menu.
+priv fn git_ui_branch_row(app: App, i: u64, r: GitUiTreeRow, in_graph: bool, rows: ChromeRows, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let n = g.branch_tree[r.node]
+    let br: Option<GitBranch> = if n.branch is .Some(bi) && bi < g.branches.len() { .Some(g.branches[bi].clone()) } else { .None }
+    let current = br is .Some(b) && b.current
+    let selected = !r.folder && g.branch_sel == r.key
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: if selected { rows.selected } else { rows.plain } }) { mut v =>
+        if r.folder {
+            v.on_click(Msg.Git(.FoldBranch(r.key.clone())))
+        } else if br is .Some(b) {
+            if in_graph { v.on_click(Msg.Git(.GraphSelectHash(b.hash.clone()))) } else { v.on_click(Msg.Git(.SelectBranch(r.key.clone()))) }
+        }
+        v.spacer("ind", .Fixed { pt: (r.depth * 14).to_f32() }, .Fixed { pt: 1.0 })
+        if r.folder {
+            icon(mut v, "g", if r.open { Icon.ChevronDown } else { Icon.ChevronRight }, 11.0, t.text_dim)
+        } else {
+            icon(mut v, "g", if current { Icon.Check } else { Icon.Branch }, 12.0, if current { t.accent } else { t.text_muted })
+        }
+        let top_folder = r.folder && r.depth == 0
+        chrome_label(mut v, "n", n.name, if top_folder { t.text_muted } else { t.editor_foreground }, if top_folder { UI_SMALL_PT } else { UI_PT }, if current || top_folder { FACE_UI_MEDIUM } else { FACE_UI })
+        v.space()
+        if br is .Some(b) {
+            if b.behind > 0 { chrome_caption(mut v, "bh", "↓${b.behind}", t.git_modified) }
+            if b.ahead > 0 { chrome_caption(mut v, "ah", "↑${b.ahead}", t.git_added) }
+            if b.gone { chrome_caption(mut v, "gone", "gone", t.warning) }
+        }
+    }
+    if br is .Some(b) {
+        let name = b.name.clone()
+        let local = if b.remote { git_ui_strip_remote(b.name) } else { b.name.clone() }
+        let remote = b.remote
+        v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+            match e.kind {
+                .Down { button: .Right, .. } => .Send(Msg.Git(.BranchMenu { name: name.clone(), remote, current, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                .Down { button: .Left, clicks } if clicks >= 2 && !current => .Send(Msg.Git(.Switch(local.clone()))),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+/// The stashes section (shown when there are stashes).
+priv fn git_ui_draw_stashes(app: App, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    if g.stashes.is_empty() { return }
+    v.col("stashes", ui.Box { w: .Fill }) { mut v =>
+        git_ui_group_header(mut v, "hdr", t, "Stashes", g.stashes.len(), g.stashes_open, st, Msg.Git(.ToggleStashes)) { mut v =>
+            git_ui_act(mut v, "push", Icon.Plus, t, Msg.Git(.StashPush { untracked: false }))
+        }
+        if g.stashes_open {
+            v.scroll("rows", ui.Box { w: .Fill, h: .Fixed { pt: git_ui_section_h(g.stashes.len()) } }) { mut v =>
+                for i in 0..g.stashes.len() {
+                    let s = g.stashes[i]
+                    let hash = s.hash.clone()
+                    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, style: st.rows.plain }) { mut v =>
+                        v.on_click(Msg.Git(.StashApply(hash.clone())))
+                        v.row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            icon(mut v, "ic", Icon.History, 13.0, t.text_muted)
+                            v.stack("m", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+                                let _ = v.paint_text(if s.message.is_empty() { "stash@{${s.index}}" } else { s.message.clone() }, ui.PaintText { at: ui.Rect.new(0.0, 0.0, app.side_w - 120.0, CHROME_ROW_H), color: t.editor_foreground, font: ui.Font.sized(UI_PT, FACE_UI) })
+                            }
+                            if !s.branch.is_empty() { v.text("b", s.branch, st.caption) }
+                        }
+                        v.row("hover", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                            v.row("acts", ui.Box { w: .Hug, h: .Fixed { pt: CHROME_ROW_H }, gap: 1.0, align: .Center, style: st.acts }) { mut v =>
+                                git_ui_act(mut v, "pop", Icon.Download, t, Msg.Git(.StashPop(hash.clone())))
+                                git_ui_act(mut v, "drop", Icon.Trash, t, Msg.Git(.StashDrop(hash.clone())))
+                            }
+                        }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                        match e.kind {
+                            .Down { button: .Right, .. } => .Send(Msg.Git(.StashMenu { hash: hash.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                            _ => .Pass,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The worktrees section (shown with linked worktrees, or while open to add one).
+priv fn git_ui_draw_worktrees(app: App, st: GitUiPanelStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    if g.worktrees.len() < 2 && !g.worktrees_open { return }
+    let root = git_ui_root(app)
+    v.col("worktrees", ui.Box { w: .Fill }) { mut v =>
+        git_ui_group_header(mut v, "hdr", t, "Worktrees", g.worktrees.len(), g.worktrees_open, st, Msg.Git(.ToggleWorktrees)) { mut v => v.spacer("none", .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }) }
+        if g.worktrees_open {
+            v.scroll("rows", ui.Box { w: .Fill, h: .Fixed { pt: git_ui_section_h(g.worktrees.len()) } }) { mut v =>
+                for i in 0..g.worktrees.len() {
+                    let w = g.worktrees[i]
+                    let here = w.path == root
+                    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, style: if here { st.rows.current } else { st.rows.plain } }) { mut v =>
+                        v.on_click(Msg.Wb(.CopyText(w.path.clone())))
+                        v.row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            icon(mut v, "ic", Icon.Folder, 14.0, t.text_muted)
+                            v.text("n", chrome_base_name(w.path), st.name)
+                            let what = if w.branch is .Some(b) { b.clone() } else if w.bare { "bare" } else if w.head is .Some(h) { "detached ${git_ui_short(h)}" } else { "detached" }
+                            v.text("b", what, st.caption)
+                            v.space()
+                            if w.locked { chrome_caption(mut v, "l", "locked", t.warning) }
+                            if w.prunable { chrome_caption(mut v, "p", "prunable", t.warning) }
+                        }
+                        if !here && i > 0 {
+                            v.row("hover", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                                v.row("acts", ui.Box { w: .Hug, h: .Fixed { pt: CHROME_ROW_H }, align: .Center, style: st.acts }) { mut v =>
+                                    git_ui_act(mut v, "rm", Icon.Trash, t, Msg.Git(.WorktreeRemove(w.path.clone())))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v.col("wt_form", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 } }) { mut v =>
+                chrome_field(mut v, "wt_path", "New worktree folder", g.wt_path, t, .Fill, { move s => Msg.Git(.WorktreePath(s)) })
+                v.row("r", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    chrome_field(mut v, "wt_branch", "Branch (new or existing)", g.wt_branch, t, .Fill, { move s => Msg.Git(.WorktreeBranch(s)) })
+                    chrome_button_kind(mut v, "wt_add", "Add", t, .Normal, Msg.Git(.WorktreeAdd))
+                }
+            }
+        }
+    }
+}
+
+/// The commit card pinned at the bottom: message field (Ctrl+Enter commits), Amend checkbox, and
+/// the commit button labeled with what it commits (dimmed while it cannot run).
+priv fn git_ui_commit_card(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let scope = git_ui_commit_scope(g)
+    let card = v.style(ui.Style { bg: .Some(t.editor_background), border_w: 1.0, border: .Some(t.border), radius: 10.0, pad: ui.Insets.all(8.0) })
+    v.col("commit", ui.Box { w: .Fill, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, gap: 8.0, style: card }) { mut v =>
+            let hint = if g.amend { "Message (empty keeps the last one)" } else { "Message (${chrome_chord(true, false, false, "Enter")} to commit)" }
+            chrome_field_sized(mut v, "msg", hint, g.message, t, .Fill, 32.0, UI_PT, { move s => Msg.Git(.CommitText(s)) })
+            v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Git(.Commit))
+            v.row("row", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                let amend_st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), pad: ui.Insets.xy(4.0, 0.0) })
+                v.row("amend", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center, style: amend_st }) { mut v =>
+                    v.on_click(Msg.Git(.ToggleAmend))
+                    chrome_checkbox(mut v, "cb", g.amend, t, Msg.Git(.ToggleAmend))
+                    chrome_label(mut v, "t", "Amend", t.text_muted, UI_SMALL_PT, FACE_UI)
+                }
+                v.space()
+                if scope.ready {
+                    let st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0), ..chrome_button_style(t, .Primary) })
+                    v.button_box("commit", scope.label, .Hug, .Fixed { pt: 26.0 }, st, Msg.Git(.Commit))
+                } else {
+                    let off = v.style(ui.Style {
+                        pad: ui.Insets.xy(14.0, 0.0)
+                        radius: 6.0
+                        bg: .Some(ui.Color.over_srgb(t.editor_background, t.accent_fill, 0.12))
+                        hover_bg: .Some(ui.Color.over_srgb(t.editor_background, t.accent_fill, 0.12))
+                        pressed_bg: .Some(ui.Color.over_srgb(t.editor_background, t.accent_fill, 0.16))
+                        color: .Some(t.accent.with_alpha(0.6))
+                        font: ui.Font.sized(UI_PT, FACE_UI)
+                    })
+                    v.button_box("commit", scope.label, .Hug, .Fixed { pt: 26.0 }, off, Msg.Git(.Commit))
+                }
+            }
+        }
+    }
+}
+
+/// The Source Control sidebar, drawn below the sidebar's view switcher.
+pub fn git_ui_draw_panel(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let g = app.git
+    let st = git_ui_panel_styles(mut v, t)
+    git_ui_panel_header(app, mut v)
+    if g.repos.is_empty() {
+        chrome_empty(mut v, "none", Icon.Git, "No git repository", "Open a folder that contains one, or run git init in the terminal.", t)
+        return
+    }
+    if g.repos_open && g.repos.len() > 1 { git_ui_repo_picker(app, st, mut v) }
+    if !g.error.is_empty() {
+        v.row("err", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 4.0) }) { mut v =>
+            icon(mut v, "i", Icon.Error, 13.0, t.error)
+            chrome_caption(mut v, "t", g.error, t.error)
+        }
+    }
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+        git_ui_draw_changes_list(app, st, mut v)
+    }
+    v.col("sections", ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let any = g.branches.len() > 0 || g.stashes.len() > 0 || g.worktrees.len() > 1 || g.worktrees_open
+        if any { chrome_divider(mut v, "div", t) }
+        git_ui_draw_branches(app, st, mut v)
+        git_ui_draw_stashes(app, st, mut v)
+        git_ui_draw_worktrees(app, st, mut v)
+    }
+    git_ui_commit_card(app, mut v)
+}

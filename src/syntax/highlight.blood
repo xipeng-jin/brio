@@ -1,0 +1,1422 @@
+/// Line highlighting for every `LangTable` language: `pkg/syntax` lexers where they exist, and
+/// a table-driven rule lexer (plus Markdown, markup, CSS, LaTeX, INI and Makefile modes) for the
+/// rest. Spans are `syntax.Span` with `syntax.Tone`, contiguous and covering each line; work is
+/// O(line length) and allocation-free except when an embedded block starts mid-line.
+namespace brio
+
+/// The cross-line construct a rule lexer is inside at the start of a line.
+@derive(Copy, Eq)
+priv enum HlCtx {
+    Normal,
+    /// Inside `spec.block_comments[k]`.
+    BlockComment(u8),
+    /// Inside the multi-line string `spec.strings[k]`.
+    Quote(u8),
+    /// Inside a Markdown code fence of `len` `mark` bytes; the code's state is `HlState.sub`.
+    Fence { mark: u8, len: u8 },
+    /// Inside a markup tag's attributes.
+    Tag,
+    /// Inside a quoted markup attribute value closed by `quote`.
+    TagQuote(u8),
+    /// Inside a markup `<script>` (`1`) or `<style>` (`2`) body; the code's state is `HlState.sub`.
+    Embed(u8),
+    /// Inside LaTeX math opened by `$` (`1`), `$$` (`2`), `\[` (`3`) or `\(` (`4`).
+    Math(u8),
+}
+
+@derive(Copy, Eq)
+priv struct HlRule {
+    priv ctx: HlCtx = .Normal
+    /// CSS brace depth; in a markup tag, the body kind its `>` opens (`HlCtx.Embed`).
+    priv depth: u16 = 0
+    /// CSS: inside a declaration value (after `:`, until `;`).
+    priv value: bool = false
+}
+
+/// The state of embedded code (a Markdown fence or `<script>` body), or of a `pkg/syntax` language.
+@derive(Copy, Eq)
+priv enum HlSub {
+    Absent,
+    Lex(syntax.Lexer),
+    Rule { lang: u32, rule: HlRule },
+}
+
+/// A line's entry state. Equal states guarantee equal highlighting of the lines that follow, so
+/// the editor can stop re-highlighting once a recomputed state matches the stored one.
+@derive(Copy, Eq)
+pub struct HlState {
+    priv rule: HlRule = HlRule {}
+    priv sub: HlSub = .Absent
+}
+
+/// The entry state of a document's first line in language `id`.
+pub fn LangTable.start_state(t: LangTable, id: LangId) -> HlState {
+    let i: u64 = highlight_row_index(t, id)
+    if !t.rows[i].spec.pkg_syntax.is_empty() {
+        return HlState { rule: HlRule {}, sub: .Lex(syntax.start(t.rows[i].spec.pkg_syntax)) }
+    }
+    HlState {}
+}
+
+/// Highlights `line` (without its newline) into `out`, which is cleared first and then holds
+/// contiguous, non-overlapping spans covering the line, and advances `state` to the entry state
+/// of the next line. Never traps, whatever the bytes.
+pub fn LangTable.highlight_line(t: LangTable, id: LangId, mut state: HlState, line: str, mut out: Vec<syntax.Span>) {
+    out.clear()
+    let i: u64 = highlight_row_index(t, id)
+    let n: u64 = line.len()
+    if !t.rows[i].spec.pkg_syntax.is_empty() {
+        let lx: syntax.Lexer = if state.sub is .Lex(l) { l } else { syntax.start(t.rows[i].spec.pkg_syntax) }
+        syntax.lex_line(mut lx, line, mut out)
+        if t.rows[i].rust_fixups { highlight_rust_fixups(line, mut out) }
+        state = HlState { rule: HlRule {}, sub: .Lex(lx) }
+        return
+    }
+    match t.rows[i].spec.mode {
+        .Markdown => highlight_markdown(t, t.rows[i], mut state, line, mut out),
+        .Markup => highlight_markup(t, t.rows[i], mut state, line, mut out),
+        _ => highlight_rule_range(t.rows[i], mut state.rule, line, 0, n, mut out),
+    }
+}
+
+priv fn highlight_row_index(t: LangTable, id: LangId) -> u64 {
+    if id.raw().to_u64() < t.rows.len() { id.raw().to_u64() } else { 0 }
+}
+
+/// Highlights `line[from..to]` with a non-embedding rule mode of `row`.
+priv fn highlight_rule_range(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    match row.spec.mode {
+        .Code => highlight_code(row, mut rule, line, from, to, mut out),
+        .Css => highlight_css(row, mut rule, line, from, to, mut out),
+        .Latex => highlight_latex(mut rule, line, from, to, mut out),
+        .Ini => highlight_ini(row, mut rule, line, from, to, mut out),
+        .Make => highlight_make(row, mut rule, line, from, to, mut out),
+        .Plain | .Markdown | .Markup => highlight_emit(mut out, from, to, .Plain),
+    }
+}
+
+/// Whether span `s` of `line` is one identifier.
+priv fn highlight_span_is_word(line: str, s: syntax.Span) -> bool {
+    if s.end <= s.start || !highlight_is_ident_start(line.byte(s.start)) { return false }
+    for k in s.start..s.end {
+        if !highlight_is_ident(line.byte(k)) { return false }
+    }
+    true
+}
+
+/// Rust tones the `pkg/syntax` lexer leaves out: macro calls (`name!(`, `name![`, `name!{`) as
+/// functions, attributes (`#[derive`, `#![allow`) as keywords like Blood's `@derive`, and the
+/// `b`/`c` prefixes of `b'x'`, `b".."`, `c".."` as part of the literal. In place, no allocation.
+/// Delete once `pkg/syntax` tones these itself.
+priv fn highlight_rust_fixups(line: str, mut out: Vec<syntax.Span>) {
+    let n: u64 = out.len()
+    let changed: bool = false
+    let k: u64 = 0
+    while k + 1 < n {
+        let a: syntax.Span = out[k]
+        let b: syntax.Span = out[k + 1]
+        if b.start != a.end {
+            k += 1
+            continue
+        }
+        let alen: u64 = a.end - a.start
+        if b.end - b.start == 1 && line.byte(b.start) == '!' && highlight_span_is_word(line, a) && !(alen == 11 && std.text.matches_at(line, a.start, "macro_rules")) {
+            let nx: u64 = highlight_skip_space(line, b.end, line.len())
+            if nx < line.len() && (line.byte(nx) == '(' || line.byte(nx) == '[' || line.byte(nx) == '{') {
+                out[k].tone = .Function
+                out[k + 1].tone = .Function
+                changed = true
+                k += 2
+                continue
+            }
+        }
+        let hash: bool = line.byte(a.start) == '#' && (alen == 1 || (alen == 2 && line.byte(a.start + 1) == '!'))
+        if hash && b.end - b.start == 1 && line.byte(b.start) == '[' {
+            out[k].tone = .Keyword
+            out[k + 1].tone = .Keyword
+            if k + 2 < n && out[k + 2].start == b.end && highlight_span_is_word(line, out[k + 2]) { out[k + 2].tone = .Keyword }
+            changed = true
+            k += 2
+            continue
+        }
+        let prefix: bool = (alen == 1 && (line.byte(a.start) == 'b' || line.byte(a.start) == 'c'))
+            || (alen == 2 && (line.byte(a.start) == 'b' || line.byte(a.start) == 'c') && line.byte(a.start + 1) == 'r')
+        if prefix && b.tone is .StringLit && (line.byte(b.start) == '"' || line.byte(b.start) == '\'' || line.byte(b.start) == '#') {
+            out[k].tone = .StringLit
+            changed = true
+        }
+        k += 1
+    }
+    if !changed { return }
+    // Re-merge neighbours that now share a tone.
+    let w: u64 = 0
+    for r in 0..n {
+        let s: syntax.Span = out[r]
+        if w > 0 && out[w - 1].end == s.start && out[w - 1].tone == s.tone {
+            out[w - 1].end = s.end
+        } else {
+            out[w] = s
+            w += 1
+        }
+    }
+    out.truncate(w)
+}
+
+/// Appends `[start, end)` with `tone`, merging into the previous span when it has the same tone.
+priv fn highlight_emit(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) {
+    if end <= start { return }
+    let n: u64 = out.len()
+    if n > 0 && out[n - 1].end == start && out[n - 1].tone == tone {
+        out[n - 1].end = end
+        return
+    }
+    out.push(syntax.Span { start, end, tone })
+}
+
+// ---- byte classes ----------------------------------------------------------------------------
+
+priv fn highlight_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == 12 || c == 11 }
+
+priv fn highlight_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn highlight_is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn highlight_is_alnum(c: u8) -> bool { highlight_is_alpha(c) || highlight_is_digit(c) }
+
+/// ASCII letters, `_`, and every non-ASCII byte (UTF-8 identifiers).
+priv fn highlight_is_ident_start(c: u8) -> bool { highlight_is_alpha(c) || c == '_' || c >= 128 }
+
+priv fn highlight_is_ident(c: u8) -> bool { highlight_is_alnum(c) || c == '_' || c >= 128 }
+
+priv fn highlight_is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn highlight_is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn highlight_is_operator(c: u8) -> bool {
+    match c {
+        '+' | '-' | '*' | '/' | '%' | '=' | '&' | '|' | '^' | '!' | '<' | '>' | '~' | '?' | ':' | '.' | '@' | '#' | '\\' => true,
+        _ => false,
+    }
+}
+
+priv fn highlight_is_punct(c: u8) -> bool {
+    match c {
+        '(' | ')' | '{' | '}' | '[' | ']' | ',' | ';' => true,
+        _ => false,
+    }
+}
+
+priv fn highlight_has_byte(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn highlight_skip_space(line: str, from: u64, to: u64) -> u64 {
+    let j: u64 = from
+    while j < to && highlight_is_space(line.byte(j)) { j += 1 }
+    j
+}
+
+/// Whether `needle` occurs at `at` and ends at or before `to`.
+priv fn highlight_at(line: str, at: u64, to: u64, needle: str) -> bool {
+    needle.len() > 0 && at + needle.len() <= to && std.text.matches_at(line, at, needle)
+}
+
+/// The first `at >= from` with `needle` ending at or before `to`.
+priv fn highlight_find(line: str, needle: str, from: u64, to: u64) -> Option<u64> {
+    let m: u64 = needle.len()
+    if m == 0 || to < m { return .None }
+    let first: u8 = needle.byte(0)
+    let j: u64 = from
+    while j + m <= to {
+        if line.byte(j) == first && std.text.matches_at(line, j, needle) { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+/// Like `highlight_find`, ignoring ASCII case; `needle` must be lowercase.
+priv fn highlight_find_ci(line: str, needle: str, from: u64, to: u64) -> Option<u64> {
+    let m: u64 = needle.len()
+    if m == 0 || to < m { return .None }
+    let j: u64 = from
+    while j + m <= to {
+        let hit: bool = for k in 0..m {
+            if lang_lower(line.byte(j + k)) != needle.byte(k) { break false }
+        } else {
+            true
+        }
+        if hit { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+priv fn highlight_ident_end(row: LangRow, line: str, from: u64, to: u64) -> u64 {
+    let j: u64 = from
+    while j < to {
+        let c: u8 = line.byte(j)
+        if highlight_is_ident(c) || (c < 128 && highlight_has_byte(row.spec.ident_extra, c)) {
+            j += 1
+        } else {
+            break
+        }
+    }
+    j
+}
+
+/// The end of a number literal at `from`: digits, letters (hex, suffixes, `i`), `_`, a `.`
+/// before a digit, and an exponent sign after `e` (or `p` in hex).
+priv fn highlight_number_end(line: str, from: u64, to: u64) -> u64 {
+    let hex: bool = from + 1 < to && line.byte(from) == '0' && lang_lower(line.byte(from + 1)) == 'x'
+    let j: u64 = from
+    while j < to {
+        let c: u8 = line.byte(j)
+        if highlight_is_alnum(c) || c == '_' {
+            j += 1
+        } else if c == '.' && j + 1 < to && highlight_is_digit(line.byte(j + 1)) {
+            j += 1
+        } else if (c == '+' || c == '-') && j > from {
+            let p: u8 = lang_lower(line.byte(j - 1))
+            if (!hex && p == 'e') || (hex && p == 'p') { j += 1 } else { break }
+        } else {
+            break
+        }
+    }
+    j
+}
+
+// ---- comments and strings shared by the rule modes --------------------------------------------
+
+/// Resumes a cross-line block comment or string at `from`; returns where normal lexing resumes.
+priv fn highlight_resume(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    if rule.ctx is .BlockComment(k) {
+        let .Some(d) = row.spec.block_comments.get_view(k.to_u64()) else {
+            rule.ctx = .Normal
+            return from
+        }
+        if highlight_find(line, d.close, from, to) is .Some(p) {
+            let end: u64 = p + d.close.len()
+            highlight_emit(mut out, from, end, .Comment)
+            rule.ctx = .Normal
+            return end
+        }
+        highlight_emit(mut out, from, to, .Comment)
+        return to
+    }
+    if rule.ctx is .Quote(k) {
+        let .Some(d) = row.spec.strings.get_view(k.to_u64()) else {
+            rule.ctx = .Normal
+            return from
+        }
+        let (end, closed) = highlight_quote_end(line, d, from, to)
+        highlight_emit(mut out, from, end, .StringLit)
+        if closed { rule.ctx = .Normal }
+        return end
+    }
+    from
+}
+
+/// Scans a string body from `from` (just past its opener): the exclusive end and whether the
+/// closing delimiter was seen before `to`.
+priv fn highlight_quote_end(line: str, d: LangDelim, from: u64, to: u64) -> (u64, bool) {
+    let j: u64 = from
+    while j < to {
+        let c: u8 = line.byte(j)
+        if d.escapes && c == '\\' {
+            j = if j + 2 < to { j + 2 } else { to }
+        } else if highlight_at(line, j, to, d.close) {
+            return (j + d.close.len(), true)
+        } else {
+            j += 1
+        }
+    }
+    (to, false)
+}
+
+/// Lexes a comment or string starting at `at`, if one does; returns its end (`at` when none).
+priv fn highlight_opener(row: LangRow, mut rule: HlRule, line: str, at: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let best_block: u64 = 0
+    let best_block_len: u64 = 0
+    for k in 0..row.spec.block_comments.len() {
+        let len: u64 = row.spec.block_comments[k].open.len()
+        if len > best_block_len && highlight_at(line, at, to, row.spec.block_comments[k].open) {
+            best_block = k
+            best_block_len = len
+        }
+    }
+    let best_line_len: u64 = 0
+    for c in row.spec.line_comments {
+        if c.len() > best_line_len && highlight_at(line, at, to, c) { best_line_len = c.len() }
+    }
+    if best_line_len > best_block_len {
+        highlight_emit(mut out, at, to, .Comment)
+        return to
+    }
+    if best_block_len > 0 {
+        let close_len: u64 = row.spec.block_comments[best_block].close.len()
+        if highlight_find(line, row.spec.block_comments[best_block].close, at + best_block_len, to) is .Some(p) {
+            let end: u64 = p + close_len
+            highlight_emit(mut out, at, end, .Comment)
+            return end
+        }
+        highlight_emit(mut out, at, to, .Comment)
+        rule.ctx = .BlockComment(best_block.to_u8())
+        return to
+    }
+    let best_str: u64 = 0
+    let best_str_len: u64 = 0
+    for k in 0..row.spec.strings.len() {
+        let len: u64 = row.spec.strings[k].open.len()
+        if len > best_str_len && highlight_at(line, at, to, row.spec.strings[k].open) {
+            best_str = k
+            best_str_len = len
+        }
+    }
+    if best_str_len == 0 { return at }
+    let (end, closed) = highlight_quote_end(line, row.spec.strings[best_str], at + best_str_len, to)
+    highlight_emit(mut out, at, end, .StringLit)
+    if !closed && row.spec.strings[best_str].multiline { rule.ctx = .Quote(best_str.to_u8()) }
+    end
+}
+
+/// Whether any comment or string of `row` opens at `at`.
+priv fn highlight_opens_at(row: LangRow, line: str, at: u64, to: u64) -> bool {
+    if !lang_row_opens(row, line.byte(at)) { return false }
+    for c in row.spec.line_comments {
+        if highlight_at(line, at, to, c) { return true }
+    }
+    for d in row.spec.block_comments {
+        if highlight_at(line, at, to, d.open) { return true }
+    }
+    for d in row.spec.strings {
+        if highlight_at(line, at, to, d.open) { return true }
+    }
+    false
+}
+
+// ---- the table-driven code lexer --------------------------------------------------------------
+
+/// What the previous word on the line declares: `1` a type name follows, `2` a function name.
+priv fn highlight_def_word(line: str, from: u64, to: u64) -> u8 {
+    let n: u64 = to - from
+    if n < 2 || n > 9 { return 0 }
+    for w in HIGHLIGHT_TYPE_INTRO {
+        if w.len() == n && std.text.matches_at(line, from, w) { return 1 }
+    }
+    for w in HIGHLIGHT_FUNC_INTRO {
+        if w.len() == n && std.text.matches_at(line, from, w) { return 2 }
+    }
+    0
+}
+
+priv const HIGHLIGHT_TYPE_INTRO: [str; 13] = [
+    "type", "struct", "class", "interface", "enum", "trait", "union", "record", "object", "protocol",
+    "extension", "module", "impl",
+]
+
+priv const HIGHLIGHT_FUNC_INTRO: [str; 8] = ["func", "fn", "def", "function", "fun", "proc", "sub", "macro"]
+
+/// The tone of the identifier `line[from..end]`.
+priv fn highlight_word_tone(row: LangRow, line: str, from: u64, end: u64, to: u64, intro: u8, after_dot: bool) -> syntax.Tone {
+    let next: u64 = highlight_skip_space(line, end, to)
+    let call: bool = row.spec.call_is_function && next < to && line.byte(next) == '('
+    if after_dot { return if call { .Function } else { .Property } }
+    if lang_row_word_tone(row, line, from, end) is .Some(tone) { return tone }
+    if intro == 1 { return .Type }
+    if intro == 2 || call { return .Function }
+    if row.spec.capitalized_types && highlight_is_upper(line.byte(from)) {
+        let lower: bool = for k in from..end {
+            if highlight_is_lower(line.byte(k)) { break true }
+        } else {
+            false
+        }
+        if lower { return .Type }
+        if end - from >= 2 { return .Constant }
+    }
+    .Variable
+}
+
+/// The end of a sigil variable at `at` (`$x`, `${x}`, `$(x)`, `$@`, `@ivar`), or `at` when none.
+priv fn highlight_sigil_end(row: LangRow, line: str, at: u64, to: u64) -> u64 {
+    if at + 1 >= to { return at }
+    let c: u8 = line.byte(at + 1)
+    let sigil: u8 = line.byte(at)
+    if c == sigil && sigil == '@' {
+        return if at + 2 < to && highlight_is_ident_start(line.byte(at + 2)) { highlight_ident_end(row, line, at + 2, to) } else { at }
+    }
+    if highlight_is_ident_start(c) { return highlight_ident_end(row, line, at + 1, to) }
+    if c == '{' || c == '(' {
+        let close: u8 = if c == '{' { '}' } else { ')' }
+        let depth: u64 = 0
+        let j: u64 = at + 1
+        while j < to {
+            let b: u8 = line.byte(j)
+            if b == c { depth += 1 }
+            if b == close {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return to
+    }
+    if sigil == '$' && (highlight_is_digit(c) || highlight_has_byte("@<^?*%+!#$-", c)) { return at + 2 }
+    at
+}
+
+/// The previous token on a line, for `LangSpec.postfix_types` (Go) type positions.
+@derive(Copy, Eq)
+priv enum HlPrev {
+    /// Line start, `(`, `[`, `{`, `,` or `;`.
+    Open,
+    /// A plain name (variable, type or field), or `chan`.
+    Name,
+    /// `)`.
+    Close,
+    /// `]` (`[]T`, `map[K]V`, `[4]T`).
+    Bracket,
+    /// `*` or `...` after a name or `)`: a pointer or variadic type follows.
+    Star,
+    /// `*` after an opener: a pointer type before a capitalized name, else a dereference.
+    MaybeStar,
+    Other,
+}
+
+/// The tone of a plain name at `line[at..end]` in a `postfix_types` language, and whether the name
+/// after the following `.` is a qualified type (`http.Handler`).
+priv fn highlight_postfix_tone(line: str, at: u64, end: u64, to: u64, tone: syntax.Tone, prev: HlPrev, gap: bool, carry: bool) -> (syntax.Tone, bool) {
+    let cap: bool = highlight_is_upper(line.byte(at))
+    let literal: bool = cap && end < to && line.byte(end) == '{'
+    if tone is .Property { return (if carry || literal { .Type } else { .Property }, false) }
+    if !(tone is .Variable) { return (tone, false) }
+    let type_pos: bool = match prev {
+        .Name | .Close => gap,
+        .Bracket | .Star => !gap,
+        .MaybeStar => !gap && cap,
+        .Open | .Other => false,
+    }
+    if type_pos && end + 1 < to && line.byte(end) == '.' && highlight_is_ident_start(line.byte(end + 1)) { return (.Variable, true) }
+    if type_pos || literal { return (.Type, false) }
+    (tone, false)
+}
+
+priv fn highlight_code(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    let i: u64 = highlight_resume(row, mut rule, line, from, to, mut out)
+    let intro: u8 = 0
+    let after_dot: bool = false
+    let postfix: bool = row.spec.postfix_types
+    let prev: HlPrev = .Open
+    let prev_end: u64 = i
+    let carry: bool = false
+    while i < to {
+        let c: u8 = line.byte(i)
+        if highlight_is_space(c) {
+            let j: u64 = highlight_skip_space(line, i, to)
+            highlight_emit(mut out, i, j, .Space)
+            i = j
+            continue
+        }
+        let gap: bool = i > prev_end
+        if lang_row_opens(row, c) {
+            let j: u64 = highlight_opener(row, mut rule, line, i, to, mut out)
+            if j > i {
+                i = j
+                intro = 0
+                after_dot = false
+                prev = .Other
+                prev_end = j
+                carry = false
+                continue
+            }
+        }
+        if highlight_is_digit(c) || (c == '.' && !after_dot && i + 1 < to && highlight_is_digit(line.byte(i + 1))) {
+            let j: u64 = highlight_number_end(line, i, to)
+            highlight_emit(mut out, i, j, .Number)
+            i = j
+            intro = 0
+            after_dot = false
+            prev = .Other
+            prev_end = j
+            carry = false
+            continue
+        }
+        if highlight_is_ident_start(c) {
+            let j: u64 = highlight_ident_end(row, line, i, to)
+            let tone: syntax.Tone = highlight_word_tone(row, line, i, j, to, intro, after_dot)
+            if postfix {
+                let (t2, next_carry) = highlight_postfix_tone(line, i, j, to, tone, prev, gap, carry)
+                tone = t2
+                carry = next_carry
+                let chan: bool = j - i == 4 && std.text.matches_at(line, i, "chan")
+                let named: bool = tone is .Variable | .Type | .Property
+                prev = if chan || named { .Name } else { .Other }
+            }
+            highlight_emit(mut out, i, j, tone)
+            intro = highlight_def_word(line, i, j)
+            after_dot = false
+            prev_end = j
+            i = j
+            continue
+        }
+        if c < 128 && highlight_has_byte(row.spec.sigils, c) {
+            let j: u64 = highlight_sigil_end(row, line, i, to)
+            if j > i {
+                highlight_emit(mut out, i, j, .Parameter)
+                i = j
+                intro = 0
+                after_dot = false
+                prev = .Other
+                prev_end = j
+                carry = false
+                continue
+            }
+        }
+        if c == '@' && i + 1 < to && highlight_is_ident_start(line.byte(i + 1)) {
+            let j: u64 = highlight_ident_end(row, line, i + 1, to)
+            let next: u64 = highlight_skip_space(line, j, to)
+            let tone: syntax.Tone = if next < to && line.byte(next) == '(' { .Function } else { .Keyword }
+            highlight_emit(mut out, i, j, tone)
+            i = j
+            intro = 0
+            after_dot = false
+            prev = .Other
+            prev_end = j
+            carry = false
+            continue
+        }
+        if highlight_is_operator(c) {
+            let j: u64 = i + 1
+            while j < to && highlight_is_operator(line.byte(j)) && !highlight_opens_at(row, line, j, to) { j += 1 }
+            highlight_emit(mut out, i, j, .Operator)
+            after_dot = line.byte(j - 1) == '.' && !(j - i >= 2 && line.byte(j - 2) == '.')
+            intro = 0
+            if postfix {
+                let star: bool = (j - i == 1 && c == '*') || (j - i == 3 && std.text.matches_at(line, i, "..."))
+                prev = if !star {
+                    .Other
+                } else if prev is .Name | .Close {
+                    if gap { .Star } else { .Other }
+                } else if prev is .Bracket {
+                    if gap { .Other } else { .Star }
+                } else if prev is .Open {
+                    .MaybeStar
+                } else {
+                    .Other
+                }
+                carry = carry && j - i == 1 && c == '.'
+            }
+            prev_end = j
+            i = j
+            continue
+        }
+        if highlight_is_punct(c) {
+            highlight_emit(mut out, i, i + 1, .Punctuation)
+        } else {
+            highlight_emit(mut out, i, i + 1, .Plain)
+        }
+        prev = if c == ')' { .Close } else if c == ']' { .Bracket } else if c == '(' || c == '[' || c == '{' || c == ',' || c == ';' { .Open } else { .Other }
+        prev_end = i + 1
+        carry = false
+        intro = 0
+        after_dot = false
+        i += 1
+    }
+}
+
+// ---- embedded code -----------------------------------------------------------------------------
+
+/// The state embedded code in language `id` starts in (`Absent` for plain text and the
+/// embedding modes themselves, which do not nest).
+priv fn highlight_sub_start(t: LangTable, id: LangId) -> HlSub {
+    let i: u64 = highlight_row_index(t, id)
+    if i == 0 { return .Absent }
+    if !t.rows[i].spec.pkg_syntax.is_empty() { return .Lex(syntax.start(t.rows[i].spec.pkg_syntax)) }
+    if t.rows[i].spec.mode is .Markdown | .Markup | .Plain { return .Absent }
+    .Rule { lang: i.to_u32(), rule: HlRule {} }
+}
+
+/// Highlights `line[from..to]` as embedded code with state `sub`; `fallback` tones the whole
+/// range when there is no embedded language.
+priv fn highlight_sub(t: LangTable, mut sub: HlSub, line: str, from: u64, to: u64, fallback: syntax.Tone, mut out: Vec<syntax.Span>) {
+    if from >= to { return }
+    let cur: HlSub = sub
+    match cur {
+        .Absent => highlight_emit(mut out, from, to, fallback),
+        .Lex(lx) => {
+            let l: syntax.Lexer = lx
+            if from == 0 && out.is_empty() {
+                if to == line.len() {
+                    syntax.lex_line(mut l, line, mut out)
+                } else {
+                    let head: view str = line[0..to]
+                    syntax.lex_line(mut l, head, mut out)
+                }
+            } else {
+                let part: view str = line[from..to]
+                let tmp: Vec<syntax.Span> = []
+                syntax.lex_line(mut l, part, mut tmp)
+                for s in tmp { highlight_emit(mut out, s.start + from, s.end + from, s.tone) }
+            }
+            sub = .Lex(l)
+        },
+        .Rule { lang, rule } => {
+            let r: HlRule = rule
+            let i: u64 = if lang.to_u64() < t.rows.len() { lang.to_u64() } else { 0 }
+            highlight_rule_range(t.rows[i], mut r, line, from, to, mut out)
+            sub = .Rule { lang, rule: r }
+        },
+    }
+}
+
+// ---- Markdown ----------------------------------------------------------------------------------
+
+priv fn highlight_markdown(t: LangTable, row: LangRow, mut st: HlState, line: str, mut out: Vec<syntax.Span>) {
+    let n: u64 = line.len()
+    if st.rule.ctx is .Fence { mark, len } {
+        if highlight_md_fence_run(line, mark) >= len.to_u64() {
+            let lead: u64 = highlight_skip_space(line, 0, n)
+            highlight_emit(mut out, 0, lead, .Space)
+            highlight_emit(mut out, lead, n, .Punctuation)
+            st = HlState {}
+            return
+        }
+        highlight_sub(t, mut st.sub, line, 0, n, .StringLit, mut out)
+        return
+    }
+    let start: u64 = highlight_resume(row, mut st.rule, line, 0, n, mut out)
+    if start > 0 {
+        highlight_md_inline(row, mut st.rule, line, start, n, .Plain, mut out)
+        return
+    }
+    let lead: u64 = highlight_skip_space(line, 0, n)
+    highlight_emit(mut out, 0, lead, .Space)
+    if lead == n { return }
+    let c: u8 = line.byte(lead)
+    if (c == '`' || c == '~') && lead < 4 {
+        let run: u64 = highlight_md_run(line, lead, n, c)
+        if run >= 3 && !(c == '`' && highlight_find(line, "`", lead + run, n) is .Some(_)) {
+            highlight_emit(mut out, lead, lead + run, .Punctuation)
+            let info: u64 = highlight_skip_space(line, lead + run, n)
+            highlight_emit(mut out, lead + run, info, .Space)
+            let word_end: u64 = info
+            while word_end < n && !highlight_is_space(line.byte(word_end)) && line.byte(word_end) != '{' && line.byte(word_end) != ',' { word_end += 1 }
+            highlight_emit(mut out, info, n, .Type)
+            let word: view str = line[info..word_end]
+            let sub: HlSub = if t.by_name(word) is .Some(id) { highlight_sub_start(t, id) } else { .Absent }
+            st = HlState { rule: HlRule { ctx: .Fence { mark: c, len: if run > 255 { 255 } else { run.to_u8() } } }, sub }
+            return
+        }
+    }
+    if c == '#' {
+        let run: u64 = highlight_md_run(line, lead, n, '#')
+        if run <= 6 && (lead + run == n || highlight_is_space(line.byte(lead + run))) {
+            highlight_emit(mut out, lead, lead + run, .Punctuation)
+            highlight_emit(mut out, lead + run, n, .Keyword)
+            return
+        }
+    }
+    if highlight_md_is_rule(line, lead, n) {
+        highlight_emit(mut out, lead, n, .Punctuation)
+        return
+    }
+    let i: u64 = lead
+    let base: syntax.Tone = .Plain
+    while i < n && line.byte(i) == '>' {
+        let j: u64 = highlight_skip_space(line, i + 1, n)
+        highlight_emit(mut out, i, i + 1, .Punctuation)
+        highlight_emit(mut out, i + 1, j, .Space)
+        base = .Comment
+        i = j
+    }
+    i = highlight_md_list_marker(line, i, n, mut out)
+    if base is .Plain && i < n && line.byte(i) == '[' {
+        if highlight_find(line, "]:", i, n) is .Some(p) {
+            highlight_emit(mut out, i, p + 1, .Function)
+            highlight_emit(mut out, p + 1, p + 2, .Operator)
+            let u: u64 = highlight_skip_space(line, p + 2, n)
+            highlight_emit(mut out, p + 2, u, .Space)
+            highlight_emit(mut out, u, n, .Info)
+            return
+        }
+    }
+    highlight_md_inline(row, mut st.rule, line, i, n, base, mut out)
+}
+
+priv fn highlight_md_run(line: str, from: u64, to: u64, c: u8) -> u64 {
+    let j: u64 = from
+    while j < to && line.byte(j) == c { j += 1 }
+    j - from
+}
+
+/// The length of a closing fence run of `mark` on `line` (0 when the line is not only a fence).
+priv fn highlight_md_fence_run(line: str, mark: u8) -> u64 {
+    let n: u64 = line.len()
+    let lead: u64 = highlight_skip_space(line, 0, n)
+    if lead >= 4 { return 0 }
+    let run: u64 = highlight_md_run(line, lead, n, mark)
+    if highlight_skip_space(line, lead + run, n) != n { return 0 }
+    run
+}
+
+/// A thematic break or setext underline: three or more of one of `-*_=`, spaces allowed.
+priv fn highlight_md_is_rule(line: str, from: u64, to: u64) -> bool {
+    let c: u8 = line.byte(from)
+    if c != '-' && c != '*' && c != '_' && c != '=' { return false }
+    let count: u64 = 0
+    for j in from..to {
+        let b: u8 = line.byte(j)
+        if b == c {
+            count += 1
+        } else if !highlight_is_space(b) {
+            return false
+        }
+    }
+    count >= 3
+}
+
+/// Tones a list marker (`-`, `*`, `+`, `1.`, `1)`) and task box at `at`; returns where text starts.
+priv fn highlight_md_list_marker(line: str, at: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    if at >= to { return at }
+    let c: u8 = line.byte(at)
+    let end: u64 = at
+    if (c == '-' || c == '*' || c == '+') && at + 1 < to && highlight_is_space(line.byte(at + 1)) {
+        end = at + 1
+    } else if highlight_is_digit(c) {
+        let j: u64 = at
+        while j < to && j - at < 9 && highlight_is_digit(line.byte(j)) { j += 1 }
+        if j + 1 < to && (line.byte(j) == '.' || line.byte(j) == ')') && highlight_is_space(line.byte(j + 1)) { end = j + 1 }
+    }
+    if end == at { return at }
+    highlight_emit(mut out, at, end, .Operator)
+    let text: u64 = highlight_skip_space(line, end, to)
+    highlight_emit(mut out, end, text, .Space)
+    if text + 2 < to && line.byte(text) == '[' && line.byte(text + 2) == ']' && highlight_has_byte(" xX", line.byte(text + 1)) {
+        highlight_emit(mut out, text, text + 3, .Keyword)
+        return text + 3
+    }
+    text
+}
+
+/// The first position `>= from` holding `c` (or `to`), memoized in `cache` (`found + 1`, `0` unknown)
+/// so repeated searches over one line stay linear.
+priv fn highlight_md_next(line: str, c: u8, from: u64, to: u64, mut cache: u64) -> u64 {
+    if cache > 0 && cache - 1 >= from { return cache - 1 }
+    let j: u64 = from
+    while j < to && line.byte(j) != c { j += 1 }
+    cache = j + 1
+    j
+}
+
+/// Inline Markdown on `line[from..to]`: code spans, emphasis, links, autolinks, HTML and comments.
+priv fn highlight_md_inline(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, base: syntax.Tone, mut out: Vec<syntax.Span>) {
+    let cache_star: u64 = 0
+    let cache_under: u64 = 0
+    let cache_close: u64 = 0
+    let cache_paren: u64 = 0
+    let cache_angle: u64 = 0
+    let tick_fail: u64 = 0
+    let i: u64 = from
+    while i < to {
+        let c: u8 = line.byte(i)
+        if c == '\\' && i + 1 < to && line.byte(i + 1) < 128 && !highlight_is_alnum(line.byte(i + 1)) {
+            highlight_emit(mut out, i, i + 2, base)
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let r: u64 = highlight_md_run(line, i, to, '`')
+            let end: u64 = if r < 64 && (tick_fail >> r) & 1 == 0 { highlight_md_code_end(line, i + r, to, r) } else { 0 }
+            if end > 0 {
+                highlight_emit(mut out, i, end, .StringLit)
+                i = end
+            } else {
+                if r < 64 { tick_fail = tick_fail | (1u64 << r) }
+                highlight_emit(mut out, i, i + r, base)
+                i += r
+            }
+            continue
+        }
+        if c == '*' || c == '_' {
+            let r: u64 = highlight_md_run(line, i, to, c)
+            let k: u64 = if r > 2 { 2 } else { r }
+            let open_ok: bool = i + r < to && !highlight_is_space(line.byte(i + r))
+                && !(c == '_' && i > 0 && highlight_is_alnum(line.byte(i - 1)))
+            if open_ok {
+                let close: u64 = if c == '*' { highlight_md_next(line, c, i + r, to, mut cache_star) } else { highlight_md_next(line, c, i + r, to, mut cache_under) }
+                if close < to && highlight_md_run(line, close, to, c) >= k && !highlight_is_space(line.byte(close - 1)) {
+                    let end: u64 = close + highlight_md_run(line, close, to, c)
+                    highlight_emit(mut out, i, end, if k >= 2 { .Constant } else { .Parameter })
+                    i = end
+                    continue
+                }
+            }
+            highlight_emit(mut out, i, i + r, base)
+            i += r
+            continue
+        }
+        if c == '[' || (c == '!' && i + 1 < to && line.byte(i + 1) == '[') {
+            let open: u64 = if c == '!' { i + 1 } else { i }
+            let close: u64 = highlight_md_next(line, ']', open + 1, to, mut cache_close)
+            if close < to && close + 1 < to && line.byte(close + 1) == '(' {
+                let paren: u64 = highlight_md_next(line, ')', close + 2, to, mut cache_paren)
+                if paren < to {
+                    highlight_emit(mut out, i, close + 1, .Function)
+                    highlight_emit(mut out, close + 1, paren + 1, .Info)
+                    i = paren + 1
+                    continue
+                }
+            }
+            if close < to && close + 1 < to && line.byte(close + 1) == '[' {
+                let end: u64 = highlight_md_next(line, ']', close + 2, to, mut cache_close)
+                if end < to {
+                    highlight_emit(mut out, i, close + 1, .Function)
+                    highlight_emit(mut out, close + 1, end + 1, .Info)
+                    i = end + 1
+                    continue
+                }
+            }
+            highlight_emit(mut out, i, open + 1, base)
+            i = open + 1
+            continue
+        }
+        if c == '<' {
+            if highlight_at(line, i, to, "<!--") {
+                let j: u64 = highlight_opener(row, mut rule, line, i, to, mut out)
+                if j > i {
+                    i = j
+                    continue
+                }
+            }
+            let close: u64 = highlight_md_next(line, '>', i + 1, to, mut cache_angle)
+            if close < to && i + 1 < to && (highlight_is_alpha(line.byte(i + 1)) || line.byte(i + 1) == '/') {
+                let url: bool = highlight_find(line, "://", i, close) is .Some(_)
+                highlight_emit(mut out, i, close + 1, if url { .Info } else { .Type })
+                i = close + 1
+                continue
+            }
+            highlight_emit(mut out, i, i + 1, base)
+            i += 1
+            continue
+        }
+        if c == 'h' && (i == from || !highlight_is_alnum(line.byte(i - 1))) && (highlight_at(line, i, to, "https://") || highlight_at(line, i, to, "http://")) {
+            let j: u64 = i
+            while j < to && !highlight_is_space(line.byte(j)) && line.byte(j) != ')' && line.byte(j) != '>' { j += 1 }
+            highlight_emit(mut out, i, j, .Info)
+            i = j
+            continue
+        }
+        if c == '|' {
+            highlight_emit(mut out, i, i + 1, .Punctuation)
+            i += 1
+            continue
+        }
+        let j: u64 = i + 1
+        while j < to && !highlight_has_byte("\\`*_[!<h|", line.byte(j)) { j += 1 }
+        highlight_emit(mut out, i, j, base)
+        i = j
+    }
+}
+
+/// The end of a code span whose opening run of `r` backticks ends at `from`, or `0` when no
+/// run of exactly `r` backticks closes it on this line.
+priv fn highlight_md_code_end(line: str, from: u64, to: u64, r: u64) -> u64 {
+    let j: u64 = from
+    while j < to {
+        if line.byte(j) == '`' {
+            let run: u64 = highlight_md_run(line, j, to, '`')
+            if run == r { return j + run }
+            j += run
+        } else {
+            j += 1
+        }
+    }
+    0
+}
+
+// ---- HTML / XML --------------------------------------------------------------------------------
+
+priv fn highlight_markup(t: LangTable, row: LangRow, mut st: HlState, line: str, mut out: Vec<syntax.Span>) {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n {
+        if st.rule.ctx is .Embed(kind) {
+            let close: str = if kind == 1 { "</script" } else { "</style" }
+            let end: u64 = highlight_find_ci(line, close, i, n) ?? n
+            highlight_sub(t, mut st.sub, line, i, end, .Plain, mut out)
+            if end == n { return }
+            st = HlState {}
+            i = end
+            continue
+        }
+        if st.rule.ctx is .BlockComment(_) {
+            i = highlight_resume(row, mut st.rule, line, i, n, mut out)
+            continue
+        }
+        if st.rule.ctx is .TagQuote(q) {
+            let j: u64 = i
+            while j < n && line.byte(j) != q { j += 1 }
+            if j < n {
+                highlight_emit(mut out, i, j + 1, .StringLit)
+                st.rule.ctx = .Tag
+                i = j + 1
+            } else {
+                highlight_emit(mut out, i, n, .StringLit)
+                i = n
+            }
+            continue
+        }
+        if st.rule.ctx is .Tag {
+            i = highlight_markup_attrs(t, mut st, line, i, n, mut out)
+            continue
+        }
+        i = highlight_markup_text(row, mut st, line, i, n, mut out)
+    }
+}
+
+/// Text, entities and tag openings until a tag's attributes start (or the line ends).
+priv fn highlight_markup_text(row: LangRow, mut st: HlState, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let i: u64 = from
+    while i < to {
+        let c: u8 = line.byte(i)
+        if c == '&' {
+            let j: u64 = i + 1
+            while j < to && j - i < 32 && (highlight_is_alnum(line.byte(j)) || line.byte(j) == '#') { j += 1 }
+            if j < to && j > i + 1 && line.byte(j) == ';' {
+                highlight_emit(mut out, i, j + 1, .Constant)
+                i = j + 1
+            } else {
+                highlight_emit(mut out, i, i + 1, .Plain)
+                i += 1
+            }
+            continue
+        }
+        if c != '<' {
+            let j: u64 = i + 1
+            while j < to && line.byte(j) != '<' && line.byte(j) != '&' { j += 1 }
+            highlight_emit(mut out, i, j, .Plain)
+            i = j
+            continue
+        }
+        if highlight_at(line, i, to, "<!--") {
+            return highlight_opener(row, mut st.rule, line, i, to, mut out)
+        }
+        if highlight_at(line, i, to, "<![CDATA[") {
+            let end: u64 = if highlight_find(line, "]]>", i, to) is .Some(p) { p + 3 } else { to }
+            highlight_emit(mut out, i, end, .StringLit)
+            i = end
+            continue
+        }
+        if highlight_at(line, i, to, "<!") || highlight_at(line, i, to, "<?") {
+            let close: str = if line.byte(i + 1) == '?' { "?>" } else { ">" }
+            let end: u64 = if highlight_find(line, close, i, to) is .Some(p) { p + close.len() } else { to }
+            highlight_emit(mut out, i, end, if close == ">" { .Keyword } else { .Info })
+            i = end
+            continue
+        }
+        let name: u64 = if i + 1 < to && line.byte(i + 1) == '/' { i + 2 } else { i + 1 }
+        if name < to && highlight_is_ident_start(line.byte(name)) {
+            let j: u64 = name
+            while j < to && (highlight_is_ident(line.byte(j)) || highlight_has_byte("-:.", line.byte(j))) { j += 1 }
+            highlight_emit(mut out, i, name, .Punctuation)
+            highlight_emit(mut out, name, j, .Type)
+            let closing: bool = name == i + 2
+            let kind: u16 = if closing { 0 } else if j - name == 6 && highlight_find_ci(line, "script", name, j) is .Some(_) { 1 } else if j - name == 5 && highlight_find_ci(line, "style", name, j) is .Some(_) { 2 } else { 0 }
+            st.rule = HlRule { ctx: .Tag, depth: kind }
+            return j
+        }
+        highlight_emit(mut out, i, i + 1, .Plain)
+        i += 1
+    }
+    to
+}
+
+/// A tag's attributes until its `>`, which may open a `<script>`/`<style>` body.
+priv fn highlight_markup_attrs(t: LangTable, mut st: HlState, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let i: u64 = from
+    while i < to {
+        let c: u8 = line.byte(i)
+        if highlight_is_space(c) {
+            let j: u64 = highlight_skip_space(line, i, to)
+            highlight_emit(mut out, i, j, .Space)
+            i = j
+            continue
+        }
+        if c == '>' || (c == '/' && i + 1 < to && line.byte(i + 1) == '>') {
+            let end: u64 = if c == '>' { i + 1 } else { i + 2 }
+            highlight_emit(mut out, i, end, .Punctuation)
+            let kind: u16 = if c == '>' { st.rule.depth } else { 0 }
+            if kind == 0 {
+                st = HlState {}
+            } else {
+                let lang: Option<LangId> = if kind == 1 { t.by_id("javascript") } else { t.by_id("css") }
+                let sub: HlSub = if lang is .Some(id) { highlight_sub_start(t, id) } else { .Absent }
+                st = HlState { rule: HlRule { ctx: .Embed(kind.to_u8()) }, sub }
+            }
+            return end
+        }
+        if c == '"' || c == '\'' {
+            let j: u64 = i + 1
+            while j < to && line.byte(j) != c { j += 1 }
+            if j < to {
+                highlight_emit(mut out, i, j + 1, .StringLit)
+                i = j + 1
+            } else {
+                highlight_emit(mut out, i, to, .StringLit)
+                st.rule.ctx = .TagQuote(c)
+                return to
+            }
+            continue
+        }
+        if c == '=' {
+            highlight_emit(mut out, i, i + 1, .Operator)
+            i += 1
+            continue
+        }
+        let j: u64 = i + 1
+        while j < to && !highlight_is_space(line.byte(j)) && !highlight_has_byte("=>\"'/", line.byte(j)) { j += 1 }
+        highlight_emit(mut out, i, j, if c == '/' { .Punctuation } else { .Property })
+        i = j
+    }
+    to
+}
+
+// ---- CSS / SCSS --------------------------------------------------------------------------------
+
+/// Whether the statement at `from` is a selector: a `{` comes before any `;` or `}` on the line,
+/// or the line ends without one and has no `:` declaration shape.
+priv fn highlight_css_is_selector(line: str, from: u64, to: u64) -> bool {
+    let colon: bool = false
+    for j in from..to {
+        let c: u8 = line.byte(j)
+        if c == '{' { return true }
+        if c == ';' || c == '}' { return false }
+        if c == ':' && j + 1 < to && highlight_is_space(line.byte(j + 1)) { colon = true }
+    }
+    !colon
+}
+
+priv fn highlight_css(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    let i: u64 = highlight_resume(row, mut rule, line, from, to, mut out)
+    let known: bool = false
+    let selector: bool = rule.depth == 0
+    while i < to {
+        let c: u8 = line.byte(i)
+        if highlight_is_space(c) {
+            let j: u64 = highlight_skip_space(line, i, to)
+            highlight_emit(mut out, i, j, .Space)
+            i = j
+            continue
+        }
+        if lang_row_opens(row, c) {
+            let j: u64 = highlight_opener(row, mut rule, line, i, to, mut out)
+            if j > i {
+                i = j
+                continue
+            }
+        }
+        if c == '{' || c == '}' || c == ';' {
+            if c == '{' && rule.depth < 65535 { rule.depth += 1 }
+            if c == '}' && rule.depth > 0 { rule.depth -= 1 }
+            rule.value = false
+            known = false
+            selector = rule.depth == 0
+            highlight_emit(mut out, i, i + 1, .Punctuation)
+            i += 1
+            continue
+        }
+        if !rule.value && !known && rule.depth > 0 {
+            selector = highlight_css_is_selector(line, i, to)
+            known = true
+        }
+        if c == '@' && i + 1 < to && highlight_is_ident_start(line.byte(i + 1)) {
+            let j: u64 = highlight_ident_end(row, line, i + 1, to)
+            highlight_emit(mut out, i, j, .Keyword)
+            rule.value = true
+            i = j
+            continue
+        }
+        if c < 128 && highlight_has_byte(row.spec.sigils, c) && i + 1 < to && highlight_is_ident_start(line.byte(i + 1)) {
+            let j: u64 = highlight_ident_end(row, line, i + 1, to)
+            highlight_emit(mut out, i, j, .Parameter)
+            i = j
+            continue
+        }
+        if rule.value {
+            i = highlight_css_value_token(row, mut rule, line, i, to, mut out)
+            continue
+        }
+        if selector {
+            i = highlight_css_selector_token(row, line, i, to, mut out)
+            continue
+        }
+        if highlight_is_ident_start(c) || c == '-' {
+            let j: u64 = highlight_ident_end(row, line, i, to)
+            highlight_emit(mut out, i, j, .Property)
+            i = j
+            continue
+        }
+        if c == ':' { rule.value = true }
+        highlight_emit(mut out, i, i + 1, if c == ':' { .Operator } else { .Plain })
+        i += 1
+    }
+}
+
+priv fn highlight_css_selector_token(row: LangRow, line: str, at: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let c: u8 = line.byte(at)
+    if (c == '.' || c == '#' || c == ':') && at + 1 < to {
+        let start: u64 = if c == ':' && line.byte(at + 1) == ':' { at + 2 } else { at + 1 }
+        if start < to && (highlight_is_ident_start(line.byte(start)) || line.byte(start) == '-') {
+            let j: u64 = highlight_ident_end(row, line, start, to)
+            let tone: syntax.Tone = if c == '.' { .Type } else if c == '#' { .Constant } else { .Function }
+            highlight_emit(mut out, at, j, tone)
+            return j
+        }
+    }
+    if highlight_is_ident_start(c) || (c == '-' && at + 1 < to && highlight_is_ident_start(line.byte(at + 1))) {
+        let j: u64 = highlight_ident_end(row, line, at, to)
+        highlight_emit(mut out, at, j, .Keyword)
+        return j
+    }
+    if c == '[' {
+        let j: u64 = at + 1
+        while j < to && line.byte(j) != ']' { j += 1 }
+        let end: u64 = if j < to { j + 1 } else { to }
+        highlight_emit(mut out, at, end, .Property)
+        return end
+    }
+    if highlight_is_digit(c) {
+        let j: u64 = highlight_number_end(line, at, to)
+        highlight_emit(mut out, at, j, .Number)
+        return j
+    }
+    highlight_emit(mut out, at, at + 1, if highlight_is_punct(c) { .Punctuation } else { .Operator })
+    at + 1
+}
+
+priv fn highlight_css_value_token(row: LangRow, mut rule: HlRule, line: str, at: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let c: u8 = line.byte(at)
+    if highlight_is_digit(c) || ((c == '.' || c == '-' || c == '+') && at + 1 < to && highlight_is_digit(line.byte(at + 1))) {
+        let j: u64 = highlight_number_end(line, at + 1, to)
+        let end: u64 = if j < to && line.byte(j) == '%' { j + 1 } else { j }
+        highlight_emit(mut out, at, end, .Number)
+        return end
+    }
+    if c == '#' && at + 1 < to && highlight_is_alnum(line.byte(at + 1)) {
+        let j: u64 = at + 1
+        while j < to && highlight_is_alnum(line.byte(j)) { j += 1 }
+        highlight_emit(mut out, at, j, .Number)
+        return j
+    }
+    if c == '!' && at + 1 < to && highlight_is_alpha(line.byte(at + 1)) {
+        let j: u64 = highlight_ident_end(row, line, at + 1, to)
+        highlight_emit(mut out, at, j, .Keyword)
+        return j
+    }
+    if highlight_is_ident_start(c) || c == '-' {
+        let j: u64 = highlight_ident_end(row, line, at, to)
+        let tone: syntax.Tone = if j < to && line.byte(j) == '(' {
+            .Function
+        } else if lang_row_word_tone(row, line, at, j) is .Some(_) {
+            .Constant
+        } else {
+            .Variable
+        }
+        highlight_emit(mut out, at, j, tone)
+        return j
+    }
+    if c == ')' && rule.depth == 0 { rule.value = false }
+    highlight_emit(mut out, at, at + 1, if highlight_is_punct(c) { .Punctuation } else { .Operator })
+    at + 1
+}
+
+// ---- LaTeX -------------------------------------------------------------------------------------
+
+priv fn highlight_latex_close(kind: u8) -> str {
+    match kind {
+        1u8 => "$",
+        2u8 => r"$$",
+        3u8 => "\\]",
+        _ => "\\)",
+    }
+}
+
+/// Tones math from `from` until the closer of `kind`; returns its end and clears the context
+/// when closed on this line.
+priv fn highlight_latex_math(mut rule: HlRule, kind: u8, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let close: str = highlight_latex_close(kind)
+    let j: u64 = from
+    while j < to {
+        if line.byte(j) == '\\' && !(kind >= 3 && highlight_at(line, j, to, close)) {
+            j = if j + 2 < to { j + 2 } else { to }
+            continue
+        }
+        if highlight_at(line, j, to, close) {
+            let end: u64 = j + close.len()
+            highlight_emit(mut out, from, end, .Constant)
+            rule.ctx = .Normal
+            return end
+        }
+        j += 1
+    }
+    highlight_emit(mut out, from, to, .Constant)
+    rule.ctx = .Math(kind)
+    to
+}
+
+priv fn highlight_latex(mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    let i: u64 = from
+    if rule.ctx is .Math(kind) { i = highlight_latex_math(mut rule, kind, line, i, to, mut out) }
+    while i < to {
+        let c: u8 = line.byte(i)
+        if c == '%' {
+            highlight_emit(mut out, i, to, .Comment)
+            return
+        }
+        if c == '$' {
+            let kind: u8 = if i + 1 < to && line.byte(i + 1) == '$' { 2 } else { 1 }
+            highlight_emit(mut out, i, i + kind.to_u64(), .Constant)
+            i = highlight_latex_math(mut rule, kind, line, i + kind.to_u64(), to, mut out)
+            continue
+        }
+        if c == '\\' && i + 1 < to {
+            let d: u8 = line.byte(i + 1)
+            if d == '[' || d == '(' {
+                highlight_emit(mut out, i, i + 2, .Constant)
+                i = highlight_latex_math(mut rule, if d == '[' { 3 } else { 4 }, line, i + 2, to, mut out)
+                continue
+            }
+            if highlight_is_alpha(d) {
+                let j: u64 = i + 1
+                while j < to && (highlight_is_alpha(line.byte(j)) || line.byte(j) == '@') { j += 1 }
+                if j < to && line.byte(j) == '*' { j += 1 }
+                highlight_emit(mut out, i, j, .Keyword)
+                let env: bool = (j - i == 6 && std.text.matches_at(line, i, "\\begin")) || (j - i == 4 && std.text.matches_at(line, i, "\\end"))
+                if env && j < to && line.byte(j) == '{' {
+                    let k: u64 = j + 1
+                    while k < to && line.byte(k) != '}' { k += 1 }
+                    highlight_emit(mut out, j, j + 1, .Punctuation)
+                    highlight_emit(mut out, j + 1, k, .Type)
+                    i = k
+                } else {
+                    i = j
+                }
+                continue
+            }
+            highlight_emit(mut out, i, i + 2, .Operator)
+            i += 2
+            continue
+        }
+        if c == '{' || c == '}' || c == '[' || c == ']' {
+            highlight_emit(mut out, i, i + 1, .Punctuation)
+            i += 1
+            continue
+        }
+        if c == '&' || c == '~' || c == '^' || c == '_' {
+            highlight_emit(mut out, i, i + 1, .Operator)
+            i += 1
+            continue
+        }
+        if highlight_is_digit(c) {
+            let j: u64 = highlight_number_end(line, i, to)
+            highlight_emit(mut out, i, j, .Number)
+            i = j
+            continue
+        }
+        let j: u64 = i + 1
+        while j < to && !highlight_has_byte("%$\\{}[]&~^_0123456789", line.byte(j)) { j += 1 }
+        highlight_emit(mut out, i, j, .Plain)
+        i = j
+    }
+}
+
+// ---- INI and Makefile --------------------------------------------------------------------------
+
+priv fn highlight_ini(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    rule.ctx = .Normal
+    let lead: u64 = highlight_skip_space(line, from, to)
+    highlight_emit(mut out, from, lead, .Space)
+    if lead == to { return }
+    let c: u8 = line.byte(lead)
+    if c == ';' || c == '#' {
+        highlight_emit(mut out, lead, to, .Comment)
+        return
+    }
+    if c == '[' {
+        let j: u64 = lead
+        while j < to && line.byte(j) != ']' { j += 1 }
+        let end: u64 = if j < to { j + 1 } else { to }
+        highlight_emit(mut out, lead, end, .Type)
+        highlight_code(row, mut rule, line, end, to, mut out)
+        return
+    }
+    let j: u64 = lead
+    while j < to && line.byte(j) != '=' && line.byte(j) != ':' { j += 1 }
+    if j == to {
+        highlight_code(row, mut rule, line, lead, to, mut out)
+        return
+    }
+    let key_end: u64 = j
+    while key_end > lead && highlight_is_space(line.byte(key_end - 1)) { key_end -= 1 }
+    highlight_emit(mut out, lead, key_end, .Property)
+    highlight_emit(mut out, key_end, j, .Space)
+    highlight_emit(mut out, j, j + 1, .Operator)
+    highlight_code(row, mut rule, line, j + 1, to, mut out)
+    rule.ctx = .Normal
+}
+
+/// The first top-level (outside `$(...)`/`${...}`) `:` or `=` at or after `from`, or `to`.
+priv fn highlight_make_split(line: str, from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let j: u64 = from
+    while j < to {
+        let c: u8 = line.byte(j)
+        if c == '(' || c == '{' { depth += 1 }
+        if (c == ')' || c == '}') && depth > 0 { depth -= 1 }
+        if depth == 0 && (c == ':' || c == '=' || c == '#') { return j }
+        j += 1
+    }
+    to
+}
+
+priv fn highlight_make(row: LangRow, mut rule: HlRule, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    rule.ctx = .Normal
+    if from < to && line.byte(from) == '\t' {
+        highlight_code(row, mut rule, line, from, to, mut out)
+        rule.ctx = .Normal
+        return
+    }
+    let lead: u64 = highlight_skip_space(line, from, to)
+    highlight_emit(mut out, from, lead, .Space)
+    if lead == to { return }
+    let split: u64 = highlight_make_split(line, lead, to)
+    if split < to && line.byte(split) != '#' && lang_row_word_tone(row, line, lead, highlight_ident_end(row, line, lead, to)) is .None {
+        let assign: bool = line.byte(split) == '=' || (split + 1 < to && line.byte(split + 1) == '=') || highlight_at(line, split, to, "::=")
+        let name_end: u64 = split
+        while name_end > lead && (highlight_is_space(line.byte(name_end - 1)) || highlight_has_byte("?+!", line.byte(name_end - 1))) { name_end -= 1 }
+        let is_rule: bool = !assign
+        let name_tone: syntax.Tone = if is_rule { .Function } else { .Property }
+        let k: u64 = lead
+        while k < name_end {
+            if line.byte(k) == '$' {
+                let e: u64 = highlight_sigil_end(row, line, k, name_end)
+                if e > k {
+                    highlight_emit(mut out, k, e, .Parameter)
+                    k = e
+                    continue
+                }
+            }
+            highlight_emit(mut out, k, k + 1, if highlight_is_space(line.byte(k)) { .Space } else { name_tone })
+            k += 1
+        }
+        let op_end: u64 = name_end
+        while op_end < to && (highlight_has_byte(":=?+!", line.byte(op_end)) || highlight_is_space(line.byte(op_end))) { op_end += 1 }
+        highlight_emit(mut out, name_end, op_end, .Operator)
+        highlight_code(row, mut rule, line, op_end, to, mut out)
+    } else {
+        highlight_code(row, mut rule, line, lead, to, mut out)
+    }
+    rule.ctx = .Normal
+}

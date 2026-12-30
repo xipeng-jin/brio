@@ -1,0 +1,374 @@
+namespace brio
+
+/// Longest side, in pixels, of a decoded image after downscaling.
+priv const PREVIEW_IMAGE_MAX_SIDE: u64 = 4096
+/// Longest side, in pixels, of a rasterized Mermaid diagram.
+priv const PREVIEW_DIAGRAM_MAX_SIDE: f32 = 2048.0
+/// Mermaid diagrams render at this many pixels per layout point (before the cap).
+priv const PREVIEW_DIAGRAM_SCALE: f32 = 2.0
+/// Text bytes extracted per PDF page before extraction stops.
+priv const PREVIEW_PDF_PAGE_TEXT: u64 = 4_194_304
+/// Text bytes extracted from a whole PDF; later pages keep their size and get a note.
+priv const PREVIEW_PDF_TOTAL_TEXT: u64 = 16_777_216
+/// Pages listed for one PDF; the rest are summarized by a note on the last listed page.
+priv const PREVIEW_PDF_MAX_PAGES: u64 = 5000
+/// Longest side, in pixels, an SVG may be rasterized at (64 MiB of RGBA at most).
+priv const PREVIEW_SVG_MAX_SIDE: u64 = 4096
+
+/// Why a media preview could not be produced. `line` is 1-based for Mermaid syntax errors (0
+/// otherwise); `message` is a short human-readable reason.
+@derive(Eq, Show)
+pub struct PreviewError {
+    pub kind: PreviewError.Kind
+    pub line: u64 = 0
+    pub message: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewError.Kind {
+    /// The bytes are not a valid file of the expected format.
+    Malformed
+    /// Valid but uses a feature the decoder lacks (an encrypted PDF, an unknown diagram type).
+    Unsupported
+    /// Pixel or size limits were exceeded.
+    TooLarge
+    /// The Mermaid source has a syntax error.
+    Syntax
+}
+
+/// Horizontal alignment of a label inside its box.
+@derive(Copy, Eq, Show)
+pub enum PreviewLabelAlign {
+    Left
+    Center
+    Right
+}
+
+/// A text label to draw over a diagram raster (`pkg/svg` does not rasterize text). Coordinates
+/// are pixels in the raster; the text is vertically centered in its box.
+@derive(Eq)
+pub struct PreviewLabel {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub size_px: f32
+    pub bold: bool = false
+    pub italic: bool = false
+    pub mono: bool = false
+    pub align: PreviewLabelAlign = .Center
+    /// Linear sRGB, the same layout as `ui.Color`.
+    pub color: color.Rgba
+}
+
+/// A straight (non-premultiplied) RGBA8 raster, row-major, `width * height * 4` bytes, ready for
+/// a GPU upload. `labels` is non-empty only for diagrams.
+@derive(Eq)
+pub struct PreviewImage {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    pub labels: Vec<PreviewLabel> = []
+}
+
+/// One PDF page: 0-based `index`, size in points (after `/Rotate`) and its extracted text lines.
+/// `note` explains why `lines` is empty or partial (such as an embedded font), else empty.
+@derive(Eq, Show)
+pub struct PreviewPdfPage {
+    pub index: u64
+    pub width_pt: f64
+    pub height_pt: f64
+    pub lines: Vec<str>
+    pub note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PreviewPdf {
+    pub pages: Vec<PreviewPdfPage> = []
+}
+
+priv fn preview_error(kind: PreviewError.Kind, message: str) -> PreviewError {
+    PreviewError { kind, message: message.clone() }
+}
+
+priv fn preview_image_error(e: image.Error) -> PreviewError {
+    match e {
+        .Malformed => preview_error(.Malformed, "malformed image"),
+        .Unsupported => preview_error(.Unsupported, "unsupported image format or encoding"),
+        .PixelLimit { w, h } => preview_error(.TooLarge, "image too large (${w}x${h})"),
+    }
+}
+
+priv fn preview_svg_error(e: svg.Error) -> PreviewError {
+    match e {
+        .CanvasTooLarge { width, height } => preview_error(.TooLarge, "SVG canvas too large (${width}x${height})"),
+        .InvalidDimension => preview_error(.Malformed, "SVG has no usable size"),
+        .LimitExceeded => preview_error(.TooLarge, "SVG has too many elements"),
+    }
+}
+
+/// Decodes PNG, JPEG, GIF (first frame), WebP, BMP, QOI or PPM bytes to RGBA8, downscaling so
+/// neither side exceeds 4096 px.
+pub fn preview_decode_image(bytes: [u8]) -> PreviewImage fails { PreviewError } {
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        e => fail preview_image_error(e),
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let (tw, th) = preview_fit(w, h, PREVIEW_IMAGE_MAX_SIDE)
+    if tw == w && th == h {
+        return PreviewImage { width: w, height: h, rgba: move img.pixels }
+    }
+    let small = image.resize(img, tw.to_u32(), th.to_u32()) catch {
+        e => fail preview_image_error(e),
+    }
+    PreviewImage { width: tw, height: th, rgba: move small.pixels }
+}
+
+/// `(w, h)` scaled down to fit `max_side` on both axes (never up, never below 1).
+priv fn preview_fit(w: u64, h: u64, max_side: u64) -> (u64, u64) {
+    if w <= max_side && h <= max_side { return (w, h) }
+    if w >= h {
+        let nh = (h * max_side + w / 2) / w
+        (max_side, if nh == 0 { 1 } else { nh })
+    } else {
+        let nw = (w * max_side + h / 2) / h
+        (if nw == 0 { 1 } else { nw }, max_side)
+    }
+}
+
+/// Rasterizes an SVG document. Small documents render at up to 2x their intrinsic size (at
+/// least 256 px on the longest side) and nothing exceeds `max_px` per side (itself capped at
+/// 4096 px; `0` means 2048). A document whose intrinsic size is too large to rasterize as is
+/// is scaled down instead of refused. `<text>` is not drawn (unsupported by `pkg/svg`).
+pub fn preview_svg(text: str, max_px: u64) -> PreviewImage fails { PreviewError } {
+    let cap: u64 = if max_px == 0 { 2048 } else { std.num.min<u64>(max_px, PREVIEW_SVG_MAX_SIDE) }
+    let probed = try svg.probe_svg_viewport(text, 0, 0)
+    let (iw, ih): (u64, u64) = match probed {
+        .Ok(vp) => (vp.width, vp.height),
+        .Err(e) => match e {
+            // `pkg/svg` reports a side over 32768 px without the other side (0): no aspect ratio.
+            .CanvasTooLarge { width, height } => if width > 0 && height > 0 { (width, height) } else { fail preview_svg_error(e) },
+            _ => fail preview_svg_error(e),
+        },
+    }
+    let w = std.num.clamp<u64>(iw, 1, 1 << 24)
+    let h = std.num.clamp<u64>(ih, 1, 1 << 24)
+    let long = if w > h { w } else { h }
+    let target_long = std.num.min<u64>(std.num.max<u64>(long * 2, 256), cap)
+    let tw = std.num.max<u64>(1, (w * target_long + long / 2) / long)
+    let th = std.num.max<u64>(1, (h * target_long + long / 2) / long)
+    let surf = svg.render(text, tw, th) catch {
+        e => fail preview_svg_error(e),
+    }
+    PreviewImage { width: surf.width, height: surf.height, rgba: move surf.pixels }
+}
+
+/// Renders Mermaid source (flowchart, sequence, state, class or pie) with the dark or light
+/// palette on a transparent background, at 2 px per point capped at 2048 px per side. Node and
+/// edge text comes back in `labels` for the caller to draw with its own font.
+pub fn preview_mermaid(source: str, dark: bool) -> PreviewImage fails { PreviewError } {
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let scene = try {
+        let diagram = mermaid.parse_with_limits(source, style.limits)?
+        mermaid.layout(diagram, style)?
+    } catch {
+        e => fail preview_mermaid_error(e),
+    }
+    let sw = if std.f32.is_finite(scene.width) && scene.width >= 1.0 { scene.width } else { 1.0 }
+    let sh = if std.f32.is_finite(scene.height) && scene.height >= 1.0 { scene.height } else { 1.0 }
+    let longest = std.f32.max(sw, sh)
+    let scale = std.f32.min(PREVIEW_DIAGRAM_SCALE, PREVIEW_DIAGRAM_MAX_SIDE / longest)
+    let pw = std.num.clamp<u64>(std.f32.ceil(sw * scale).to_u64(), 1, 2048)
+    let ph = std.num.clamp<u64>(std.f32.ceil(sh * scale).to_u64(), 1, 2048)
+    let doc = mermaid.to_svg_bare(scene, style)
+    let surf = svg.render(doc, pw, ph) catch {
+        e => fail preview_svg_error(e),
+    }
+    let kx = surf.width.to_f32() / sw
+    let ky = surf.height.to_f32() / sh
+    let labels: Vec<PreviewLabel> = Vec.with_capacity(scene.labels.len())
+    for l in scene.labels {
+        if l.text.is_empty() { continue }
+        labels.push(PreviewLabel {
+            text: l.text.clone(),
+            x: l.x * kx,
+            y: l.y * ky,
+            width: l.w * kx,
+            height: l.h * ky,
+            size_px: l.font.size_pt * ky,
+            bold: l.font.weight >= 600,
+            italic: l.font.italic,
+            mono: l.font.mono,
+            align: match l.align {
+                .Left => PreviewLabelAlign.Left,
+                .Center => PreviewLabelAlign.Center,
+                .Right => PreviewLabelAlign.Right,
+            },
+            color: l.color,
+        })
+    }
+    PreviewImage { width: surf.width, height: surf.height, rgba: move surf.pixels, labels }
+}
+
+priv fn preview_mermaid_error(e: mermaid.Error) -> PreviewError {
+    match e {
+        .Empty => preview_error(.Syntax, "empty diagram"),
+        .UnsupportedDiagram { header, line, .. } => PreviewError {
+            kind: .Unsupported,
+            line: line.to_u64(),
+            message: "unsupported diagram type: $header",
+        },
+        .Syntax { line, message, .. } => PreviewError { kind: .Syntax, line: line.to_u64(), message: message.clone() },
+        .LimitExceeded { line, .. } => PreviewError { kind: .TooLarge, line: line.to_u64(), message: "diagram exceeds size limits" },
+    }
+}
+
+/// Extracts per-page text and page sizes from a PDF. Document-level problems (bad structure,
+/// encryption) fail; a page whose text cannot be decoded (embedded or CID fonts, unsupported
+/// filters) keeps its size and gets a `note` instead of failing the whole document. Extraction
+/// stops after 16 MiB of text in total (later pages keep their size and get a note) and at most
+/// 5000 pages are listed, so a hostile file cannot grow the model without bound.
+pub fn preview_pdf(bytes: [u8]) -> PreviewPdf fails { PreviewError } {
+    let doc = pdf.parse_doc(bytes) catch {
+        e => fail preview_pdf_error(e),
+    }
+    let pages = pdf.collect_pages(bytes, mut doc) catch {
+        e => fail preview_pdf_error(e),
+    }
+    let out = PreviewPdf {}
+    let infos = pages.view_of()
+    let shown = std.num.min(infos.len(), PREVIEW_PDF_MAX_PAGES)
+    let budget = PREVIEW_PDF_TOTAL_TEXT
+    for i in 0..shown {
+        let (w, h) = preview_pdf_page_size(bytes, mut doc, infos[i]) ?? (612.0, 792.0)
+        let text = std.bytes.Bytes.new()
+        let note: str = ""
+        if budget == 0 {
+            note = "text not extracted: the document's text limit was reached"
+        } else {
+            let cap = std.num.min(budget, PREVIEW_PDF_PAGE_TEXT)
+            try {
+                pdf.extract_all_text_with_limits(bytes, mut doc, infos[i..i + 1], mut text, PREVIEW_PDF_PAGE_TEXT, cap)?
+            } catch {
+                e => note = preview_pdf_error(e).message,
+            }
+            budget -= std.num.min(budget, text.len())
+        }
+        out.pages.push(PreviewPdfPage { index: i, width_pt: w, height_pt: h, lines: preview_pdf_lines(text.view_of()), note })
+    }
+    if shown < infos.len() && shown > 0 {
+        out.pages[shown - 1].note = "only the first ${shown} of ${infos.len()} pages are shown"
+    }
+    out
+}
+
+/// Reads media file `path` for decoding: a regular file only (symlinks are followed; folders,
+/// FIFOs, sockets and devices such as `/dev/zero` fail `Malformed` without blocking or reading)
+/// of at most `max_bytes` (`TooLarge`, refused before any read).
+pub fn preview_read_media(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { PreviewError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => fail PreviewError { kind: .Malformed, message: "cannot open ${path}: ${e.kind}" },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail PreviewError { kind: .Malformed, message: "${path} is not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail PreviewError { kind: .TooLarge, message: "file too large to preview (${st.len / 1_048_576} MiB)" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        e => fail PreviewError { kind: .Malformed, message: "cannot read ${path}: ${e.kind}" },
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn preview_pdf_error(e: pdf.Error) -> PreviewError {
+    match e {
+        .Unsupported { what } => preview_error(.Unsupported, "unsupported PDF feature: $what"),
+        .LimitExceeded { what } => preview_error(.TooLarge, "PDF limit exceeded: $what"),
+        _ => preview_error(.Malformed, pdf.format_pdf_error(e)),
+    }
+}
+
+/// Page width and height in points from `/MediaBox` (default US Letter), swapped for 90/270
+/// degree `/Rotate`.
+priv fn preview_pdf_page_size(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> (f64, f64) fails { pdf.Error } {
+    let pid = pdf.get_obj(data, mut doc, page.obj_num)?
+    let own = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), pid, b"MediaBox")
+    let box = if own is .Some(_) { own } else { page.inh_mediabox }
+    let dims: (f64, f64) = if box is .Some(id) { preview_pdf_box(data, mut doc, id)? } else { (612.0, 792.0) }
+    let rot_own = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), pid, b"Rotate")
+    let rotate: i64 = if rot_own is .Some(rid) {
+        let r = pdf.resolve_obj(data, mut doc, rid)?
+        if pdf.arena_get(doc.arena, r) is .Int(v) { v } else { 0 }
+    } else {
+        page.inh_rotate ?? 0
+    }
+    let quarter = ((rotate % 360) + 360) % 360
+    if quarter == 90 || quarter == 270 { (dims.1, dims.0) } else { dims }
+}
+
+priv fn preview_pdf_box(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> (f64, f64) fails { pdf.Error } {
+    let r = pdf.resolve_obj(data, mut doc, id)?
+    let .Array { start, len } = pdf.arena_get(doc.arena, r) else { return (612.0, 792.0) }
+    if len < 4 { return (612.0, 792.0) }
+    let v: Vec<f64> = []
+    for k in 0..4 {
+        let item = doc.arena.items()[start.to_u64() + k]
+        let resolved = pdf.resolve_obj(data, mut doc, item)?
+        let x: f64 = match pdf.arena_get(doc.arena, resolved) {
+            .Int(n) => n.to_f64(),
+            .Real(span) => std.num.parse_f64(pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)) ?? 0.0,
+            _ => 0.0,
+        }
+        v.push(x)
+    }
+    let w = std.f64.abs(v[2] - v[0])
+    let h = std.f64.abs(v[3] - v[1])
+    if w > 0.0 && h > 0.0 && std.f64.is_finite(w) && std.f64.is_finite(h) { (w, h) } else { (612.0, 792.0) }
+}
+
+/// Splits extracted page text into trimmed lines, decoding bytes as WinAnsi/Latin-1 when they
+/// are not UTF-8 and dropping the trailing form feed and blank tail.
+priv fn preview_pdf_lines(text: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(text, at, n, '\n')
+        let line = preview_pdf_decode(text[at..nl]).trim_end()
+        lines.push(line)
+        at = nl + 1
+    }
+    while lines.len() > 0 && lines[lines.len() - 1].trim().is_empty() {
+        lines.truncate(lines.len() - 1)
+    }
+    lines
+}
+
+priv fn preview_pdf_decode(raw: [u8]) -> str {
+    if std.bytes.is_valid_utf8(raw) {
+        let out = std.text.from_utf8_lossy(raw)
+        return out.replace("\x0c", "")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for b in raw {
+        if b == 0x0C || b == '\r' { continue }
+        let cp: u32 = if b >= 0x80 && b < 0xA0 { preview_pdf_winansi(b) } else { b.to_u32() }
+        let _ = out.push_scalar(cp)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// WinAnsiEncoding for bytes 0x80..0x9F (Latin-1 control range).
+priv fn preview_pdf_winansi(b: u8) -> u32 {
+    match b {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E, 0x85 => 0x2026, 0x86 => 0x2020,
+        0x87 => 0x2021, 0x88 => 0x02C6, 0x89 => 0x2030, 0x8A => 0x0160, 0x8B => 0x2039, 0x8C => 0x0152,
+        0x8E => 0x017D, 0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C, 0x94 => 0x201D, 0x95 => 0x2022,
+        0x96 => 0x2013, 0x97 => 0x2014, 0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161, 0x9B => 0x203A,
+        0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        _ => 0xFFFD,
+    }
+}

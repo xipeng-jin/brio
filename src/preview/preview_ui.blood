@@ -1,0 +1,937 @@
+/// Preview tabs: live Markdown/LaTeX previews of open buffers (outline, math, Mermaid diagrams,
+/// local images, task lists, double-click-to-source) and media tabs for images, SVG and PDF files.
+/// Parsing, layout, decoding and rasterizing happen in `preview_ui_open_*`, `preview_ui_on`,
+/// `preview_ui_tick` and the window-host hook `preview_ui_measure`; drawing
+/// (`preview_ui_draw.blood`) only emits the cached layout. Documents scroll through an app-owned
+/// `ui.VList`, so the outline and "go to cursor" can jump anywhere and long documents need no
+/// node budget.
+namespace brio
+
+/// Quiet time after the last edit before a live preview re-parses.
+priv const PREVIEW_UI_DEBOUNCE_NS: u64 = 150_000_000
+/// Media tab files larger than this are not decoded.
+priv const PREVIEW_UI_MAX_FILE: u64 = 134_217_728
+/// Images a document references larger than this are not decoded.
+priv const PREVIEW_UI_MAX_IMAGE: u64 = 33_554_432
+/// Mermaid diagrams rasterized per tick (the rest wait for the next tick).
+priv const PREVIEW_UI_DIAGRAMS_PER_TICK: u64 = 4
+/// Markdown-referenced images decoded per tick.
+priv const PREVIEW_UI_IMAGES_PER_TICK: u64 = 4
+/// Longest side of a rasterized SVG.
+priv const PREVIEW_UI_SVG_MAX_PX: u64 = 2048
+/// Points realized beyond each edge of a scrolled list.
+priv const PREVIEW_UI_OVERSCAN: f32 = 600.0
+/// How long an outline jump highlights its heading.
+priv const PREVIEW_UI_FLASH_NS: u64 = 1_200_000_000
+/// Measured word widths kept before the cache starts over.
+priv const PREVIEW_UI_MAX_WORDS: u64 = 200_000
+
+/// What a media tab shows.
+@derive(Copy, Eq, Show)
+pub enum PreviewUiKind { Image, Svg, Pdf }
+
+/// A live preview of one buffer: the model built from buffer revision `rev`, its layout and where
+/// it is scrolled.
+pub struct PreviewUiLive {
+    pub buf: u64
+    pub latex: bool = false
+    pub built: bool = false
+    pub rev: u64 = 0
+    pub doc: PreviewDoc = PreviewDoc {}
+    /// Folder relative image paths resolve against.
+    pub dir: str = ""
+    /// Where each of `doc.images` points (same order).
+    pub refs: Vec<PreviewImageRef> = []
+    pub layout: PreviewUiLayout = PreviewUiLayout {}
+    /// Scroll state over `layout.items`.
+    pub list: ui.VList = preview_ui_empty_list()
+    /// Height of the document area from the last wheel event (0 until one arrives).
+    pub view_h: f32 = 0.0
+    /// Outline column: `.None` shows it when the pane is wide enough.
+    pub outline: Option<bool> = .None
+    /// Block picked in the outline; it stays the active heading until the user scrolls.
+    pub focus: Option<u64> = .None
+    /// Block highlighted after an outline jump, until `flash_until_ns`.
+    pub flash_block: u64 = 0
+    pub flash_until_ns: u64 = 0
+    /// Theme darkness the diagrams were requested for.
+    pub dark: bool = true
+}
+
+/// A media tab's decoded file.
+pub struct PreviewUiFile {
+    pub path: str
+    pub kind: PreviewUiKind
+    /// Image registry key (images and SVG).
+    pub key: str
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Pixels per point at 100% (2 for SVG rasters, 1 for images).
+    pub density: f32 = 1.0
+    /// Every pixel is opaque (the picture gets a drop shadow; transparent ones sit bare).
+    pub opaque: bool = false
+    /// Display scale; 0 fits the picture (or the PDF page width) to the stage.
+    pub zoom: f32 = 0.0
+    pub pdf: PreviewPdf = PreviewPdf {}
+    pub bytes: u64 = 0
+    pub error: str = ""
+    /// Scroll state: one row for a picture, one per PDF page.
+    pub list: ui.VList = preview_ui_empty_list()
+    /// Stage width and height `list` was built for (height 0 until a wheel event reports it).
+    pub list_w: f32 = 0.0
+    pub view_h: f32 = 0.0
+}
+
+/// A rasterized Mermaid diagram, cached by source text and palette.
+pub struct PreviewUiDiagram {
+    pub source: str
+    pub dark: bool
+    pub key: str
+    pub rendered: bool = false
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub labels: Vec<PreviewLabel> = []
+    pub error: str = ""
+    pub used: bool = true
+}
+
+/// An image referenced by a live document, cached by resolved path.
+pub struct PreviewUiPic {
+    pub path: str
+    pub key: str
+    pub done: bool = false
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub density: f32 = 1.0
+    pub error: str = ""
+    pub used: bool = true
+}
+
+pub struct PreviewUi {
+    pub lives: Vec<PreviewUiLive> = []
+    pub files: Vec<PreviewUiFile> = []
+    pub diagrams: Vec<PreviewUiDiagram> = []
+    pub pics: Vec<PreviewUiPic> = []
+    pub next_key: u64 = 1
+    /// A path `preview_ui_open_file` declines once, so "View Source" opens it as text.
+    pub as_text: str = ""
+    /// Word widths measured by the window host.
+    pub metrics: PreviewUiMetrics = PreviewUiMetrics {}
+    /// True once the window host has called `preview_ui_measure`.
+    pub host: bool = false
+}
+
+pub fn PreviewUi.new() -> PreviewUi { PreviewUi {} }
+
+pub enum PreviewTab {
+    Live { buf: u64 }
+    File { path: str }
+}
+
+pub enum PreviewMsg {
+    /// Show the source of buffer `buf` at `line` (a block was double-clicked, or Edit Source).
+    Jump { buf: u64, line: u64 }
+    /// Scroll live preview `buf` to block `block` (an outline entry was clicked).
+    Outline { buf: u64, block: u64 }
+    /// Scroll live preview `buf` to the block under the caret of an editor showing it.
+    ToCursor { buf: u64 }
+    /// Show or hide the outline column of live preview `buf`.
+    SetOutline { buf: u64, show: bool }
+    /// Wheel over live preview `buf`, whose document area is `view_h` points tall.
+    Scroll { buf: u64, dy: f32, view_h: f32 }
+    /// Check or uncheck the task list item of block `block` in the source.
+    ToggleTask { buf: u64, block: u64 }
+    /// Copy the code block `block` to the clipboard.
+    CopyCode { buf: u64, block: u64 }
+    /// Set a media tab's display scale (0 fits the stage).
+    Zoom { path: str, scale: f32 }
+    /// Wheel over media tab `path`, whose stage is `view_h` points tall.
+    FileScroll { path: str, dy: f32, view_h: f32 }
+    Reload { path: str }
+    ViewSource { path: str }
+}
+
+pub fn preview_ui_empty_list() -> ui.VList { ui.VList.from(0, 0, [], [], 0.0, 0.0) }
+
+// ---- lookups ------------------------------------------------------------------------------------
+
+/// The media kind of `path` by extension.
+pub fn preview_ui_kind_of(path: str) -> Option<PreviewUiKind> {
+    let ext = preview_ui_lower(std.path.extension(path) ?? "")
+    if ext == "svg" { return .Some(.Svg) }
+    if ext == "pdf" { return .Some(.Pdf) }
+    let images: [str; 11] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "qoi", "ppm", "pgm", "pnm", "pbm"]
+    for e in images {
+        if ext == e { return .Some(.Image) }
+    }
+    .None
+}
+
+/// ASCII-lowercase copy of `s`.
+pub fn preview_ui_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Index of the live preview of buffer `buf`.
+pub fn preview_ui_live_ix(p: PreviewUi, buf: u64) -> Option<u64> {
+    for i in 0..p.lives.len() {
+        if p.lives[i].buf == buf { return .Some(i) }
+    }
+    .None
+}
+
+/// Index of the media tab state for `path`.
+pub fn preview_ui_file_ix(p: PreviewUi, path: str) -> Option<u64> {
+    for i in 0..p.files.len() {
+        if p.files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The cached diagram for `source` in the `dark` or light palette.
+pub fn preview_ui_diagram_ix(p: PreviewUi, source: str, dark: bool) -> Option<u64> {
+    for i in 0..p.diagrams.len() {
+        if p.diagrams[i].dark == dark && p.diagrams[i].source == source { return .Some(i) }
+    }
+    .None
+}
+
+/// The cached image for resolved `path`.
+pub fn preview_ui_pic_ix(p: PreviewUi, path: str) -> Option<u64> {
+    for i in 0..p.pics.len() {
+        if p.pics[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// Where image source `src` of live preview `live` points (`Refused` when it is not one of the
+/// document's images).
+pub fn preview_ui_ref_of(live: PreviewUiLive, src: str) -> PreviewImageRef {
+    for i in 0..live.doc.images.len() {
+        if live.doc.images[i] == src && i < live.refs.len() { return live.refs[i].clone() }
+    }
+    .Refused { reason: "unknown image" }
+}
+
+/// True when live preview `live` shows its outline column in a pane `pane_w` points wide.
+pub fn preview_ui_outline_shown(live: PreviewUiLive, pane_w: f32) -> bool {
+    live.outline ?? (pane_w >= 760.0)
+}
+
+/// Width of the page a live preview lays its blocks out in.
+pub fn preview_ui_page_w(app: App, live: PreviewUiLive) -> f32 {
+    let pane_w = preview_ui_pane_w(app)
+    let outline = live.doc.outline.len() > 0 && preview_ui_outline_shown(live, pane_w)
+    let avail = pane_w - (if outline { PREVIEW_UI_OUTLINE_W + 1.0 } else { 0.0 }) - 2.0 * PREVIEW_UI_PAD_X
+    std.num.clamp<f32>(avail, PREVIEW_UI_PAGE_MIN_W, PREVIEW_UI_PAGE_MAX_W).round()
+}
+
+/// Height of a preview tab's content area: `known` when a wheel event reported it, otherwise an
+/// estimate from the window size.
+priv fn preview_ui_view_h(app: App, known: f32) -> f32 {
+    if known > 0.0 { return known }
+    let panel = if app.panel_open { app.panel_h + CHROME_GAP } else { 0.0 }
+    let h = app.win_h - CHROME_STATUS_H - 2.0 * CHROME_GAP - CHROME_TOP_H - PREVIEW_UI_BAR_H - panel
+    let n = app.panes.len()
+    let share = if n > 1 && app.layout == PaneLayout.Column { h / n.to_f32() } else { h }
+    std.num.max<f32>(share, 120.0)
+}
+
+/// The block at the top of live preview `live`'s viewport.
+pub fn preview_ui_top_block(live: PreviewUiLive) -> u64 {
+    let at = live.list.shown()
+    if at.anchor < live.layout.items.len() { live.layout.items[at.anchor].block } else { 0 }
+}
+
+/// Outline index of the heading the reader is in: the one picked in the outline, else the last
+/// heading at or above the top of the viewport.
+pub fn preview_ui_active_heading(live: PreviewUiLive) -> Option<u64> {
+    let block = live.focus ?? preview_ui_top_block(live)
+    let found: Option<u64> = .None
+    for k in 0..live.doc.outline.len() {
+        if live.doc.outline[k].block_ix > block { break }
+        found = .Some(k)
+    }
+    found
+}
+
+/// Offset in points of the first item showing block `block` (or the end).
+pub fn preview_ui_item_top(lay: PreviewUiLayout, block: u64) -> f32 {
+    let y: f32 = 0.0
+    for it in lay.items {
+        if it.block >= block { return y }
+        y += it.total()
+    }
+    y
+}
+
+/// `(pane, tab)` of the first tab matching a preview tab of buffer `buf` (live) or `path` (file).
+priv fn preview_ui_find_tab(app: App, buf: Option<u64>, path: str) -> Option<(u64, u64)> {
+    for pi in 0..app.panes.len() {
+        for ti in 0..app.panes[pi].tabs.len() {
+            if app.panes[pi].tabs[ti].kind is .Preview(pt) {
+                match pt {
+                    .Live { buf: b } => if buf is .Some(want) && want == b { return .Some((pi, ti)) }
+                    .File { path: p } => if buf is .None && p == path { return .Some((pi, ti)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn preview_ui_new_key(mut p: PreviewUi, tag: str) -> str {
+    let n = p.next_key
+    p.next_key += 1
+    // The trailing `;` keeps `App.drop_images` prefix matches exact.
+    "preview/${tag}${n};"
+}
+
+// ---- opening ------------------------------------------------------------------------------------
+
+/// Opens a live preview of buffer `bi` (Markdown or LaTeX) in the pane to the right.
+pub fn preview_ui_open_live(mut app: App, bi: u64) {
+    if bi >= app.bufs.len() { return }
+    let id = app.bufs[bi].id
+    let lang = app.langs.spec(app.bufs[bi].lang).id.clone()
+    let latex = lang == "latex"
+
+    if !latex && lang != "markdown" {
+        app.set_status("Preview is available for Markdown and LaTeX files")
+        return
+    }
+    if preview_ui_find_tab(app, .Some(id), "") is .Some((pi, ti)) {
+        app.panes[pi].active = ti
+        return
+    }
+    let li = match preview_ui_live_ix(app.preview, id) {
+        .Some(i) => i
+        .None => {
+            app.preview.lives.push(PreviewUiLive { buf: id, latex, dark: app.theme.dark })
+            app.preview.lives.len() - 1
+        }
+    }
+    app.preview.lives[li].latex = latex
+    let back = app.active_pane
+    app_add_tab(mut app, back + 1, .Preview(.Live { buf: id }))
+    // Keep typing in the source while the preview follows.
+    app.active_pane = back
+    // Lay out after the tab exists so the page width matches the split.
+    preview_ui_rebuild(mut app, li, bi)
+}
+
+/// Opens `path` in a media tab when it is an image, SVG, or PDF; returns false otherwise.
+pub fn preview_ui_open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+    if !app.preview.as_text.is_empty() && app.preview.as_text == path {
+        app.preview.as_text = ""
+        return false
+    }
+    let .Some(kind) = preview_ui_kind_of(path) else { return false }
+    if preview_ui_find_tab(app, .None, path) is .Some((pi, ti)) {
+        app.active_pane = pi
+        app.panes[pi].active = ti
+        return true
+    }
+    preview_ui_load_file(mut app, path, kind)
+    if app.panes.len() == 0 { app.panes.push(Pane {}) }
+    let pi = if app.active_pane < app.panes.len() { app.active_pane } else { 0 }
+    app_add_tab(mut app, pi, .Preview(.File { path: path.clone() }))
+    if preview_ui_file_ix(app.preview, path) is .Some(fi) { preview_ui_file_relist(mut app, fi) }
+    true
+}
+
+/// (Re)decodes media file `path` into its `PreviewUiFile` entry.
+priv fn preview_ui_load_file(mut app: App, path: str, kind: PreviewUiKind) needs { std.sys.Fs } {
+    let ix = match preview_ui_file_ix(app.preview, path) {
+        .Some(i) => i
+        .None => {
+            let key = preview_ui_new_key(mut app.preview, "f")
+            app.preview.files.push(PreviewUiFile { path: path.clone(), kind, key })
+            app.preview.files.len() - 1
+        }
+    }
+    app.preview.files[ix].error = ""
+    app.preview.files[ix].pdf = PreviewPdf {}
+    app.preview.files[ix].width = 0
+    app.preview.files[ix].height = 0
+    let bytes = preview_read_media(path, PREVIEW_UI_MAX_FILE) catch {
+        PreviewError { message, .. } => {
+            app.preview.files[ix].error = message.clone()
+            return
+        }
+    }
+    app.preview.files[ix].bytes = bytes.len()
+    let key = app.preview.files[ix].key.clone()
+    match kind {
+        .Pdf => {
+            let doc = preview_pdf(bytes) catch {
+                PreviewError { message, .. } => {
+                    app.preview.files[ix].error = message.clone()
+                    return
+                }
+            }
+            app.preview.files[ix].pdf = doc
+        }
+        .Image | .Svg => {
+            let img = preview_ui_decode(bytes, kind is .Svg) catch {
+                PreviewError { message, .. } => {
+                    app.preview.files[ix].error = message.clone()
+                    return
+                }
+            }
+            app.preview.files[ix].width = img.width
+            app.preview.files[ix].height = img.height
+            app.preview.files[ix].density = if kind is .Svg { 2.0 } else { 1.0 }
+            app.preview.files[ix].opaque = preview_ui_opaque(img.rgba)
+            app.put_image(key, img.width, img.height, move img.rgba)
+        }
+    }
+}
+
+/// True when every pixel of straight-alpha RGBA `rgba` is opaque.
+pub fn preview_ui_opaque(rgba: [u8]) -> bool {
+    let i: u64 = 3
+    while i < rgba.len() {
+        if rgba[i] != 255 { return false }
+        i += 4
+    }
+    rgba.len() >= 4
+}
+
+/// Decodes raster image bytes, or rasterizes SVG text when `svg`.
+priv fn preview_ui_decode(bytes: [u8], svg: bool) -> PreviewImage fails { PreviewError } {
+    if svg { preview_svg(std.text.from_utf8_lossy(bytes), PREVIEW_UI_SVG_MAX_PX)? } else { preview_decode_image(bytes)? }
+}
+
+// ---- media tab geometry -------------------------------------------------------------------------
+
+/// Height of a media tab's stage (below its toolbar).
+pub fn preview_ui_file_view_h(app: App, f: PreviewUiFile) -> f32 {
+    if f.view_h > 0.0 { f.view_h } else { preview_ui_view_h(app, 0.0) }
+}
+
+/// The scale a picture is drawn at: the zoom, or the largest scale up to 100% that shows it
+/// whole.
+pub fn preview_ui_file_scale(app: App, f: PreviewUiFile) -> f32 {
+    if f.zoom > 0.0 { return f.zoom }
+    if f.kind is .Pdf { return preview_ui_pdf_scale(f) }
+    let nat_w = f.width.to_f32() / f.density
+    let nat_h = f.height.to_f32() / f.density
+    if !(nat_w > 0.0) || !(nat_h > 0.0) { return 1.0 }
+    let w = (if f.list_w > 0.0 { f.list_w } else { preview_ui_pane_w(app) }) - 2.0 * PREVIEW_UI_STAGE_PAD
+    let h = preview_ui_file_view_h(app, f) - 2.0 * PREVIEW_UI_STAGE_PAD
+    std.num.min<f32>(std.num.min<f32>(w / nat_w, h / nat_h), 1.0)
+}
+
+/// Points per PDF point: the zoom, or the scale that shows the first page whole on the stage.
+pub fn preview_ui_pdf_scale(f: PreviewUiFile) -> f32 {
+    if f.zoom > 0.0 { return f.zoom }
+    let (w, h): (f32, f32) = if f.pdf.pages.len() > 0 { preview_ui_pdf_pt(f.pdf.pages[0]) } else { (612.0, 792.0) }
+    let by_w = (f.list_w - 2.0 * PREVIEW_UI_STAGE_PAD) / w
+    let by_h = (f.view_h - PREVIEW_UI_STAGE_PAD - PREVIEW_UI_PDF_GAP) / h
+    std.num.clamp<f32>(std.num.min<f32>(by_w, by_h), 0.25, 1.5)
+}
+
+/// Size of page `p` in PDF points (US Letter when the file does not say).
+priv fn preview_ui_pdf_pt(p: PreviewPdfPage) -> (f32, f32) {
+    if p.width_pt > 0.0 && p.height_pt > 0.0 { (p.width_pt.to_f32(), p.height_pt.to_f32()) } else { (612.0, 792.0) }
+}
+
+/// Display size of PDF page `p` at the tab's scale.
+pub fn preview_ui_pdf_page_size(f: PreviewUiFile, p: PreviewPdfPage) -> (f32, f32) {
+    let s = preview_ui_pdf_scale(f)
+    let (w, h) = preview_ui_pdf_pt(p)
+    ((w * s).round(), (h * s).round())
+}
+
+/// Rebuilds media tab `fi`'s scroll list for the current stage size and zoom, keeping its offset.
+priv fn preview_ui_file_relist(mut app: App, fi: u64) {
+    let w = preview_ui_pane_w(app)
+    app.preview.files[fi].list_w = w
+    if app.preview.files[fi].view_h <= 0.0 { app.preview.files[fi].view_h = preview_ui_view_h(app, 0.0) }
+    let f = app.preview.files[fi]
+    let vh = f.view_h
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    if f.kind is .Pdf {
+        let n = f.pdf.pages.len()
+        for i in 0..n {
+            let (_, ph) = preview_ui_pdf_page_size(f, f.pdf.pages[i])
+            let extra = (if i == 0 { PREVIEW_UI_STAGE_PAD } else { 0.0 }) + (if i + 1 == n { PREVIEW_UI_STAGE_PAD + 30.0 } else { 0.0 })
+            heights.push(ui.engine.height_units(ph + PREVIEW_UI_PDF_GAP + extra))
+            heads.push(false)
+        }
+    } else if f.width > 0 {
+        let s = preview_ui_file_scale(app, f)
+        let h = (f.height.to_f32() / f.density * s).round()
+        heights.push(ui.engine.height_units(std.num.max<f32>(h + 2.0 * PREVIEW_UI_STAGE_PAD, vh)))
+        heads.push(false)
+    }
+    let off = f.list.offset()
+    let list = ui.VList.from(heights.len(), 0, heights, heads, vh, PREVIEW_UI_OVERSCAN)
+    let _ = list.scroll_to(off)
+    app.preview.files[fi].list = list
+}
+
+// ---- layout -------------------------------------------------------------------------------------
+
+/// Where live preview `live` is scrolled, as a source line and the points past its block's top;
+/// `.None` at the very top.
+priv fn preview_ui_keep(live: PreviewUiLive) -> Option<(u64, f32)> {
+    if live.list.offset() <= 0 { return .None }
+    let at = live.list.shown()
+    let items = live.layout.items
+    if at.anchor >= items.len() { return .None }
+    let block = items[at.anchor].block
+    if block >= live.doc.blocks.len() { return .None }
+    let anchor_top: f32 = 0.0
+    for k in 0..at.anchor { anchor_top += items[k].total() }
+    let within = anchor_top - preview_ui_item_top(live.layout, block) - at.top
+    .Some((live.doc.blocks[block].source_line, std.num.max<f32>(within, 0.0)))
+}
+
+/// Rebuilds the scroll list of live preview `li` from its item heights, scrolled back to `keep`.
+priv fn preview_ui_relist(mut app: App, li: u64, keep: Option<(u64, f32)>) {
+    let vh = preview_ui_view_h(app, app.preview.lives[li].view_h)
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for it in app.preview.lives[li].layout.items {
+        heights.push(ui.engine.height_units(it.total()))
+        heads.push(false)
+    }
+    let list = ui.VList.from(heights.len(), 0, heights, heads, vh, PREVIEW_UI_OVERSCAN)
+    if keep is .Some((line, within)) {
+        let live = app.preview.lives[li]
+        let block = live.doc.block_at_line(line)
+        let _ = list.scroll_to(ui.engine.units(preview_ui_item_top(live.layout, block) + within))
+    }
+    app.preview.lives[li].list = list
+}
+
+/// Re-wraps live preview `li` for the current page width and word widths, keeping the scroll
+/// position on the same source line.
+priv fn preview_ui_relayout(mut app: App, li: u64, keep: Option<(u64, f32)>) {
+    let page_w = preview_ui_page_w(app, app.preview.lives[li])
+    app.preview.metrics.cell_per_pt = std.num.max<f32>(app.cell_w / std.num.max<f32>(app.font_size(), 1.0), 0.3)
+    let lay = std.mem.replace(mut app.preview.lives[li].layout, PreviewUiLayout {})
+    let _ = preview_ui_layout_pack(mut lay, app.preview.lives[li].doc, app.preview.metrics, page_w)
+    app.preview.lives[li].layout = lay
+    let _ = preview_ui_media_heights(mut app, li)
+    preview_ui_relist(mut app, li, keep)
+}
+
+/// Gives diagram and image items of live preview `li` their real heights once known; true when
+/// any changed.
+priv fn preview_ui_media_heights(mut app: App, li: u64) -> bool {
+    let found: Vec<(u64, f32)> = []
+    let live = app.preview.lives[li]
+    let page_w = live.layout.width
+    for k in 0..live.layout.items.len() {
+        let it = live.layout.items[k]
+        if !(it.kind is .Block) || it.block >= live.doc.blocks.len() { continue }
+        let b = live.doc.blocks[it.block]
+        let g = preview_ui_geom(b, page_w)
+        if preview_ui_media_h(app, live, b, g.width) is .Some(h) {
+            if h != it.height { found.push((k, h)) }
+        }
+    }
+    for (k, h) in found { app.preview.lives[li].layout.items[k].height = h }
+    found.len() > 0
+}
+
+// ---- updates ------------------------------------------------------------------------------------
+
+pub fn preview_ui_on(mut app: App, move m: PreviewMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move m {
+        .Jump { buf, line } => preview_ui_jump(mut app, buf, line, mut cmds)
+        .Outline { buf, block } => {
+            let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+            preview_ui_scroll_to_block(mut app.preview.lives[li], block)
+            app.preview.lives[li].focus = .Some(block)
+            app.preview.lives[li].flash_block = block
+            app.preview.lives[li].flash_until_ns = app.now_ns + PREVIEW_UI_FLASH_NS
+        }
+        .ToCursor { buf } => {
+            let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+            let .Some(bi) = app.buf_ix(buf) else { return }
+            for e in app.views {
+                if e.buf == buf {
+                    let line = app.bufs[bi].doc.line_of(e.caret())
+                    let block = app.preview.lives[li].doc.block_at_line(line)
+                    preview_ui_scroll_to_block(mut app.preview.lives[li], block)
+                    app.preview.lives[li].focus = .None
+                    app.preview.lives[li].flash_block = block
+                    app.preview.lives[li].flash_until_ns = app.now_ns + PREVIEW_UI_FLASH_NS
+                    return
+                }
+            }
+        }
+        .SetOutline { buf, show } => {
+            let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+            app.preview.lives[li].outline = .Some(show)
+            let keep = preview_ui_keep(app.preview.lives[li])
+            preview_ui_relayout(mut app, li, keep)
+        }
+        .Scroll { buf, dy, view_h } => {
+            let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+            if view_h > 0.0 && preview_ui_differs(view_h, app.preview.lives[li].view_h) {
+                app.preview.lives[li].view_h = view_h
+                let keep = preview_ui_keep(app.preview.lives[li])
+                preview_ui_relist(mut app, li, keep)
+            }
+            if app.preview.lives[li].list.scroll_by(dy) { app.preview.lives[li].focus = .None }
+        }
+        .ToggleTask { buf, block } => preview_ui_toggle_task(mut app, buf, block)
+        .CopyCode { buf, block } => {
+            let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+            let doc = app.preview.lives[li].doc
+            if block < doc.blocks.len() && doc.blocks[block].kind is .Code { text, .. } {
+                app.host.clipboard_write = .Some(text.clone())
+                app.flash("Code copied")
+            }
+        }
+        .Zoom { path, scale } => {
+            if preview_ui_file_ix(app.preview, path) is .Some(fi) {
+                app.preview.files[fi].zoom = if scale > 0.0 { std.num.clamp<f32>(scale, 0.05, 16.0) } else { 0.0 }
+                preview_ui_file_relist(mut app, fi)
+            }
+        }
+        .FileScroll { path, dy, view_h } => {
+            let .Some(fi) = preview_ui_file_ix(app.preview, path) else { return }
+            if view_h > 0.0 && preview_ui_differs(view_h, app.preview.files[fi].view_h) {
+                app.preview.files[fi].view_h = view_h
+                preview_ui_file_relist(mut app, fi)
+            }
+            let _ = app.preview.files[fi].list.scroll_by(dy)
+        }
+        .Reload { path } => {
+            if preview_ui_kind_of(path) is .Some(kind) {
+                preview_ui_load_file(mut app, path, kind)
+                if preview_ui_file_ix(app.preview, path) is .Some(fi) { preview_ui_file_relist(mut app, fi) }
+            }
+        }
+        .ViewSource { path } => {
+            app.preview.as_text = path.clone()
+            cmds.send(Msg.OpenPath(path))
+        }
+    }
+}
+
+/// True when two sizes differ by more than half a point.
+priv fn preview_ui_differs(a: f32, b: f32) -> bool { a - b > 0.5 || b - a > 0.5 }
+
+/// Scrolls `live` so block `block` sits at the top of the viewport.
+priv fn preview_ui_scroll_to_block(mut live: PreviewUiLive, block: u64) {
+    let top = preview_ui_item_top(live.layout, block)
+    let _ = live.list.scroll_to(ui.engine.units(top))
+}
+
+/// Focuses a pane showing buffer `buf` (or one beside the preview), then asks the app to put the
+/// caret at `line`.
+priv fn preview_ui_jump(mut app: App, buf: u64, line: u64, mut cmds: ui.Cmds<Msg>) {
+    for pi in 0..app.panes.len() {
+        for ti in 0..app.panes[pi].tabs.len() {
+            if app.panes[pi].tabs[ti].kind is .Editor(vid) {
+                if app.view_ix(vid) is .Some(vi) && app.views[vi].buf == buf {
+                    app.active_pane = pi
+                    app.panes[pi].active = ti
+                    cmds.send(Msg.PreviewJump { buf, line })
+                    return
+                }
+            }
+        }
+    }
+    if preview_ui_find_tab(app, .Some(buf), "") is .Some((pp, _)) {
+        if app.panes.len() > 1 { app.active_pane = if pp == 0 { 1 } else { 0 } }
+    }
+    cmds.send(Msg.PreviewJump { buf, line })
+}
+
+/// Byte offset of the box inside a task marker (`- [ ] x`: the space) in `line`, if any.
+pub fn preview_ui_task_box(line: str) -> Option<u64> {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i + 2 < b.len() {
+        if b[i] == '[' && b[i + 2] == ']' && (b[i + 1] == ' ' || b[i + 1] == 'x' || b[i + 1] == 'X') { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Flips the task box of list item `block` in buffer `buf`'s source, as one undoable edit.
+priv fn preview_ui_toggle_task(mut app: App, buf: u64, block: u64) {
+    let .Some(li) = preview_ui_live_ix(app.preview, buf) else { return }
+    let .Some(bi) = app.buf_ix(buf) else { return }
+    let doc = app.preview.lives[li].doc
+    if block >= doc.blocks.len() { return }
+    let .Item { marker: .Task { checked } } = doc.blocks[block].kind else { return }
+    let line = doc.blocks[block].source_line
+    if line >= app.bufs[bi].doc.line_count() { return }
+    let .Some(col) = preview_ui_task_box(app.bufs[bi].doc.line_text(line)) else { return }
+    let at = app.bufs[bi].doc.line_start(line) + col
+    let changes: [DocChange; 1] = [DocChange { from: at, to: at + 1, text: std.bytes.of_str(if checked { " " } else { "x" }) }]
+    let sel: [DocSel; 1] = [DocSel.caret(at)]
+    app.bufs[bi].doc.edit(changes, sel, sel, .Other, app.now_ns)
+    app_buffer_edited(mut app, bi, line)
+}
+
+/// True while a live preview waits to re-parse or re-measure, or media is still being prepared,
+/// so the main loop can tick faster.
+pub fn preview_ui_busy(app: App) -> bool {
+    for l in app.preview.lives {
+        if !l.built { return true }
+        if app.buf_ix(l.buf) is .Some(bi) && app.bufs[bi].doc.rev != l.rev { return true }
+        if app.preview.host && !l.layout.exact { return true }
+        if l.layout.width != preview_ui_page_w(app, l) { return true }
+        if app.now_ns < l.flash_until_ns { return true }
+    }
+    app.preview.diagrams.any { d => !d.rendered } || app.preview.pics.any { p => !p.done }
+}
+
+/// Re-parses live previews whose buffers changed (after a short quiet period), re-wraps them when
+/// the page width changes, rasterizes new Mermaid diagrams, decodes newly referenced images, and
+/// drops state of closed tabs.
+pub fn preview_ui_tick(mut app: App) needs { std.sys.Fs } {
+    let changed = preview_ui_prune(mut app)
+    let cell = std.num.max<f32>(app.cell_w / std.num.max<f32>(app.font_size(), 1.0), 0.3)
+    for li in 0..app.preview.lives.len() {
+        let .Some(bi) = app.buf_ix(app.preview.lives[li].buf) else { continue }
+        let rev = app.bufs[bi].doc.rev
+        if !app.preview.lives[li].built || rev != app.preview.lives[li].rev {
+            let edited = app.bufs[bi].edited_ns
+            let quiet = app.now_ns < edited || app.now_ns - edited >= PREVIEW_UI_DEBOUNCE_NS
+            if !app.preview.lives[li].built || quiet {
+                preview_ui_rebuild(mut app, li, bi)
+                changed = true
+            }
+        } else if app.preview.lives[li].dark != app.theme.dark {
+            app.preview.lives[li].dark = app.theme.dark
+            preview_ui_note_media(mut app, li)
+            changed = true
+        } else if app.preview.lives[li].layout.width != preview_ui_page_w(app, app.preview.lives[li]) || app.preview.lives[li].layout.cell_per_pt != cell {
+            let keep = preview_ui_keep(app.preview.lives[li])
+            preview_ui_relayout(mut app, li, keep)
+        }
+    }
+    if changed { preview_ui_sweep(mut app) }
+    let media = false
+    let budget = PREVIEW_UI_DIAGRAMS_PER_TICK
+    for k in 0..app.preview.diagrams.len() {
+        if budget == 0 { break }
+        if !app.preview.diagrams[k].rendered {
+            preview_ui_render_diagram(mut app, k)
+            budget -= 1
+            media = true
+        }
+    }
+    let pics = PREVIEW_UI_IMAGES_PER_TICK
+    for k in 0..app.preview.pics.len() {
+        if pics == 0 { break }
+        if !app.preview.pics[k].done {
+            preview_ui_load_pic(mut app, k)
+            pics -= 1
+            media = true
+        }
+    }
+    if media || changed {
+        for li in 0..app.preview.lives.len() {
+            if !app.preview.lives[li].built { continue }
+            let keep = preview_ui_keep(app.preview.lives[li])
+            if preview_ui_media_heights(mut app, li) { preview_ui_relist(mut app, li, keep) }
+        }
+    }
+    for fi in 0..app.preview.files.len() {
+        if app.preview.files[fi].list_w != preview_ui_pane_w(app) { preview_ui_file_relist(mut app, fi) }
+    }
+}
+
+/// Window-host hook: measures the words live previews have only estimated so far, then re-wraps
+/// those previews with exact widths. Call it once per turn with the main window (cheap when
+/// nothing is pending).
+pub fn preview_ui_measure(mut app: App, sh: ui.Window) needs { ui.WindowHost } {
+    app.preview.host = true
+    for li in 0..app.preview.lives.len() {
+        if !app.preview.lives[li].built || app.preview.lives[li].layout.exact { continue }
+        if app.preview.metrics.count > PREVIEW_UI_MAX_WORDS { app.preview.metrics.fonts.clear() }
+        let lay = std.mem.replace(mut app.preview.lives[li].layout, PreviewUiLayout {})
+        for f in lay.flows {
+            for s in f.styles { preview_ui_measure_word(mut app.preview.metrics, sh, s, " ") }
+            for p in f.pieces { preview_ui_measure_word(mut app.preview.metrics, sh, f.styles[p.style], p.core) }
+        }
+        app.preview.lives[li].layout = lay
+        let keep = preview_ui_keep(app.preview.lives[li])
+        preview_ui_relayout(mut app, li, keep)
+    }
+}
+
+priv fn preview_ui_measure_word(mut m: PreviewUiMetrics, sh: ui.Window, s: PreviewUiStyle, word: str) needs { ui.WindowHost } {
+    if m.width(s, word) is .Some(_) { return }
+    let w = sh.measure_text(word, s.size, s.face, "")
+    // A host that cannot measure keeps the estimate, so the word is not asked for again.
+    m.insert(s, word, if w > 0.0 { w } else { preview_ui_estimate(s, word) })
+}
+
+/// Rebuilds live preview `li` from buffer `bi`, lays it out and requests its media.
+priv fn preview_ui_rebuild(mut app: App, li: u64, bi: u64) {
+    let keep = preview_ui_keep(app.preview.lives[li])
+    let text = app.bufs[bi].doc.to_text()
+    let doc = if app.preview.lives[li].latex { preview_latex(text) } else { preview_markdown(text) }
+    let path = app.bufs[bi].path.clone()
+    let dir = if path.is_empty() { app.root.clone() } else { std.path.parent(path) ?? app.root.clone() }
+    let roots: [str; 1] = [app.root.clone()]
+    let refs: Vec<PreviewImageRef> = []
+    for src in doc.images { refs.push(preview_image_ref(dir, src, roots)) }
+    let lay = preview_ui_layout_prep(doc, app.langs)
+    app.preview.lives[li].doc = doc
+    app.preview.lives[li].dir = dir
+    app.preview.lives[li].refs = refs
+    app.preview.lives[li].layout = lay
+    app.preview.lives[li].rev = app.bufs[bi].doc.rev
+    app.preview.lives[li].built = true
+    app.preview.lives[li].dark = app.theme.dark
+    if app.preview.lives[li].focus is .Some(b) && b >= app.preview.lives[li].doc.blocks.len() { app.preview.lives[li].focus = .None }
+    preview_ui_note_media(mut app, li)
+    preview_ui_relayout(mut app, li, keep)
+}
+
+/// Adds cache entries (pending) for every diagram and local image live preview `li` shows.
+priv fn preview_ui_note_media(mut app: App, li: u64) {
+    let dark = app.theme.dark
+    let wants: Vec<str> = []
+    for b in app.preview.lives[li].doc.blocks {
+        if b.kind is .Mermaid { source } { wants.push(source.clone()) }
+    }
+    for s in wants {
+        if preview_ui_diagram_ix(app.preview, s, dark) is .None {
+            let key = preview_ui_new_key(mut app.preview, "d")
+            app.preview.diagrams.push(PreviewUiDiagram { source: s.clone(), dark, key })
+        }
+    }
+    let paths: Vec<str> = []
+    for r in app.preview.lives[li].refs {
+        if r is .Local { path } { paths.push(path.clone()) }
+    }
+    for p in paths {
+        if preview_ui_pic_ix(app.preview, p) is .None {
+            let key = preview_ui_new_key(mut app.preview, "p")
+            app.preview.pics.push(PreviewUiPic { path: p.clone(), key })
+        }
+    }
+}
+
+/// Drops live and media state whose tabs were closed; true when anything went.
+priv fn preview_ui_prune(mut app: App) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < app.preview.lives.len() {
+        if preview_ui_find_tab(app, .Some(app.preview.lives[i].buf), "") is .None {
+            let _ = app.preview.lives.try_remove(i)
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < app.preview.files.len() {
+        if preview_ui_find_tab(app, .None, app.preview.files[i].path) is .None {
+            let key = app.preview.files[i].key.clone()
+            app.drop_images(key)
+            let _ = app.preview.files.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+    changed
+}
+
+/// Drops diagrams and images no live preview references any more.
+priv fn preview_ui_sweep(mut app: App) {
+    for d in mut app.preview.diagrams { d.used = false }
+    for p in mut app.preview.pics { p.used = false }
+    let dark = app.theme.dark
+    for li in 0..app.preview.lives.len() {
+        for b in app.preview.lives[li].doc.blocks {
+            if b.kind is .Mermaid { source } {
+                if preview_ui_diagram_ix(app.preview, source, dark) is .Some(k) { app.preview.diagrams[k].used = true }
+            }
+        }
+        for r in app.preview.lives[li].refs {
+            if r is .Local { path } {
+                if preview_ui_pic_ix(app.preview, path) is .Some(k) { app.preview.pics[k].used = true }
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < app.preview.diagrams.len() {
+        if app.preview.diagrams[i].used { i += 1 } else {
+            let key = app.preview.diagrams[i].key.clone()
+            app.drop_images(key)
+            let _ = app.preview.diagrams.try_remove(i)
+        }
+    }
+    i = 0
+    while i < app.preview.pics.len() {
+        if app.preview.pics[i].used { i += 1 } else {
+            let key = app.preview.pics[i].key.clone()
+            app.drop_images(key)
+            let _ = app.preview.pics.try_remove(i)
+        }
+    }
+}
+
+priv fn preview_ui_render_diagram(mut app: App, k: u64) {
+    let source = app.preview.diagrams[k].source.clone()
+    let dark = app.preview.diagrams[k].dark
+    app.preview.diagrams[k].rendered = true
+    let img = preview_mermaid(source, dark) catch {
+        PreviewError { message, line, .. } => {
+            app.preview.diagrams[k].error = if line > 0 { "${message} (line ${line})" } else { message.clone() }
+            return
+        }
+    }
+    let key = app.preview.diagrams[k].key.clone()
+    app.preview.diagrams[k].width = img.width
+    app.preview.diagrams[k].height = img.height
+    app.preview.diagrams[k].labels = move img.labels
+    app.put_image(key, img.width, img.height, move img.rgba)
+}
+
+/// Decodes document image `k`: regular files only, size-capped (`preview_read_media`).
+priv fn preview_ui_load_pic(mut app: App, k: u64) needs { std.sys.Fs } {
+    let path = app.preview.pics[k].path.clone()
+    app.preview.pics[k].done = true
+    let svg = preview_ui_kind_of(path) is .Some(.Svg)
+    let img = try {
+        let bytes = preview_read_media(path, PREVIEW_UI_MAX_IMAGE)?
+        preview_ui_decode(bytes, svg)?
+    } catch {
+        PreviewError { message, .. } => {
+            app.preview.pics[k].error = message.clone()
+            return
+        }
+    }
+    let key = app.preview.pics[k].key.clone()
+    app.preview.pics[k].width = img.width
+    app.preview.pics[k].height = img.height
+    app.preview.pics[k].density = if svg { 2.0 } else { 1.0 }
+    app.put_image(key, img.width, img.height, move img.rgba)
+}
+
+// ---- titles -------------------------------------------------------------------------------------
+
+pub fn preview_ui_tab_title(app: App, t: PreviewTab) -> str {
+    match t {
+        .Live { buf } => if app.buf_ix(buf) is .Some(bi) { "Preview ${app.bufs[bi].name}" } else { "Preview" }
+        .File { path } => chrome_base_name(path)
+    }
+}
+
+/// True when `path` is a Markdown or LaTeX file the live preview can show.
+pub fn preview_ui_previewable(path: str) -> bool {
+    let p = preview_ui_lower(path)
+    p.ends_with(".md") || p.ends_with(".markdown") || p.ends_with(".mdx") || p.ends_with(".tex") || p.ends_with(".latex")
+}

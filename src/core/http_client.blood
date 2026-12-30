@@ -1,0 +1,228 @@
+/// `.http` REST request document parser (`###` blocks, `@var = val` definitions, `{{var}}`
+/// substitution) and shell-free `curl` argument builder.
+namespace brio
+
+/// One parsed HTTP request block from a `.http` document.
+@derive(Eq, Show)
+pub struct HttpRequestBlock {
+    pub name: str
+    pub line: u64
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+priv fn http_subst_vars(text: str, vars: Map<str, str>) -> str {
+    if !text.contains("{{") || vars.len() == 0 {
+        return text.clone()
+    }
+    let out = std.text.Builder.with_capacity(text.len())
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' && i + 1 < b.len() && b[i + 1] == '{' {
+            let close = text.find_from("}}", i + 2) catch { NotFound {} => b.len() }
+            if close < b.len() {
+                let key = text[i + 2..close].trim()
+                if vars.lookup(key) is .Some(val) {
+                    out.push_str(val)
+                    i = close + 2
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(text, i)
+        out.push_char(d.c)
+        i += if d.len > 0 { d.len } else { 1 }
+    }
+    out.finish()
+}
+
+priv fn http_is_comment(trimmed: str) -> bool {
+    trimmed.starts_with("#") || trimmed.starts_with("//")
+}
+
+priv fn http_try_var_def(trimmed: str, mut vars: Map<str, str>) -> bool {
+    if !trimmed.starts_with("@") {
+        return false
+    }
+    let eq = std.text.find_byte_in(trimmed, 1, trimmed.len(), '=')
+    if eq >= trimmed.len() {
+        return false
+    }
+    let key = trimmed[1..eq].trim()
+    if key.is_empty() {
+        return false
+    }
+    let raw_val = trimmed[eq + 1..trimmed.len()].trim()
+    let val = http_subst_vars(raw_val, vars)
+    vars.insert(key, val)
+    true
+}
+
+priv fn http_split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') {
+            i += 1
+        }
+        let start = i
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn http_parse_section(
+    lines: [str],
+    start_line: u64,
+    end_line: u64,
+    section_name: str,
+    mut vars: Map<str, str>,
+) -> Option<HttpRequestBlock> {
+    let name = section_name.clone()
+    let i = start_line
+    // Skip preamble: blank lines, comments, and `@var = val` declarations.
+    while i < end_line {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+        if trimmed.starts_with("# @name ") && name.is_empty() {
+            name = trimmed[8..trimmed.len()].trim()
+            i += 1
+            continue
+        }
+        if http_is_comment(trimmed) {
+            i += 1
+            continue
+        }
+        if http_try_var_def(trimmed, mut vars) {
+            i += 1
+            continue
+        }
+        break
+    }
+    if i >= end_line {
+        return .None
+    }
+    let req_line = i
+    let req_text = http_subst_vars(lines[i].trim(), vars)
+    let toks = http_split_ws_tokens(req_text)
+    if toks.is_empty() {
+        return .None
+    }
+    let (method, url) = if toks.len() == 1 {
+        ("GET", toks[0].clone())
+    } else {
+        (std.text.ascii_upper_str(toks[0]), toks[1].clone())
+    }
+    i += 1
+    // Headers until first blank line.
+    let headers: Vec<(str, str)> = []
+    while i < end_line {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            i += 1
+            break
+        }
+        if http_is_comment(trimmed) {
+            i += 1
+            continue
+        }
+        let colon = std.text.find_byte_in(lines[i], 0, lines[i].len(), ':')
+        if colon < lines[i].len() {
+            let hk = http_subst_vars(lines[i][0..colon].trim(), vars)
+            let hv = http_subst_vars(lines[i][colon + 1..lines[i].len()].trim(), vars)
+            if !hk.is_empty() {
+                headers.push((hk, hv))
+            }
+        }
+        i += 1
+    }
+    // Body: remaining lines up to end_line, trimming trailing blank lines before the next `###`.
+    let body_end = end_line
+    while body_end > i && lines[body_end - 1].trim().is_empty() {
+        body_end -= 1
+    }
+    let body_lines: Vec<str> = []
+    for bi in i..body_end {
+        body_lines.push(http_subst_vars(lines[bi], vars))
+    }
+    let body = std.text.join(body_lines, "\n")
+    .Some(HttpRequestBlock { name, line: req_line, method, url, headers, body })
+}
+
+/// Parses a `.http` document into ordered [[HttpRequestBlock]] values.
+/// Splits on `###` separators, evaluates `@var = val` definitions in document order, and
+/// substitutes `{{var}}` placeholders in URLs, headers, and bodies.
+pub fn http_parse_document(text: str) -> Vec<HttpRequestBlock> {
+    let lines = text.lines()
+    let blocks: Vec<HttpRequestBlock> = []
+    let vars: Map<str, str> = Map.new()
+    let sec_start: u64 = 0
+    let sec_name: str = ""
+    let n = lines.len()
+    for i in 0..n {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("###") {
+            if i > sec_start {
+                if http_parse_section(lines.view_of(), sec_start, i, sec_name, mut vars) is .Some(blk) {
+                    blocks.push(blk)
+                }
+            }
+            sec_name = trimmed[3..trimmed.len()].trim()
+            sec_start = i + 1
+        }
+    }
+    if sec_start < n {
+        if http_parse_section(lines.view_of(), sec_start, n, sec_name, mut vars) is .Some(blk) {
+            blocks.push(blk)
+        }
+    }
+    blocks
+}
+
+/// Returns the index in `blocks` of the request block active at 0-based `line`, or `.None` if
+/// `blocks` is empty or `line` precedes the first request line.
+pub fn http_request_at_line(blocks: [HttpRequestBlock], line: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..blocks.len() {
+        if blocks[i].line <= line {
+            found = .Some(i)
+        } else {
+            break
+        }
+    }
+    found
+}
+
+/// Builds a shell-safe `curl` argument vector (`-sS -i -X <METHOD> ...`) for `req`.
+/// Never concatenates a shell command string; each header, body, and URL is a distinct argv element.
+pub fn http_build_curl_args(req: HttpRequestBlock) -> Vec<str> {
+    let args: Vec<str> = []
+    let method = if req.method.is_empty() { "GET" } else { req.method.clone() }
+    args.push("-sS")
+    args.push("-i")
+    args.push("-X")
+    args.push(method)
+    for h in req.headers {
+        args.push("-H")
+        args.push("${h.0}: ${h.1}")
+    }
+    if !req.body.is_empty() {
+        args.push("--data-raw")
+        args.push(req.body.clone())
+    }
+    args.push("--")
+    args.push(req.url.clone())
+    args
+}

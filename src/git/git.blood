@@ -1,0 +1,1004 @@
+/// Git model for the editor: the `git` CLI runner, repository discovery, worktrees, and write
+/// operations (stage, commit, push). Pure parsers live in sibling `git_*.blood` files.
+///
+/// Every command is an argument vector (never a shell string). Global options pin output formats
+/// and force literal pathspecs, so a file named `*` or `:(glob)x` is only ever that file; paths go
+/// after `--`, and refs and revisions from outside are checked by [[brio.git_check_branch_name]]
+/// and [[brio.git_check_rev]] so none can turn into an option.
+namespace brio
+
+/// What a failed git operation ran into.
+@derive(Copy, Eq, Show)
+pub enum GitError.Kind {
+    /// `git` could not start or its pipes failed (missing binary, bad `cwd`).
+    Spawn
+    /// `git` ran and exited non-zero; `message` holds its stderr.
+    Failed
+    /// The request names nothing git can act on (an empty patch, no selected lines).
+    Invalid
+}
+
+/// A failed git operation: `message` is git's trimmed stderr (or stdout when stderr is empty).
+@derive(Eq, Show)
+pub struct GitError {
+    pub kind: GitError.Kind
+    pub message: str
+    /// The exit code for `Failed`; `0` otherwise.
+    pub code: u8 = 0
+}
+
+/// A repository or worktree to run git in. `root` is every command's working directory; `env`,
+/// when set, replaces the child environment (tests isolate global config this way).
+/// `restricted` is for repositories the user has not trusted: it switches off the
+/// repository-config features that run commands and that git lets an option override
+/// (`core.fsmonitor`, hooks, `core.sshCommand`, commit signing). It is not a sandbox: clean and
+/// smudge filters and credential helpers from the repository config still run.
+@derive(Eq, Show)
+pub struct GitRepo {
+    pub root: str
+    pub env: Option<Vec<str>> = .None
+    pub restricted: bool = false
+}
+
+pub fn GitRepo.open(root: str) -> GitRepo {
+    GitRepo { root: root.clone() }
+}
+
+/// One git invocation as data, so a background runner can start it without blocking the UI.
+/// `args` start at the verb; `git_cmd_argv` adds `git` and the global options. `no_tty`
+/// asks the runner to start git in a new session with stdin closed, so a credential or
+/// passphrase prompt fails fast instead of waiting on the terminal brio was started from.
+/// `timeout_ns` (`0` = none) kills a run that hangs (a stalled network).
+/// `literal` (the default) adds `--literal-pathspecs`; only verbs that break under it (`stash`,
+/// which then skips untracked files) turn it off. `restricted` comes from [[brio.GitRepo]].
+@derive(Eq, Show)
+pub struct GitCmd {
+    pub cwd: str
+    pub args: Vec<str>
+    pub env: Option<Vec<str>> = .None
+    pub no_tty: bool = false
+    pub timeout_ns: u64 = 0
+    pub literal: bool = true
+    pub restricted: bool = false
+}
+
+/// A command running `git ARGS` in `repo`.
+pub fn GitRepo.cmd(repo: GitRepo, args: [str]) -> GitCmd {
+    let v: Vec<str> = []
+    for a in args {
+        v.push(a.clone())
+    }
+    GitCmd { cwd: repo.root.clone(), args: v, env: repo.env.clone(), restricted: repo.restricted }
+}
+
+/// Options every invocation of `c` gets: no pager or colors, raw UTF-8 paths, no optional index
+/// locks; literal pathspecs (no glob or `:(magic)` reading of path arguments) unless `c.literal`
+/// is off; and the command-running config switched off when `c.restricted`.
+priv fn git_global_args(c: GitCmd) -> Vec<str> {
+    let out: Vec<str> = ["--no-pager", "--no-optional-locks", "-c", "core.quotepath=off", "-c", "color.ui=never"]
+    if c.literal {
+        out.push("--literal-pathspecs")
+    }
+    if c.restricted {
+        for a in ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=ssh", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"] {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// The full argument vector, starting with `git`.
+priv fn git_cmd_argv(c: GitCmd) -> Vec<str> {
+    let out: Vec<str> = ["git"]
+    for a in git_global_args(c) {
+        out.push(a.clone())
+    }
+    for a in c.args {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// The `std.sys.Command` for `c` (capturing stdout and stderr). `no_tty` is up to the runner:
+/// [[brio.git_exec]] honors it.
+pub fn GitCmd.command(c: GitCmd) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, c.cwd)
+    cmd.env = c.env.clone()
+    std.sys.timeout(mut cmd, c.timeout_ns)
+    for a in git_global_args(c) {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in c.args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+priv fn git_command(repo: GitRepo, args: [str]) -> std.sys.Command {
+    repo.cmd(args).command()
+}
+
+priv fn git_spawn_error(e: std.sys.IoError) -> GitError {
+    GitError { kind: .Spawn, message: "git: $e" }
+}
+
+/// The exit code of `s`; a signal or unknown end reads `255`.
+pub fn git_exit_code(s: std.sys.Exit) -> u8 {
+    match s {
+        .Code(c) => c,
+        _ => 255,
+    }
+}
+
+/// Accepts exit codes `0..=max_ok`; anything else becomes a `Failed` error carrying stderr.
+priv fn git_checked(move out: std.sys.Output, max_ok: u8) -> std.sys.Output fails { GitError } {
+    let code: u8 = git_exit_code(out.status)
+    if code <= max_ok {
+        return out
+    }
+    let err: str = out.stderr.trim()
+    let message: str = if err.is_empty() { out.stdout.trim() } else { err }
+    fail GitError { kind: .Failed, message, code }
+}
+
+/// Runs `c` to completion and returns its output whatever the exit status; only a failure to
+/// start fails (`Spawn`). A `no_tty` command runs in a new session with stdin closed.
+pub fn git_exec(c: GitCmd) -> std.sys.Output needs { std.sys.Process } fails { GitError } {
+    if !c.no_tty {
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(c.command())?
+        } catch {
+            e => fail git_spawn_error(e),
+        }
+        return out
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.detached = true
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(c.command(), opts)?
+    } catch {
+        e => fail git_spawn_error(e),
+    }
+    let out: std.sys.Output = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        e => fail git_spawn_error(e),
+    }
+    out
+}
+
+priv fn git_output(repo: GitRepo, args: [str], max_ok: u8) -> std.sys.Output needs { std.sys.Process } fails { GitError } {
+    let out: std.sys.Output = git_exec(repo.cmd(args))?
+    git_checked(move out, max_ok)?
+}
+
+/// [[brio.git_run]] without `--literal-pathspecs`, for `stash` (no path arguments).
+priv fn git_run_nonliteral(repo: GitRepo, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { GitError } {
+    let c: GitCmd = repo.cmd(args)
+    c.literal = false
+    git_checked(git_exec(c)?, 0)?
+}
+
+/// Runs `git ARGS` in `repo.root` and returns stdout; a non-zero exit fails `Failed` with stderr.
+pub fn git_run(repo: GitRepo, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+    git_output(repo, args, 0)?.stdout
+}
+
+/// Runs `git ARGS` with `input` on stdin (patches, `--contents -` buffers) and returns stdout.
+pub fn git_run_input(repo: GitRepo, args: [str], input: [u8]) -> str needs { std.sys.Process } fails { GitError } {
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(git_command(repo, args), std.sys.SpawnOptions.piped())?
+    } catch {
+        e => fail git_spawn_error(e),
+    }
+    let write_err: Option<str> = try {
+        child.write_all(input)?
+        child.close_stdin()
+        .None
+    } catch {
+        e => .Some("git: $e"),
+    }
+    let out: std.sys.Output = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        e => fail git_spawn_error(e),
+    }
+    let done: std.sys.Output = git_checked(move out, 0)?
+    if write_err is .Some(message) {
+        fail GitError { kind: .Spawn, message }
+    }
+    done.stdout
+}
+
+// ---- names from outside ----
+
+/// Whether `c` may not appear in a ref name (`git check-ref-format`): controls, space, `~^:?*[\`.
+priv fn git_ref_bad_byte(c: u8) -> bool {
+    c < 32 || c == 127 || c == ' ' || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\'
+}
+
+/// Checks a branch name the way `git check-ref-format --branch` does, and also refuses a leading
+/// `-` (which would read as an option) and `HEAD`. Fails `Invalid` naming the problem.
+pub fn git_check_branch_name(name: str) fails { GitError } {
+    let why: str = if name.is_empty() {
+        "is empty"
+    } else if name.byte(0) == '-' {
+        "starts with '-'"
+    } else if name == "@" || name == "HEAD" {
+        "is reserved"
+    } else if name.contains("..") || name.contains("@{") || name.contains("//") {
+        "contains '..', '@{' or '//'"
+    } else if name.starts_with("/") || name.ends_with("/") || name.ends_with(".") {
+        "starts or ends with '/' or ends with '.'"
+    } else {
+        ""
+    }
+    if !why.is_empty() {
+        fail GitError { kind: .Invalid, message: "branch name '$name' $why" }
+    }
+    for i in 0..name.len() {
+        if git_ref_bad_byte(name.byte(i)) {
+            fail GitError { kind: .Invalid, message: "branch name '$name' contains a space, control or one of ~^:?*[\\" }
+        }
+    }
+    for part in name.split("/") {
+        if part.starts_with(".") || part.ends_with(".lock") {
+            fail GitError { kind: .Invalid, message: "branch name '$name' has a part starting with '.' or ending with '.lock'" }
+        }
+    }
+}
+
+/// Checks a revision (`HEAD~1`, a hash, `origin/main`) passed where git also parses options:
+/// fails `Invalid` when it is empty, starts with `-`, or holds a NUL or line break.
+pub fn git_check_rev(rev: str) fails { GitError } {
+    if rev.is_empty() || rev.byte(0) == '-' {
+        fail GitError { kind: .Invalid, message: "'$rev' is not a revision" }
+    }
+    for i in 0..rev.len() {
+        let c: u8 = rev.byte(i)
+        if c == 0 || c == '\n' || c == '\r' {
+            fail GitError { kind: .Invalid, message: "a revision cannot contain a line break" }
+        }
+    }
+}
+
+// ---- repositories and worktrees ----
+
+/// Directory names discovery never enters: VCS metadata, dependency trees, build output, caches.
+priv fn git_skip_dir(name: str) -> bool {
+    let skip: Vec<str> = [".git", ".hg", ".svn", "node_modules", "target", ".venv", "venv", "__pycache__", ".cache", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".next", ".direnv"]
+    skip.contains(name)
+}
+
+/// Directories [[brio.git_discover_repos]] lists at most, so a huge tree costs bounded time.
+pub const GIT_DISCOVER_MAX_DIRS: u64 = 4096
+
+priv fn git_has_dotgit(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false
+}
+
+priv fn git_walk_repos(dir: str, depth: u64, max_depth: u64, mut budget: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    if budget == 0 {
+        return
+    }
+    budget -= 1
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        // `Fs.list` reports symlinks as `Symlink`, so linked directories are never followed.
+        if e.kind is .Dir && !git_skip_dir(e.name) {
+            let child: str = std.path.join(dir, e.name)
+            if git_has_dotgit(child) && !found.contains(child) {
+                found.push(child.clone())
+            }
+            if depth < max_depth {
+                git_walk_repos(child, depth + 1, max_depth, mut budget, mut found)
+            }
+        }
+    }
+}
+
+/// Repository roots for a project opened at `root`: the repository containing `root` (when any)
+/// first, then nested repositories and submodules beneath it up to `max_depth` directory levels,
+/// in sorted walk order. Skips symlinked directories and [[brio.git_skip_dir]] names (`.git`,
+/// `node_modules`, `target`, virtualenvs, caches), and lists at most `GIT_DISCOVER_MAX_DIRS`
+/// directories.
+pub fn git_discover_repos(root: str, max_depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let start: str = std.path.normalize(root)
+    let found: Vec<str> = []
+    // Not being inside a repository (or an unreadable `.git`) just means no containing repo.
+    if (try git.discover(start)).ok() is .Some(repo) {
+        if !repo.root.is_empty() {
+            found.push(std.path.normalize(repo.root))
+        }
+    }
+    let budget: u64 = GIT_DISCOVER_MAX_DIRS
+    git_walk_repos(start, 1, max_depth, mut budget, mut found)
+    found
+}
+
+/// One `git worktree list --porcelain` record. `head` is `.None` for a bare repository and
+/// `branch` (short name) is `.None` when detached or bare.
+@derive(Eq, Show)
+pub struct GitWorktree {
+    pub path: str
+    pub head: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub bare: bool = false
+    pub detached: bool = false
+    pub locked: bool = false
+    pub prunable: bool = false
+}
+
+priv fn git_worktree_line(mut w: GitWorktree, line: str) {
+    if line.starts_with("HEAD ") {
+        w.head = .Some(line[5..line.len()].clone())
+    } else if line.starts_with("branch ") {
+        let full: str = line[7..line.len()].clone()
+        w.branch = .Some(std.text.strip_prefix(full, "refs/heads/") ?? full)
+    } else if line == "bare" {
+        w.bare = true
+    } else if line == "detached" {
+        w.detached = true
+    } else if line == "locked" || line.starts_with("locked ") {
+        w.locked = true
+    } else if line == "prunable" || line.starts_with("prunable ") {
+        w.prunable = true
+    }
+}
+
+/// Parses `git worktree list --porcelain` into worktrees, main worktree first. Reads the `-z`
+/// form (NUL-terminated fields, so paths may hold newlines) or the newline form.
+pub fn git_parse_worktrees(text: str) -> Vec<GitWorktree> {
+    let sep: str = if text.contains("\0") { "\0" } else { "\n" }
+    let out: Vec<GitWorktree> = []
+    for line in std.text.split_views(text, sep) {
+        if line.starts_with("worktree ") {
+            out.push(GitWorktree { path: line[9..line.len()].clone() })
+        } else if !line.is_empty() && out.len() > 0 {
+            let last: u64 = out.len() - 1
+            git_worktree_line(mut out[last], line.to_owned())
+        }
+    }
+    out
+}
+
+/// Every worktree of `repo` (`git worktree list --porcelain -z`).
+priv fn git_worktrees(repo: GitRepo) -> Vec<GitWorktree> needs { std.sys.Process } fails { GitError } {
+    git_parse_worktrees(git_run(repo, ["worktree", "list", "--porcelain", "-z"])?)
+}
+
+/// The `git worktree add` arguments for [[brio.git_worktree_add]]; fails `Invalid` on a bad
+/// new branch name.
+pub fn git_worktree_add_args(path: str, branch: str, new_branch: bool) -> Vec<str> fails { GitError } {
+    let args: Vec<str> = ["worktree", "add"]
+    if new_branch {
+        git_check_branch_name(branch)?
+        args.push("-b")
+        args.push(branch.clone())
+        args.push("--")
+        args.push(path.clone())
+    } else {
+        args.push("--")
+        args.push(path.clone())
+        if !branch.is_empty() {
+            args.push(branch.clone())
+        }
+    }
+    args
+}
+
+/// Adds a worktree at `path`. With `new_branch`, creates `branch` there (`-b`); otherwise checks
+/// out the existing `branch` (an empty `branch` lets git pick or create one named after `path`).
+pub fn git_worktree_add(repo: GitRepo, path: str, branch: str, new_branch: bool) needs { std.sys.Process } fails { GitError } {
+    if path.is_empty() {
+        fail GitError { kind: .Invalid, message: "a new worktree needs a folder" }
+    }
+    let _ = git_run(repo, git_worktree_add_args(path, branch, new_branch)?)?
+}
+
+/// Removes the worktree at `path`; `force` also drops uncommitted changes in it.
+pub fn git_worktree_remove(repo: GitRepo, path: str, force: bool) needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["worktree", "remove"]
+    if force {
+        args.push("--force")
+    }
+    args.push("--")
+    args.push(path.clone())
+    let _ = git_run(repo, args)?
+}
+
+/// Forgets worktrees whose folders are gone (`git worktree prune`).
+pub fn git_worktree_prune(repo: GitRepo) needs { std.sys.Process } fails { GitError } {
+    let _ = git_run(repo, ["worktree", "prune"])?
+}
+
+// ---- index and commits ----
+
+priv fn git_with_paths(head: [str], paths: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for a in head {
+        args.push(a.clone())
+    }
+    args.push("--")
+    for p in paths {
+        args.push(p.clone())
+    }
+    args
+}
+
+/// Stages whole files (`git add -A -- PATHS`), including deletions and untracked files.
+pub fn git_stage(repo: GitRepo, paths: [str]) needs { std.sys.Process } fails { GitError } {
+    if paths.is_empty() { return }
+    let _ = git_run(repo, git_with_paths(["add", "-A"], paths))?
+}
+
+/// Unstages whole files, keeping the working tree (`git restore --staged`; on an unborn branch,
+/// `git rm --cached`).
+pub fn git_unstage(repo: GitRepo, paths: [str]) needs { std.sys.Process } fails { GitError } {
+    if paths.is_empty() { return }
+    let has_head: bool = try {
+        let _ = git_run(repo, ["rev-parse", "-q", "--verify", "HEAD"])?
+        true
+    } catch {
+        GitError { .. } => false,
+    }
+    let head: [str] = if has_head { ["restore", "--staged"] } else { ["rm", "--cached", "-r", "-q"] }
+    let _ = git_run(repo, git_with_paths(head, paths))?
+}
+
+/// Discards working-tree changes of tracked files back to the index (`git restore --worktree`).
+pub fn git_discard(repo: GitRepo, paths: [str]) needs { std.sys.Process } fails { GitError } {
+    if paths.is_empty() { return }
+    let _ = git_run(repo, git_with_paths(["restore", "--worktree"], paths))?
+}
+
+/// Deletes untracked files (`git clean -f`).
+pub fn git_clean(repo: GitRepo, paths: [str]) needs { std.sys.Process } fails { GitError } {
+    if paths.is_empty() { return }
+    let _ = git_run(repo, git_with_paths(["clean", "-f", "-q"], paths))?
+}
+
+/// The `git commit` arguments [[brio.git_commit]] runs (after staging `paths`). Fails `Invalid`
+/// on an empty message unless amending.
+pub fn git_commit_args(message: str, paths: [str], amend: bool) -> Vec<str> fails { GitError } {
+    if message.trim().is_empty() && !amend {
+        fail GitError { kind: .Invalid, message: "empty commit message" }
+    }
+    let args: Vec<str> = ["commit"]
+    if amend {
+        args.push("--amend")
+    }
+    if message.trim().is_empty() {
+        args.push("--no-edit")
+    } else {
+        args.push("-m")
+        args.push(message.clone())
+    }
+    if !paths.is_empty() {
+        args.push("--only")
+        args.push("--")
+        for p in paths {
+            args.push(p.clone())
+        }
+    }
+    args
+}
+
+/// Stages `paths` like [[brio.git_stage]], except that a path git knows nowhere (the source of
+/// a staged rename: gone from disk and index) is skipped instead of failing the rest.
+priv fn git_stage_known(repo: GitRepo, paths: [str]) needs { std.sys.Process } fails { GitError } {
+    let whole: Result<(), GitError> = try git_stage(repo, paths)
+    let .Some(e) = whole.err() else {
+        return
+    }
+    if !e.message.contains("did not match any files") {
+        fail e
+    }
+    for p in paths {
+        let one: Result<(), GitError> = try git_stage(repo, [p.clone()])
+        if one.err() is .Some(pe) && !pe.message.contains("did not match any files") {
+            fail pe
+        }
+    }
+}
+
+/// Commits and returns the new `HEAD` hash. A non-empty `paths` commits exactly those files'
+/// working-tree state (staging them first, so untracked files work) and leaves other staged
+/// changes staged; an empty `paths` commits the index. `amend` rewrites `HEAD` (an empty
+/// `message` keeps its message). For a renamed entry pass both paths
+/// ([[brio.git_commit_paths]] expands them).
+pub fn git_commit(repo: GitRepo, message: str, paths: [str], amend: bool) -> str needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = git_commit_args(message, paths, amend)?
+    git_stage_known(repo, paths)?
+    let _ = git_run(repo, args)?
+    git_run(repo, ["rev-parse", "HEAD"])?.trim()
+}
+
+/// The commit [[brio.git_undo_last_commit]] took back: its hash and full message (to refill
+/// the message box).
+@derive(Eq, Show)
+pub struct GitUndo {
+    pub hash: str
+    pub message: str
+}
+
+/// Undoes the last commit, keeping its changes staged: `git reset --soft HEAD~1`, or for the
+/// first commit `git update-ref -d HEAD` (the branch becomes unborn again). Refuses a merge
+/// commit and an unborn branch. Callers should only offer it for unpushed commits
+/// ([[brio.GitStatus.head_unpushed]]).
+pub fn git_undo_last_commit(repo: GitRepo) -> GitUndo needs { std.sys.Process } fails { GitError } {
+    let info: str = try {
+        git_run(repo, ["log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%B", "HEAD", "--"])?
+    } catch {
+        GitError { .. } => fail GitError { kind: .Invalid, message: "there is no commit to undo" },
+    }
+    let f: Vec<str> = info.split("\0")
+    if f.len() < 3 {
+        fail GitError { kind: .Invalid, message: "there is no commit to undo" }
+    }
+    let parents: Vec<str> = f[1].trim().split(" ").filter { p => !p.is_empty() }
+    if parents.len() > 1 {
+        fail GitError { kind: .Invalid, message: "the last commit is a merge; undo it from a terminal" }
+    }
+    let args: Vec<str> = if parents.is_empty() { ["update-ref", "-d", "HEAD"] } else { ["reset", "--soft", "-q", "HEAD~1"] }
+    let _ = git_run(repo, args)?
+    GitUndo { hash: f[0].trim(), message: f[2].trim() }
+}
+
+/// The current branch's short name, or `.None` when detached or unborn without a name.
+priv fn git_current_branch(repo: GitRepo) -> Option<str> needs { std.sys.Process } {
+    let name: str = git_run(repo, ["symbolic-ref", "-q", "--short", "HEAD"]) ?? ""
+    let t: str = name.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// The current branch's upstream (`origin/main`), or `.None` when it has none or HEAD is detached.
+priv fn git_upstream(repo: GitRepo) -> Option<str> needs { std.sys.Process } {
+    let u: str = git_run(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]) ?? ""
+    let t: str = u.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Remote names (`git remote`), in git's order.
+pub fn git_remotes(repo: GitRepo) -> Vec<str> needs { std.sys.Process } fails { GitError } {
+    git_run(repo, ["remote"])?.lines().filter { r => !r.trim().is_empty() }
+}
+
+/// Parses `git rev-list --left-right --count A...B` (`"3\t1"`) into `(3, 1)`.
+priv fn git_parse_ahead_behind(text: str) -> Option<(u64, u64)> {
+    let t: str = text.trim()
+    let tab: u64 = std.text.find_byte_in(t, 0, t.len(), '\t')
+    if tab >= t.len() {
+        return .None
+    }
+    let .Some(a) = (try std.text.parse_u64(t[0..tab])).ok() else { return .None }
+    let .Some(b) = (try std.text.parse_u64(t[tab + 1..t.len()].trim())).ok() else { return .None }
+    .Some((a, b))
+}
+
+/// Commits the current branch has that its upstream lacks, and the reverse; `.None` without an
+/// upstream. ([[brio.git_status]] reports the same counts with the rest of the status.)
+priv fn git_ahead_behind(repo: GitRepo) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let text: str = git_run(repo, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}", "--"]) ?? ""
+    git_parse_ahead_behind(text)
+}
+
+// ---- remote operations ----
+
+/// A network operation, for [[brio.git_remote_report]].
+@derive(Copy, Eq, Show)
+pub enum GitRemoteOp {
+    Fetch
+    Pull
+    Push
+}
+
+/// Network verbs run without a terminal and are killed after this long.
+pub const GIT_NET_TIMEOUT_NS: u64 = 600_000_000_000
+
+/// A network command: no terminal prompts (`no_tty`, and `GIT_TERMINAL_PROMPT=0` when the
+/// environment is explicit) and the network timeout.
+priv fn git_net_cmd(repo: GitRepo, args: [str]) -> GitCmd {
+    let c: GitCmd = repo.cmd(args)
+    c.no_tty = true
+    c.timeout_ns = GIT_NET_TIMEOUT_NS
+    if repo.env is .Some(e) {
+        let env: Vec<str> = e.clone()
+        env.push("GIT_TERMINAL_PROMPT=0")
+        c.env = .Some(env)
+    }
+    c
+}
+
+/// `git fetch --all --prune` for a background runner.
+pub fn git_fetch_cmd(repo: GitRepo) -> GitCmd {
+    git_net_cmd(repo, ["fetch", "--all", "--prune"])
+}
+
+/// `git pull --rebase`, or `git pull --no-rebase --no-edit` (a merge never opens an editor).
+pub fn git_pull_cmd(repo: GitRepo, rebase: bool) -> GitCmd {
+    if rebase { git_net_cmd(repo, ["pull", "--rebase"]) } else { git_net_cmd(repo, ["pull", "--no-rebase", "--no-edit"]) }
+}
+
+/// The push for the current `branch` (from [[brio.GitStatus]]): plain `git push` when it has an
+/// `upstream`, else `git push -u REMOTE BRANCH` to `origin` (or the first of `remotes`). `force`
+/// adds `--force-with-lease`. Fails `Invalid` when detached, without remotes, or on a bad name.
+pub fn git_push_cmd(repo: GitRepo, branch: Option<str>, upstream: Option<str>, remotes: [str], force: bool) -> GitCmd fails { GitError } {
+    let args: Vec<str> = ["push"]
+    if force {
+        args.push("--force-with-lease")
+    }
+    if upstream.is_some() {
+        return git_net_cmd(repo, args)
+    }
+    let .Some(name) = branch else {
+        fail GitError { kind: .Invalid, message: "HEAD is detached; switch to a branch to push" }
+    }
+    git_check_branch_name(name)?
+    if remotes.is_empty() {
+        fail GitError { kind: .Invalid, message: "no remote configured; add one with git remote add" }
+    }
+    let remote: str = remotes[0].clone()
+    for r in remotes {
+        if r == "origin" {
+            remote = "origin"
+        }
+    }
+    if remote.is_empty() || remote.byte(0) == '-' {
+        fail GitError { kind: .Invalid, message: "bad remote name '$remote'" }
+    }
+    args.push("-u")
+    args.push(remote)
+    args.push(name.clone())
+    git_net_cmd(repo, args)
+}
+
+/// A finished network operation for the user. `summary` is one line that reads after `Push: `
+/// (or `Push failed: `); `detail` is git's combined output for the log.
+@derive(Eq, Show)
+pub struct GitRemoteReport {
+    pub ok: bool
+    pub summary: str
+    pub detail: str
+}
+
+/// The first `fatal:`/`error:`/`! [rejected]` line of `text` without its prefix, else the last
+/// non-hint line.
+priv fn git_error_line(text: str) -> str {
+    let last: str = ""
+    for raw in text.lines() {
+        let l: str = raw.trim()
+        if l.starts_with("fatal: ") {
+            return l[7..l.len()].trim()
+        }
+        if l.starts_with("error: ") {
+            return l[7..l.len()].trim()
+        }
+        if l.starts_with("! [") {
+            return l.clone()
+        }
+        if !l.is_empty() && !l.starts_with("hint:") {
+            last = l.clone()
+        }
+    }
+    last
+}
+
+/// The `old..new  main -> main` (or `* [new branch]`) line of a push report, trimmed.
+priv fn git_push_ref_line(text: str) -> str {
+    for raw in text.lines() {
+        let l: str = raw.trim()
+        if l.contains(" -> ") && !l.starts_with("!") {
+            return l.clone()
+        }
+    }
+    ""
+}
+
+priv fn git_has_any(text: str, needles: [str]) -> bool {
+    for n in needles {
+        if text.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn git_remote_failure(op: GitRemoteOp, all: str) -> str {
+    if git_has_any(all, ["stale info"]) {
+        return "rejected: the remote branch moved since your last fetch; fetch and review first"
+    }
+    if git_has_any(all, ["non-fast-forward", "(fetch first)", "Updates were rejected because the tip"]) {
+        return "rejected: the remote has commits you don't have; pull first"
+    }
+    if git_has_any(all, ["has no upstream branch"]) {
+        return "this branch has no upstream; push it with an upstream (publish) first"
+    }
+    if git_has_any(all, ["There is no tracking information"]) {
+        return "this branch has no upstream to pull from"
+    }
+    if git_has_any(all, ["src refspec", "does not match any"]) && op == GitRemoteOp.Push {
+        return "nothing to push yet: make a first commit"
+    }
+    if git_has_any(all, ["Authentication failed", "could not read Username", "could not read Password", "terminal prompts disabled", "Invalid username or password", "HTTP Basic: Access denied"]) {
+        return "authentication failed: set up a credential helper or an SSH key"
+    }
+    if git_has_any(all, ["Permission denied (publickey", "Host key verification failed"]) {
+        return "SSH authentication failed: check your key and the host's key"
+    }
+    if git_has_any(all, ["Could not resolve host", "Connection refused", "Network is unreachable", "Connection timed out", "Operation timed out", "Could not read from remote repository"]) {
+        return "could not reach the remote (network or access problem)"
+    }
+    if git_has_any(all, ["does not appear to be a git repository", "No such remote", "repository not found", "Repository not found"]) {
+        return "the remote repository was not found"
+    }
+    if git_has_any(all, ["would be overwritten by merge", "would be overwritten by checkout", "Please commit your changes or stash them", "You have unstaged changes", "Your index contains uncommitted changes"]) {
+        return "local changes are in the way: commit or stash them first"
+    }
+    if git_has_any(all, ["CONFLICT", "Automatic merge failed", "could not apply", "Resolve all conflicts"]) {
+        return "stopped on conflicts: resolve them, then commit (or continue the rebase)"
+    }
+    if git_has_any(all, ["Not possible to fast-forward", "divergent branches", "Need to specify how to reconcile"]) {
+        return "the branches have diverged: pull with merge or rebase"
+    }
+    if git_has_any(all, ["hook declined", "pre-push hook"]) {
+        return "a hook refused the push"
+    }
+    if git_has_any(all, ["[remote rejected]"]) {
+        return "the remote refused the push: ${git_error_line(all)}"
+    }
+    let line: str = git_error_line(all)
+    if line.is_empty() { "git exited with an error" } else { line }
+}
+
+priv fn git_remote_success(op: GitRemoteOp, all: str) -> str {
+    match op {
+        .Push => {
+            if all.contains("Everything up-to-date") {
+                return "already up to date"
+            }
+            let line: str = git_push_ref_line(all)
+            if line.is_empty() {
+                return "done"
+            }
+            // ` * [new branch]  main -> main` or `abc..def  main -> main`: keep `main -> main`.
+            let mark: str = if line.contains("]") { "]" } else { " " }
+            let cut: u64 = std.text.find(line, mark) ?? 0
+            let what: str = line[cut + 1..line.len()].trim()
+            if line.contains("[new branch]") { "published $what" } else { "pushed $what" }
+        },
+        .Pull => {
+            if git_has_any(all, ["Already up to date", "Already up-to-date", "is up to date"]) {
+                "already up to date"
+            } else if all.contains("Fast-forward") {
+                "fast-forwarded"
+            } else if all.contains("Successfully rebased") {
+                "rebased onto the upstream"
+            } else if all.contains("Merge made by") {
+                "merged the upstream"
+            } else {
+                "done"
+            }
+        },
+        .Fetch => {
+            let n: u64 = 0
+            for l in all.lines() {
+                if l.contains(" -> ") {
+                    n += 1
+                }
+            }
+            if n == 0 { "no new commits" } else if n == 1 { "1 ref updated" } else { "$n refs updated" }
+        },
+    }
+}
+
+/// Turns a finished fetch/pull/push (`code` from [[brio.git_exit_code]], git's `stdout` and
+/// `stderr`) into a user-facing report: known failures (rejected push, authentication, network,
+/// no upstream, conflicts, local changes, diverged branches) get a plain explanation.
+pub fn git_remote_report(op: GitRemoteOp, code: u8, stdout: str, stderr: str) -> GitRemoteReport {
+    let a: str = stdout.trim()
+    let b: str = stderr.trim()
+    let all: str = if a.is_empty() { b } else if b.is_empty() { a } else { "$a\n$b" }
+    let summary: str = if code == 0 { git_remote_success(op, all) } else { git_remote_failure(op, all) }
+    GitRemoteReport { ok: code == 0, summary, detail: all }
+}
+
+/// Runs a network command synchronously and returns the report text, failing with the report.
+priv fn git_remote_run(c: GitCmd, op: GitRemoteOp) -> str needs { std.sys.Process } fails { GitError } {
+    let out: std.sys.Output = git_exec(c)?
+    let code: u8 = git_exit_code(out.status)
+    let r: GitRemoteReport = git_remote_report(op, code, out.stdout, out.stderr)
+    let text: str = if r.detail.is_empty() { r.summary.clone() } else { "${r.summary}\n${r.detail}" }
+    if !r.ok {
+        fail GitError { kind: .Failed, message: text, code }
+    }
+    text
+}
+
+/// Pushes the current branch and returns a report (first line [[brio.git_remote_report]]'s
+/// summary, then git's output). Without an upstream, pushes with `-u` to `origin` (or the first
+/// remote). Blocks until git exits; a UI should run [[brio.git_push_cmd]] in the background.
+priv fn git_push(repo: GitRepo) -> str needs { std.sys.Process } fails { GitError } {
+    let upstream: Option<str> = git_upstream(repo)
+    let remotes: Vec<str> = if upstream.is_none() { git_remotes(repo)? } else { [] }
+    git_remote_run(git_push_cmd(repo, git_current_branch(repo), upstream, remotes, false)?, .Push)?
+}
+
+/// Pulls the current branch, rebasing when `rebase` and merging otherwise; returns a report like
+/// `git_push`. Blocking; see [[brio.git_pull_cmd]].
+priv fn git_pull(repo: GitRepo, rebase: bool) -> str needs { std.sys.Process } fails { GitError } {
+    git_remote_run(git_pull_cmd(repo, rebase), .Pull)?
+}
+
+/// Fetches every remote with pruning and returns a report like `git_push`. Blocking; see
+/// [[brio.git_fetch_cmd]].
+priv fn git_fetch(repo: GitRepo) -> str needs { std.sys.Process } fails { GitError } {
+    git_remote_run(git_fetch_cmd(repo), .Fetch)?
+}
+
+// ---- branches ----
+
+/// Switches to an existing `branch` (`git switch`; a name only on a remote creates the tracking
+/// branch).
+pub fn git_switch(repo: GitRepo, branch: str) needs { std.sys.Process } fails { GitError } {
+    git_check_branch_name(branch)?
+    let _ = git_run(repo, ["switch", "--", branch.clone()])?
+}
+
+/// The arguments [[brio.git_branch_create]] runs.
+pub fn git_branch_create_args(name: str, start: str, checkout: bool) -> Vec<str> fails { GitError } {
+    git_check_branch_name(name)?
+    let args: Vec<str> = if checkout { ["switch", "-c", name.clone()] } else { ["branch", name.clone()] }
+    if !start.is_empty() {
+        git_check_rev(start)?
+        args.push(start.clone())
+    }
+    args
+}
+
+/// Creates `name` at `start` (empty `start` means `HEAD`), switching to it when `checkout`.
+pub fn git_branch_create(repo: GitRepo, name: str, start: str, checkout: bool) needs { std.sys.Process } fails { GitError } {
+    let _ = git_run(repo, git_branch_create_args(name, start, checkout)?)?
+}
+
+/// Deletes local branch `name`; without `force` git refuses an unmerged branch.
+pub fn git_branch_delete(repo: GitRepo, name: str, force: bool) needs { std.sys.Process } fails { GitError } {
+    git_check_branch_name(name)?
+    let _ = git_run(repo, ["branch", if force { "-D" } else { "-d" }, "--", name.clone()])?
+}
+
+// ---- async command builders ----
+
+/// `git status` for a background runner, producing stdout readable by [[brio.git_parse_status]].
+pub fn git_status_cmd(repo: GitRepo) -> GitCmd {
+    repo.cmd(git_status_args())
+}
+
+// ---- stashes ----
+
+/// One stash entry. `index` is `N` of `stash@{N}`; `branch` is where it was made and `message`
+/// its text (`WIP on` stashes carry the short hash and subject of the commit they sat on).
+@derive(Eq, Show)
+pub struct GitStash {
+    pub index: u64
+    pub hash: str
+    pub time: i64 = 0
+    pub branch: str = ""
+    pub message: str = ""
+}
+
+/// The `git stash list -z` format [[brio.git_parse_stashes]] reads.
+pub const GIT_STASH_FORMAT: str = "--format=%gd%x00%H%x00%ct%x00%gs"
+
+/// Parses `git stash list -z GIT_STASH_FORMAT` output (four NUL-separated fields per entry).
+pub fn git_parse_stashes(text: str) -> Vec<GitStash> {
+    let out: Vec<GitStash> = []
+    let f: Vec<view str> = std.text.split_views(text, "\0")
+    let i: u64 = 0
+    while i + 3 < f.len() {
+        let gd: str = f[i].trim()
+        let open: u64 = std.text.find(gd, "{") ?? gd.len()
+        let index: u64 = if open + 1 < gd.len() && gd.ends_with("}") { std.text.parse_u64(gd[open + 1..gd.len() - 1]) ?? 0 } else { 0 }
+        let gs: str = f[i + 3].to_owned()
+        let rest: str = std.text.strip_prefix(gs, "WIP on ") ?? std.text.strip_prefix(gs, "On ") ?? gs
+        let colon: u64 = std.text.find(rest, ": ") ?? rest.len()
+        let branch: str = if colon < rest.len() { rest[0..colon].clone() } else { "" }
+        let message: str = if colon < rest.len() { rest[colon + 2..rest.len()].clone() } else { rest.clone() }
+        out.push(GitStash { index, hash: f[i + 1].to_owned(), time: std.text.parse_i64(f[i + 2]) ?? 0, branch, message })
+        i += 4
+    }
+    out
+}
+
+/// Every stash, newest first.
+priv fn git_stashes(repo: GitRepo) -> Vec<GitStash> needs { std.sys.Process } fails { GitError } {
+    git_parse_stashes(git_run_nonliteral(repo, ["stash", "list", "-z", GIT_STASH_FORMAT])?.stdout)
+}
+
+/// Stashes local changes (with untracked files when `include_untracked`) under `message` (empty
+/// keeps git's `WIP on` text). Returns false when there was nothing to stash.
+pub fn git_stash_push(repo: GitRepo, message: str, include_untracked: bool) -> bool needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["stash", "push"]
+    if include_untracked {
+        args.push("--include-untracked")
+    }
+    if !message.trim().is_empty() {
+        args.push("-m")
+        args.push(message.clone())
+    }
+    let out: std.sys.Output = git_run_nonliteral(repo, args)?
+    !out.stdout.contains("No local changes to save") && !out.stderr.contains("No local changes to save")
+}
+
+priv fn git_stash_list_cmd(repo: GitRepo) -> GitCmd {
+    let c: GitCmd = repo.cmd(["stash", "list", "-z", GIT_STASH_FORMAT])
+    c.literal = false
+    c
+}
+
+priv fn git_stash_ref(index: u64) -> str {
+    "stash@{$index}"
+}
+
+/// Applies stash `index` and drops it; on a conflict git keeps the stash and fails.
+pub fn git_stash_pop(repo: GitRepo, index: u64) needs { std.sys.Process } fails { GitError } {
+    let _ = git_run_nonliteral(repo, ["stash", "pop", "-q", git_stash_ref(index)])?
+}
+
+/// Applies stash `index`, keeping it.
+pub fn git_stash_apply(repo: GitRepo, index: u64) needs { std.sys.Process } fails { GitError } {
+    let _ = git_run_nonliteral(repo, ["stash", "apply", "-q", git_stash_ref(index)])?
+}
+
+/// Deletes stash `index`.
+pub fn git_stash_drop(repo: GitRepo, index: u64) needs { std.sys.Process } fails { GitError } {
+    let _ = git_run_nonliteral(repo, ["stash", "drop", "-q", git_stash_ref(index)])?
+}
+
+// ---- one refresh, many answers ----
+
+/// What a panel refresh needs, read by parallel git processes ([[brio.git_snapshot]]).
+@derive(Eq, Show)
+pub struct GitSnapshot {
+    pub status: GitStatus = GitStatus {}
+    pub branches: Vec<GitBranch> = Vec.new()
+    pub worktrees: Vec<GitWorktree> = Vec.new()
+    pub stashes: Vec<GitStash> = Vec.new()
+}
+
+/// Status, branches, worktrees, and stashes of `repo` from four git processes run at once (one
+/// process's wall time instead of four). A failing status fails; the other lists come back empty
+/// on error.
+pub fn git_snapshot(repo: GitRepo) -> GitSnapshot needs { std.sys.Process } fails { GitError } {
+    let cmds: Vec<std.sys.Command> = [
+        git_command(repo, git_status_args()),
+        git_command(repo, ["for-each-ref", GIT_BRANCH_FORMAT, "refs/heads", "refs/remotes"]),
+        git_command(repo, ["worktree", "list", "--porcelain", "-z"]),
+        git_stash_list_cmd(repo).command(),
+    ]
+    let outs: Vec<std.sys.Output> = try {
+        std.sys.run_batch(cmds, 4)?
+    } catch {
+        e => fail git_spawn_error(e),
+    }
+    if outs.len() < 4 {
+        fail GitError { kind: .Spawn, message: "git: missing batch output" }
+    }
+    let code: u8 = git_exit_code(outs[0].status)
+    if code != 0 {
+        let err: str = outs[0].stderr.trim()
+        fail GitError { kind: .Failed, message: err, code }
+    }
+    GitSnapshot {
+        status: git_parse_status(outs[0].stdout),
+        branches: if git_ok(outs[1]) { git_parse_branches(outs[1].stdout) } else { [] },
+        worktrees: if git_ok(outs[2]) { git_parse_worktrees(outs[2].stdout) } else { [] },
+        stashes: if git_ok(outs[3]) { git_parse_stashes(outs[3].stdout) } else { [] },
+    }
+}
+
+priv fn git_ok(o: std.sys.Output) -> bool {
+    git_exit_code(o.status) == 0
+}

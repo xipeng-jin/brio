@@ -1,0 +1,623 @@
+/// Keymap engine for Brio: IntelliJ IDEA, VS Code, and Eclipse presets,
+/// single- and two-stroke chord parsing/formatting, and `pkg/ui` key conversion.
+namespace brio
+
+/// Built-in keymap preset schemes.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeymapPreset {
+    Idea
+    VsCode
+    Eclipse
+}
+
+/// Parses a preset identifier (`"idea"`, `"vscode"`, `"eclipse"`, case-insensitive); defaults to `.Idea`.
+pub fn keymap_preset_from_str(s: str) -> KeymapPreset {
+    let lower = std.text.ascii_lower_str(s.trim())
+    match lower {
+        "vscode" | "vs code" | "code" => .VsCode,
+        "eclipse" => .Eclipse,
+        _ => .Idea,
+    }
+}
+
+/// Canonical config key for preset `p` (`"idea"`, `"vscode"`, `"eclipse"`).
+pub fn keymap_preset_name(p: KeymapPreset) -> str {
+    match p {
+        .Idea => "idea",
+        .VsCode => "vscode",
+        .Eclipse => "eclipse",
+    }
+}
+
+/// Key code independent of modifiers. ASCII letters in `Char` are normalized to lowercase.
+@derive(Copy, Eq, Hash)
+pub enum KeyCode {
+    Char { ch: u32 }
+    Enter
+    Tab
+    Escape
+    Backspace
+    Delete
+    Insert
+    Space
+    Home
+    End
+    PageUp
+    PageDown
+    Left
+    Right
+    Up
+    Down
+    F { n: u8 }
+    DoubleShift
+}
+
+/// Converts a `KeyCode` into a `pkg/ui` `KeyIn` (returns `.None` for `.DoubleShift` or invalid keys).
+pub fn key_code_to_ui(code: KeyCode) -> Option<ui.KeyIn> {
+    match code {
+        .Char { ch } => {
+            if ch == 0 {
+                .None
+            } else if ch == ' ' {
+                .Some(.Space)
+            } else {
+                .Some(.Char { ch })
+            }
+        },
+        .Enter => .Some(.Enter),
+        .Tab => .Some(.Tab),
+        .Escape => .Some(.Escape),
+        .Backspace => .Some(.Backspace),
+        .Delete => .Some(.Delete),
+        .Insert => .Some(.Insert),
+        .Space => .Some(.Space),
+        .Home => .Some(.Home),
+        .End => .Some(.End),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .Up => .Some(.Up),
+        .Down => .Some(.Down),
+        .F { n } => if n >= 1 && n <= 24 { .Some(.F { n }) } else { .None },
+        .DoubleShift => .None,
+    }
+}
+
+/// One physical keystroke: key code plus modifiers (`cmd` is Ctrl on Linux/Win, Cmd on macOS).
+@derive(Copy, Eq, Hash)
+pub struct KeyStroke {
+    pub key: KeyCode
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub opt: bool = false
+    pub ctrl: bool = false
+}
+
+/// A single-stroke or two-stroke key chord (including `Shift Shift` as `.DoubleShift`).
+@derive(Copy, Eq)
+pub struct KeyChordSpec {
+    pub first: KeyStroke
+    pub second: Option<KeyStroke> = .None
+}
+
+/// One command bound to a key chord.
+@derive(Copy, Eq)
+pub struct KeyBinding {
+    pub command: Command
+    pub chord: KeyChordSpec
+}
+
+/// Active keymap table with optional pending chord-prefix state.
+pub struct KeymapTable {
+    pub preset: KeymapPreset
+    pub bindings: Vec<KeyBinding>
+    pub pending: Option<KeyStroke> = .None
+}
+
+/// Parses a human-readable key chord spec such as `"Ctrl+Shift+P"`, `"Ctrl+K Ctrl+S"`,
+/// `"Shift Shift"`, `"Alt+Left"`, `"F12"`, `"Ctrl+/"`, `"Ctrl+\\"`, `"Ctrl+`"`, or `"Ctrl+Bksp"`.
+pub fn key_chord_parse(spec: str) -> Option<KeyChordSpec> {
+    let parts = split_ascii_words(spec)
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    if parts.len() == 2 {
+        let a = std.text.ascii_lower_str(parts[0])
+        let b = std.text.ascii_lower_str(parts[1])
+        if a == "shift" && b == "shift" {
+            return .Some(KeyChordSpec { first: KeyStroke { key: .DoubleShift }, second: .None })
+        }
+        let .Some(first) = parse_stroke(parts[0]) else { return .None }
+        let .Some(second) = parse_stroke(parts[1]) else { return .None }
+        if first.key is .DoubleShift || second.key is .DoubleShift { return .None }
+        return .Some(KeyChordSpec { first, second: .Some(second) })
+    }
+    let .Some(first) = parse_stroke(parts[0]) else { return .None }
+    .Some(KeyChordSpec { first, second: .None })
+}
+
+/// Formats one `KeyStroke` into a clean display string such as `"Ctrl+Shift+P"` or `"Shift Shift"`.
+pub fn key_stroke_format(s: KeyStroke) -> str {
+    if s.key is .DoubleShift { return "Shift Shift" }
+    let b = std.text.Builder.new()
+    if s.cmd && s.ctrl {
+        b.push_str("Ctrl+Cmd+")
+    } else if s.cmd || s.ctrl {
+        b.push_str("Ctrl+")
+    }
+    if s.opt { b.push_str("Alt+") }
+    if s.shift { b.push_str("Shift+") }
+    match s.key {
+        .Char { ch } => {
+            if ch >= 'a' && ch <= 'z' {
+                b.push_byte((ch - 32).to_u8())
+            } else if ch == ' ' {
+                b.push_str("Space")
+            } else if ch >= 33 && ch <= 126 {
+                b.push_byte(ch.to_u8())
+            } else {
+                let _ = b.push_scalar(ch)
+            }
+        },
+        .Enter => b.push_str("Enter"),
+        .Tab => b.push_str("Tab"),
+        .Escape => b.push_str("Escape"),
+        .Backspace => b.push_str("Backspace"),
+        .Delete => b.push_str("Delete"),
+        .Insert => b.push_str("Insert"),
+        .Space => b.push_str("Space"),
+        .Home => b.push_str("Home"),
+        .End => b.push_str("End"),
+        .PageUp => b.push_str("PageUp"),
+        .PageDown => b.push_str("PageDown"),
+        .Left => b.push_str("Left"),
+        .Right => b.push_str("Right"),
+        .Up => b.push_str("Up"),
+        .Down => b.push_str("Down"),
+        .F { n } => {
+            b.push_str("F")
+            b.push_u64(n.to_u64())
+        },
+        .DoubleShift => b.push_str("Shift Shift"),
+    }
+    b.finish()
+}
+
+/// Formats a `KeyChordSpec` into a display string such as `"Ctrl+K Ctrl+S"` or `"Shift Shift"`.
+pub fn key_chord_format(chord: KeyChordSpec) -> str {
+    let first = key_stroke_format(chord.first)
+    match chord.second {
+        .Some(sec) => "$first ${key_stroke_format(sec)}",
+        .None => first,
+    }
+}
+
+/// Splits `s` on ASCII whitespace into non-empty words.
+priv fn split_ascii_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// Splits one stroke string on `+`, preserving a literal `+` key (`"+"` or `"Ctrl++"`).
+priv fn split_plus_tokens(text: str) -> Option<Vec<str>> {
+    if text.is_empty() { return .None }
+    if text == "+" { return .Some(["+"]) }
+    let has_trailing_plus = text.ends_with("++")
+    let head: str = if has_trailing_plus {
+        text[0..(text.len() - 2)].clone()
+    } else {
+        text.clone()
+    }
+    let tokens = head.split("+")
+    for t in tokens {
+        if t.is_empty() { return .None }
+    }
+    if has_trailing_plus { tokens.push("+") }
+    .Some(tokens)
+}
+
+/// Parses one keystroke token such as `"Ctrl+Shift+P"`, `"Alt+Left"`, or `"F12"`.
+priv fn parse_stroke(raw: str) -> Option<KeyStroke> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let .Some(tokens) = split_plus_tokens(lower) else { return .None }
+    let n = tokens.len()
+    if n == 0 { return .None }
+    let has_ctrl = false
+    let has_cmd = false
+    let shift = false
+    let opt = false
+    for i in 0u64..(n - 1) {
+        match tokens[i] {
+            "ctrl" | "control" => { has_ctrl = true },
+            "cmd" | "command" | "meta" | "super" | "win" => { has_cmd = true },
+            "shift" => { shift = true },
+            "alt" | "opt" | "option" => { opt = true },
+            _ => return .None,
+        }
+    }
+    let .Some(key) = parse_key_code(tokens[n - 1]) else { return .None }
+    if key is .DoubleShift {
+        if has_ctrl || has_cmd || shift || opt { return .None }
+        return .Some(KeyStroke { key: .DoubleShift })
+    }
+    let cmd = has_cmd || has_ctrl
+    let ctrl = has_cmd && has_ctrl
+    .Some(KeyStroke { key, cmd, shift, opt, ctrl })
+}
+
+/// Parses a lowercased key name into a `KeyCode`.
+priv fn parse_key_code(name: str) -> Option<KeyCode> {
+    if name.is_empty() { return .None }
+    if name.len() == 1 {
+        let b = name.byte(0)
+        if b >= 33 && b <= 126 { return .Some(.Char { ch: b.to_u32() }) }
+        return .None
+    }
+    // Single multi-byte UTF-8 scalar.
+    let first_len = std.text.scalar_len(name.byte(0))
+    if first_len == name.len() {
+        let dec = std.text.decode_char(name, 0)
+        if dec.c >= 33 { return .Some(.Char { ch: dec.c }) }
+        return .None
+    }
+    match name {
+        "enter" | "return" | "ret" => return .Some(.Enter),
+        "tab" => return .Some(.Tab),
+        "escape" | "esc" => return .Some(.Escape),
+        "backspace" | "bksp" | "bs" => return .Some(.Backspace),
+        "delete" | "del" => return .Some(.Delete),
+        "insert" | "ins" => return .Some(.Insert),
+        "space" | "spc" => return .Some(.Space),
+        "home" => return .Some(.Home),
+        "end" => return .Some(.End),
+        "pageup" | "pgup" | "page_up" | "prior" => return .Some(.PageUp),
+        "pagedown" | "pgdn" | "pgdown" | "page_down" | "next" => return .Some(.PageDown),
+        "left" | "arrowleft" => return .Some(.Left),
+        "right" | "arrowright" => return .Some(.Right),
+        "up" | "arrowup" => return .Some(.Up),
+        "down" | "arrowdown" => return .Some(.Down),
+        "plus" | "numpad_add" => return .Some(.Char { ch: '+' }),
+        "minus" | "numpad_subtract" => return .Some(.Char { ch: '-' }),
+        "equal" | "equals" => return .Some(.Char { ch: '=' }),
+        "slash" | "numpad_divide" => return .Some(.Char { ch: '/' }),
+        "backslash" => return .Some(.Char { ch: '\\' }),
+        "backquote" | "backtick" | "grave" | "oem_3" => return .Some(.Char { ch: '`' }),
+        "comma" => return .Some(.Char { ch: ',' }),
+        "period" | "dot" | "numpad_decimal" => return .Some(.Char { ch: '.' }),
+        "bracketleft" => return .Some(.Char { ch: '[' }),
+        "bracketright" => return .Some(.Char { ch: ']' }),
+        "semicolon" => return .Some(.Char { ch: ';' }),
+        "quote" => return .Some(.Char { ch: '\'' }),
+        "numpad_multiply" => return .Some(.Char { ch: '*' }),
+        "doubleshift" | "double_shift" | "double-shift" => return .Some(.DoubleShift),
+        _ => (),
+    }
+    if name.starts_with("numpad") && name.len() == 7 {
+        let d = name.byte(6)
+        if std.text.is_ascii_digit(d) { return .Some(.Char { ch: d.to_u32() }) }
+    }
+    if name.byte(0) == 'f' && name.len() >= 2 && name.len() <= 3 {
+        let rest = name[1..name.len()].clone()
+        if rest.byte(0) != '0' {
+            let parsed: Option<u64> = try std.num.parse_u64(rest)
+            if parsed is .Some(num) && num >= 1 && num <= 24 {
+                return .Some(.F { n: num.to_u8() })
+            }
+        }
+    }
+    .None
+}
+
+/// Whether two chords clash (identical, or one is a single stroke matching the other's prefix).
+priv fn chords_clash(a: KeyChordSpec, b: KeyChordSpec) -> bool {
+    a.first == b.first && (a.second == b.second || a.second is .None || b.second is .None)
+}
+
+/// Helper to push a parsed preset binding into `out`.
+priv fn add_preset_binding(mut out: Vec<KeyBinding>, command: Command, spec: str) {
+    if key_chord_parse(spec) is .Some(chord) {
+        out.push(KeyBinding { command, chord })
+    }
+}
+
+/// IDEA preset bindings (default).
+priv fn idea_preset_bindings() -> Vec<KeyBinding> {
+    let out: Vec<KeyBinding> = []
+    // Navigation & Search
+    add_preset_binding(mut out, .QuickOpen, "Ctrl+Shift+N")
+    add_preset_binding(mut out, .QuickOpen, "Shift Shift")
+    add_preset_binding(mut out, .CommandPalette, "Ctrl+Shift+A")
+    add_preset_binding(mut out, .GotoSymbol, "Ctrl+F12")
+    add_preset_binding(mut out, .GotoLine, "Ctrl+G")
+    add_preset_binding(mut out, .GotoDefinition, "Ctrl+B")
+    add_preset_binding(mut out, .FindReferences, "Alt+F7")
+    add_preset_binding(mut out, .FindUsages, "Ctrl+Alt+F7")
+    add_preset_binding(mut out, .NavBack, "Ctrl+Alt+Left")
+    add_preset_binding(mut out, .NavForward, "Ctrl+Alt+Right")
+    add_preset_binding(mut out, .Find, "Ctrl+F")
+    add_preset_binding(mut out, .Replace, "Ctrl+R")
+    add_preset_binding(mut out, .FindNext, "F3")
+    add_preset_binding(mut out, .FindPrev, "Shift+F3")
+    add_preset_binding(mut out, .FindInFiles, "Ctrl+Shift+F")
+    add_preset_binding(mut out, .SearchDialog, "Ctrl+Shift+R")
+    // Editing
+    add_preset_binding(mut out, .Undo, "Ctrl+Z")
+    add_preset_binding(mut out, .Redo, "Ctrl+Shift+Z")
+    add_preset_binding(mut out, .Cut, "Ctrl+X")
+    add_preset_binding(mut out, .Cut, "Shift+Delete")
+    add_preset_binding(mut out, .Copy, "Ctrl+C")
+    add_preset_binding(mut out, .Copy, "Ctrl+Insert")
+    add_preset_binding(mut out, .Paste, "Ctrl+V")
+    add_preset_binding(mut out, .Paste, "Shift+Insert")
+    add_preset_binding(mut out, .SelectAll, "Ctrl+A")
+    add_preset_binding(mut out, .ToggleComment, "Ctrl+/")
+    add_preset_binding(mut out, .DeleteLine, "Ctrl+Y")
+    add_preset_binding(mut out, .DuplicateLine, "Ctrl+D")
+    add_preset_binding(mut out, .MoveLineUp, "Shift+Alt+Up")
+    add_preset_binding(mut out, .MoveLineDown, "Shift+Alt+Down")
+    add_preset_binding(mut out, .SelectLine, "Ctrl+W")
+    add_preset_binding(mut out, .SelectAllOccurrences, "Ctrl+Shift+Alt+J")
+    add_preset_binding(mut out, .AddCursorAbove, "Ctrl+Alt+Up")
+    add_preset_binding(mut out, .AddCursorBelow, "Ctrl+Alt+Down")
+    add_preset_binding(mut out, .Indent, "Ctrl+]")
+    add_preset_binding(mut out, .Outdent, "Ctrl+[")
+    add_preset_binding(mut out, .FormatDocument, "Ctrl+Alt+L")
+    // LSP & Code Intelligence
+    add_preset_binding(mut out, .Rename, "Shift+F6")
+    add_preset_binding(mut out, .CodeActions, "Alt+Enter")
+    add_preset_binding(mut out, .Hover, "Ctrl+Q")
+    add_preset_binding(mut out, .TriggerCompletion, "Ctrl+Space")
+    add_preset_binding(mut out, .TriggerCompletion, "Ctrl+I")
+    // Files, Tabs & Splits
+    add_preset_binding(mut out, .NewFile, "Alt+Insert")
+    add_preset_binding(mut out, .NewFile, "Ctrl+N")
+    add_preset_binding(mut out, .Save, "Ctrl+S")
+    add_preset_binding(mut out, .SaveAll, "Ctrl+Alt+Shift+S")
+    add_preset_binding(mut out, .CloseTab, "Ctrl+F4")
+    add_preset_binding(mut out, .CopyPath, "Ctrl+Shift+C")
+    add_preset_binding(mut out, .CopyRelativePath, "Ctrl+Shift+Alt+C")
+    add_preset_binding(mut out, .SplitRight, "Ctrl+\\")
+    add_preset_binding(mut out, .SplitDown, "Ctrl+Shift+\\")
+    add_preset_binding(mut out, .FocusNextPane, "F6")
+    // Views, Preview & Terminal
+    add_preset_binding(mut out, .ToggleSidebar, "Ctrl+Shift+F12")
+    add_preset_binding(mut out, .ShowExplorer, "Alt+1")
+    add_preset_binding(mut out, .ShowOutline, "Alt+7")
+    add_preset_binding(mut out, .ShowGit, "Ctrl+K")
+    add_preset_binding(mut out, .ShowProblems, "Alt+6")
+    add_preset_binding(mut out, .ShowPlugins, "Ctrl+Shift+X")
+    add_preset_binding(mut out, .TogglePanel, "Ctrl+J")
+    add_preset_binding(mut out, .ToggleTerminal, "Alt+F12")
+    add_preset_binding(mut out, .NewTerminal, "Ctrl+Shift+T")
+    add_preset_binding(mut out, .SplitTerminal, "Ctrl+Shift+5")
+    add_preset_binding(mut out, .OpenPreview, "Ctrl+Shift+V")
+    add_preset_binding(mut out, .OpenPreview, "Shift+Alt+2")
+    add_preset_binding(mut out, .OpenSettingsUi, "Ctrl+Alt+S")
+    add_preset_binding(mut out, .OpenSettings, "Ctrl+Shift+,")
+    // Git
+    add_preset_binding(mut out, .GitRefresh, "F5")
+    add_preset_binding(mut out, .GitCommit, "Ctrl+Alt+K")
+    add_preset_binding(mut out, .GitPull, "Ctrl+T")
+    add_preset_binding(mut out, .GitPush, "Ctrl+Shift+K")
+    add_preset_binding(mut out, .GitShowGraph, "Alt+9")
+    add_preset_binding(mut out, .GitShowChanges, "Alt+0")
+    add_preset_binding(mut out, .GitToggleBlame, "Ctrl+Alt+B")
+    // Run & Zoom
+    add_preset_binding(mut out, .RunConfig, "Shift+F10")
+    add_preset_binding(mut out, .RunFile, "Ctrl+Shift+F10")
+    add_preset_binding(mut out, .ZoomIn, "Ctrl+Shift+Alt+=")
+    add_preset_binding(mut out, .ZoomOut, "Ctrl+Shift+Alt+-")
+    add_preset_binding(mut out, .ZoomReset, "Ctrl+Shift+Alt+0")
+    out
+}
+
+/// VS Code preset bindings (including two-stroke `Ctrl+K ...` chords).
+priv fn vscode_preset_bindings() -> Vec<KeyBinding> {
+    let out: Vec<KeyBinding> = []
+    // Navigation & Search
+    add_preset_binding(mut out, .CommandPalette, "Ctrl+Shift+P")
+    add_preset_binding(mut out, .CommandPalette, "F1")
+    add_preset_binding(mut out, .QuickOpen, "Ctrl+P")
+    add_preset_binding(mut out, .QuickOpen, "Ctrl+E")
+    add_preset_binding(mut out, .GotoSymbol, "Ctrl+Shift+O")
+    add_preset_binding(mut out, .GotoLine, "Ctrl+G")
+    add_preset_binding(mut out, .GotoDefinition, "F12")
+    add_preset_binding(mut out, .FindReferences, "Shift+F12")
+    add_preset_binding(mut out, .FindUsages, "Alt+F12")
+    add_preset_binding(mut out, .NavBack, "Alt+Left")
+    add_preset_binding(mut out, .NavBack, "Ctrl+Alt+-")
+    add_preset_binding(mut out, .NavForward, "Alt+Right")
+    add_preset_binding(mut out, .NavForward, "Ctrl+Shift+-")
+    add_preset_binding(mut out, .Find, "Ctrl+F")
+    add_preset_binding(mut out, .Replace, "Ctrl+H")
+    add_preset_binding(mut out, .FindNext, "F3")
+    add_preset_binding(mut out, .FindPrev, "Shift+F3")
+    add_preset_binding(mut out, .FindInFiles, "Ctrl+Shift+F")
+    add_preset_binding(mut out, .SearchDialog, "Ctrl+Shift+H")
+    // Editing
+    add_preset_binding(mut out, .Undo, "Ctrl+Z")
+    add_preset_binding(mut out, .Redo, "Ctrl+Y")
+    add_preset_binding(mut out, .Redo, "Ctrl+Shift+Z")
+    add_preset_binding(mut out, .Cut, "Ctrl+X")
+    add_preset_binding(mut out, .Copy, "Ctrl+C")
+    add_preset_binding(mut out, .Copy, "Ctrl+Insert")
+    add_preset_binding(mut out, .Paste, "Ctrl+V")
+    add_preset_binding(mut out, .Paste, "Shift+Insert")
+    add_preset_binding(mut out, .SelectAll, "Ctrl+A")
+    add_preset_binding(mut out, .ToggleComment, "Ctrl+/")
+    add_preset_binding(mut out, .DeleteLine, "Ctrl+Shift+K")
+    add_preset_binding(mut out, .DuplicateLine, "Ctrl+Shift+Alt+Down")
+    add_preset_binding(mut out, .MoveLineUp, "Alt+Up")
+    add_preset_binding(mut out, .MoveLineDown, "Alt+Down")
+    add_preset_binding(mut out, .SelectLine, "Ctrl+L")
+    add_preset_binding(mut out, .SelectAllOccurrences, "Ctrl+Shift+L")
+    add_preset_binding(mut out, .AddCursorAbove, "Shift+Alt+Up")
+    add_preset_binding(mut out, .AddCursorBelow, "Shift+Alt+Down")
+    add_preset_binding(mut out, .Indent, "Ctrl+]")
+    add_preset_binding(mut out, .Outdent, "Ctrl+[")
+    add_preset_binding(mut out, .FormatDocument, "Ctrl+Shift+I")
+    add_preset_binding(mut out, .FormatDocument, "Shift+Alt+F")
+    // LSP & Code Intelligence
+    add_preset_binding(mut out, .Rename, "F2")
+    add_preset_binding(mut out, .CodeActions, "Ctrl+.")
+    add_preset_binding(mut out, .Hover, "Ctrl+K Ctrl+I")
+    add_preset_binding(mut out, .TriggerCompletion, "Ctrl+Space")
+    add_preset_binding(mut out, .TriggerCompletion, "Ctrl+I")
+    // Files, Tabs & 2-Stroke Chords (Ctrl+K ...)
+    add_preset_binding(mut out, .NewFile, "Ctrl+N")
+    add_preset_binding(mut out, .Save, "Ctrl+S")
+    add_preset_binding(mut out, .SaveAll, "Ctrl+K S")
+    add_preset_binding(mut out, .SaveAll, "Ctrl+Alt+S")
+    add_preset_binding(mut out, .CloseTab, "Ctrl+W")
+    add_preset_binding(mut out, .CloseTab, "Ctrl+F4")
+    add_preset_binding(mut out, .CloseAllTabs, "Ctrl+K Ctrl+W")
+    add_preset_binding(mut out, .CloseSavedTabs, "Ctrl+K U")
+    add_preset_binding(mut out, .CloseOtherTabs, "Ctrl+K Ctrl+O")
+    add_preset_binding(mut out, .OpenSettingsUi, "Ctrl+,")
+    add_preset_binding(mut out, .OpenSettings, "Ctrl+K Ctrl+S")
+    add_preset_binding(mut out, .SelectTheme, "Ctrl+K Ctrl+T")
+    add_preset_binding(mut out, .CopyPath, "Ctrl+K P")
+    add_preset_binding(mut out, .CopyPath, "Ctrl+Alt+C")
+    add_preset_binding(mut out, .CopyPath, "Ctrl+K Ctrl+Alt+C")
+    add_preset_binding(mut out, .CopyRelativePath, "Ctrl+K Ctrl+Shift+C")
+    add_preset_binding(mut out, .CopyRelativePath, "Ctrl+Shift+Alt+C")
+    add_preset_binding(mut out, .RevealInExplorer, "Ctrl+K R")
+    add_preset_binding(mut out, .RevealInExplorer, "Ctrl+Alt+R")
+    add_preset_binding(mut out, .SplitRight, "Ctrl+\\")
+    add_preset_binding(mut out, .SplitDown, "Ctrl+K Ctrl+\\")
+    add_preset_binding(mut out, .FocusNextPane, "Ctrl+K Ctrl+Right")
+    add_preset_binding(mut out, .FocusNextPane, "F6")
+    add_preset_binding(mut out, .GitOpenDiff, "Ctrl+K D")
+    add_preset_binding(mut out, .SelectAllOccurrences, "Ctrl+K Ctrl+D")
+    add_preset_binding(mut out, .OpenPreview, "Ctrl+Shift+V")
+    add_preset_binding(mut out, .OpenPreview, "Ctrl+K V")
+    // Views & Terminal
+    add_preset_binding(mut out, .ToggleSidebar, "Ctrl+B")
+    add_preset_binding(mut out, .ShowExplorer, "Ctrl+Shift+E")
+    add_preset_binding(mut out, .ShowGit, "Ctrl+Shift+G")
+    add_preset_binding(mut out, .ShowOutline, "Ctrl+Shift+U")
+    add_preset_binding(mut out, .ShowPlugins, "Ctrl+Shift+X")
+    add_preset_binding(mut out, .ShowProblems, "Ctrl+Shift+M")
+    add_preset_binding(mut out, .TogglePanel, "Ctrl+J")
+    add_preset_binding(mut out, .ToggleTerminal, "Ctrl+`")
+    add_preset_binding(mut out, .NewTerminal, "Ctrl+Shift+`")
+    add_preset_binding(mut out, .NewTerminal, "Ctrl+Shift+T")
+    add_preset_binding(mut out, .SplitTerminal, "Ctrl+Shift+5")
+    // Run, Zoom & Quit
+    add_preset_binding(mut out, .RunFile, "F5")
+    add_preset_binding(mut out, .RunConfig, "Ctrl+F5")
+    add_preset_binding(mut out, .ZoomIn, "Ctrl+=")
+    add_preset_binding(mut out, .ZoomIn, "Ctrl+Shift+=")
+    add_preset_binding(mut out, .ZoomOut, "Ctrl+-")
+    add_preset_binding(mut out, .ZoomReset, "Ctrl+0")
+    add_preset_binding(mut out, .Quit, "Ctrl+Q")
+    out
+}
+
+/// Keys reserved by Eclipse for actions without a Brio equivalent, excluded from IDEA inheritance.
+priv const ECLIPSE_RESERVED: [str; 10] = [
+    "Ctrl+T", "Ctrl+Shift+T", "Ctrl+Shift+O", "Ctrl+Q", "Ctrl+M",
+    "Ctrl+J", "Ctrl+B", "Ctrl+Alt+B", "Ctrl+Shift+B", "F11",
+]
+
+/// Eclipse preset bindings with non-conflicting IDEA fallback.
+priv fn eclipse_preset_bindings() -> Vec<KeyBinding> {
+    let out: Vec<KeyBinding> = []
+    // Navigation & Search
+    add_preset_binding(mut out, .QuickOpen, "Ctrl+Shift+R")
+    add_preset_binding(mut out, .GotoSymbol, "Ctrl+O")
+    add_preset_binding(mut out, .CommandPalette, "Ctrl+3")
+    add_preset_binding(mut out, .GotoLine, "Ctrl+L")
+    add_preset_binding(mut out, .GotoDefinition, "F3")
+    add_preset_binding(mut out, .FindReferences, "Ctrl+Shift+G")
+    add_preset_binding(mut out, .NavBack, "Alt+Left")
+    add_preset_binding(mut out, .NavForward, "Alt+Right")
+    add_preset_binding(mut out, .Find, "Ctrl+F")
+    add_preset_binding(mut out, .FindInFiles, "Ctrl+H")
+    add_preset_binding(mut out, .Replace, "Ctrl+Shift+H")
+    add_preset_binding(mut out, .FindNext, "Ctrl+K")
+    add_preset_binding(mut out, .FindPrev, "Ctrl+Shift+K")
+    // Editing
+    add_preset_binding(mut out, .Undo, "Ctrl+Z")
+    add_preset_binding(mut out, .Redo, "Ctrl+Y")
+    add_preset_binding(mut out, .Cut, "Ctrl+X")
+    add_preset_binding(mut out, .Cut, "Shift+Delete")
+    add_preset_binding(mut out, .Copy, "Ctrl+C")
+    add_preset_binding(mut out, .Copy, "Ctrl+Insert")
+    add_preset_binding(mut out, .Paste, "Ctrl+V")
+    add_preset_binding(mut out, .Paste, "Shift+Insert")
+    add_preset_binding(mut out, .SelectAll, "Ctrl+A")
+    add_preset_binding(mut out, .ToggleComment, "Ctrl+/")
+    add_preset_binding(mut out, .ToggleComment, "Ctrl+7")
+    add_preset_binding(mut out, .DeleteLine, "Ctrl+D")
+    add_preset_binding(mut out, .MoveLineUp, "Alt+Up")
+    add_preset_binding(mut out, .MoveLineDown, "Alt+Down")
+    add_preset_binding(mut out, .DuplicateLine, "Ctrl+Alt+Down")
+    add_preset_binding(mut out, .FormatDocument, "Ctrl+Shift+F")
+    // LSP & Code Intelligence
+    add_preset_binding(mut out, .Hover, "F2")
+    add_preset_binding(mut out, .TriggerCompletion, "Ctrl+Space")
+    add_preset_binding(mut out, .CodeActions, "Ctrl+1")
+    add_preset_binding(mut out, .Rename, "Shift+Alt+R")
+    // Files, Tabs & Views
+    add_preset_binding(mut out, .NewFile, "Ctrl+N")
+    add_preset_binding(mut out, .Save, "Ctrl+S")
+    add_preset_binding(mut out, .SaveAll, "Ctrl+Shift+S")
+    add_preset_binding(mut out, .CloseTab, "Ctrl+W")
+    add_preset_binding(mut out, .CloseTab, "Ctrl+F4")
+    add_preset_binding(mut out, .CloseAllTabs, "Ctrl+Shift+W")
+    add_preset_binding(mut out, .CloseAllTabs, "Ctrl+Shift+F4")
+    add_preset_binding(mut out, .RevealInExplorer, "Shift+Alt+W")
+    add_preset_binding(mut out, .OpenSettingsUi, "Ctrl+,")
+    add_preset_binding(mut out, .OpenSettings, "Ctrl+Shift+L")
+    add_preset_binding(mut out, .RunConfig, "Ctrl+F11")
+    add_preset_binding(mut out, .ZoomIn, "Ctrl+=")
+    add_preset_binding(mut out, .ZoomOut, "Ctrl+-")
+    add_preset_binding(mut out, .ZoomReset, "Ctrl+0")
+    add_preset_binding(mut out, .ToggleTerminal, "Ctrl+Shift+Alt+T")
+
+    // Inherit unmapped commands from IDEA when neither command nor chord conflicts and key is not reserved.
+    let reserved: Vec<KeyChordSpec> = []
+    for spec in ECLIPSE_RESERVED {
+        if key_chord_parse(spec) is .Some(c) { reserved.push(c) }
+    }
+    let idea = idea_preset_bindings()
+    for b in idea {
+        if reserved.contains(b.chord) { continue }
+        let taken = for o in out {
+            if o.command == b.command || chords_clash(o.chord, b.chord) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken { out.push(b) }
+    }
+    out
+}
+
+/// Builds a `KeymapTable` for `preset`.
+pub fn keymap_build(preset: KeymapPreset) -> KeymapTable {
+    let bindings: Vec<KeyBinding> = match preset {
+        .Idea => idea_preset_bindings(),
+        .VsCode => vscode_preset_bindings(),
+        .Eclipse => eclipse_preset_bindings(),
+    }
+    KeymapTable { preset, bindings, pending: .None }
+}
+
+/// Returns the formatted primary chord for `cmd` (empty string when `cmd` is unbound).
+pub fn keymap_chord_for(table: KeymapTable, cmd: Command) -> str {
+    for b in table.bindings {
+        if b.command == cmd { return key_chord_format(b.chord) }
+    }
+    ""
+}

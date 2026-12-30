@@ -1,0 +1,118 @@
+namespace brio
+
+priv fn split_share(t: PaneTree, node_id: u64) -> f32 {
+    let .Split { share, .. } = t.nodes[node_id] else { assert false; return 0.0 }
+    share
+}
+
+test "PaneTree.single creates one root leaf with empty split path" {
+    let t = PaneTree.single(10)
+    assert t.root == 0
+    assert t.nodes.len() == 1
+    assert t.nodes[0] == .Leaf { pane_id: 10 }
+    assert t.expanded is .None
+    assert pane_tree_path_to(t, 10) == []
+    assert pane_tree_path_to(t, 99) == []
+    assert pane_tree_remove(mut t, 10) is .None
+}
+
+test "pane_tree_split nests Row and Column splits and pane_tree_path_to returns ancestor Split IDs" {
+    let t = PaneTree.single(1)
+    assert pane_tree_split(mut t, 1, .Row, 2)
+    assert !pane_tree_split(mut t, 99, .Row, 3)
+    assert pane_tree_split(mut t, 2, .Column, 3)
+    assert pane_tree_split(mut t, 3, .Row, 4)
+
+    // Node 0: Row(1, node 2); Node 2: Column(2, node 4); Node 4: Row(3, 4).
+    assert t.nodes[0] is .Split { axis: .Row, .. } && split_share(t, 0) == 0.5
+    assert t.nodes[2] is .Split { axis: .Column, .. } && split_share(t, 2) == 0.5
+    assert t.nodes[4] is .Split { axis: .Row, .. } && split_share(t, 4) == 0.5
+
+    assert pane_tree_path_to(t, 1) == [0]
+    assert pane_tree_path_to(t, 2) == [0, 2]
+    assert pane_tree_path_to(t, 3) == [0, 2, 4]
+    assert pane_tree_path_to(t, 4) == [0, 2, 4]
+    assert pane_tree_path_to(t, 999) == []
+}
+
+test "pane_tree_resize clamps shares to 0.15..=0.85 and ignores bad inputs" {
+    let t = PaneTree.single(1)
+    assert pane_tree_split(mut t, 1, .Row, 2)
+
+    pane_tree_resize(mut t, 0, 0.01)
+    assert split_share(t, 0) == 0.15
+
+    pane_tree_resize(mut t, 0, 0.99)
+    assert split_share(t, 0) == 0.85
+
+    pane_tree_resize(mut t, 0, 0.30)
+    assert split_share(t, 0) == 0.30
+
+    // Resizing a leaf, out-of-bounds node, or non-finite value is a no-op.
+    pane_tree_resize(mut t, 1, 0.5)
+    pane_tree_resize(mut t, 999, 0.5)
+    pane_tree_resize(mut t, 0, 0.0 / 0.0)
+    assert split_share(t, 0) == 0.30
+}
+
+test "pane_tree_toggle_expand maximizes one pane while preserving split shares and clears its focus path" {
+    let t = PaneTree.single(1)
+    // Single pane cannot expand.
+    pane_tree_toggle_expand(mut t, 1)
+    assert t.expanded is .None
+
+    assert pane_tree_split(mut t, 1, .Row, 2)
+    assert pane_tree_split(mut t, 2, .Column, 3)
+    pane_tree_resize(mut t, 0, 0.30)
+
+    // Unknown pane cannot expand.
+    pane_tree_toggle_expand(mut t, 99)
+    assert t.expanded is .None
+
+    // Expand pane 3 -> expanded set, shares preserved, focus path is empty while maximized.
+    pane_tree_toggle_expand(mut t, 3)
+    assert t.expanded == .Some(3)
+    assert split_share(t, 0) == 0.30
+    assert pane_tree_path_to(t, 3) == []
+
+    // Toggle off -> shares and ancestor path restored.
+    pane_tree_toggle_expand(mut t, 3)
+    assert t.expanded is .None
+    assert split_share(t, 0) == 0.30
+    assert pane_tree_path_to(t, 3) == [0, 2]
+}
+
+test "pane_tree_remove collapses parent splits updates paths and returns surviving neighbor" {
+    let t = PaneTree.single(1)
+    assert pane_tree_split(mut t, 1, .Row, 2)
+    assert pane_tree_split(mut t, 2, .Column, 3)
+    assert pane_tree_split(mut t, 3, .Row, 4)
+
+    // Remove expanded pane clears expanded state and collapses node 4.
+    pane_tree_toggle_expand(mut t, 4)
+    assert t.expanded == .Some(4)
+    assert pane_tree_remove(mut t, 4) == .Some(3)
+    assert t.expanded is .None
+    assert pane_tree_path_to(t, 4) == []
+    assert pane_tree_path_to(t, 3) == [0, 2]
+
+    // Remove root's first child (1) collapses root split (0) to right subtree rooted at node 2.
+    assert pane_tree_remove(mut t, 1) == .Some(2)
+    assert t.root == 2
+    assert pane_tree_path_to(t, 1) == []
+    assert pane_tree_path_to(t, 2) == [2]
+    assert pane_tree_path_to(t, 3) == [2]
+
+    // Removing unknown pane returns .None.
+    assert pane_tree_remove(mut t, 1) is .None
+
+    // Remove remaining split down to last pane; expanded clears automatically.
+    pane_tree_toggle_expand(mut t, 2)
+    assert pane_tree_remove(mut t, 3) == .Some(2)
+    assert t.expanded is .None
+    assert pane_tree_path_to(t, 2) == []
+
+    // Last pane cannot be removed.
+    assert pane_tree_remove(mut t, 2) is .None
+    assert t.nodes[t.root] == .Leaf { pane_id: 2 }
+}

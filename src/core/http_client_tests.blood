@@ -1,0 +1,131 @@
+namespace brio
+
+test "http_parse_document parses sections variables headers and bodies" {
+    let doc = """
+@host = https://api.example.com
+@api = {{host}}/v1
+@token = secret-123
+
+### List users
+# Leading comment
+GET {{api}}/users HTTP/1.1
+Authorization: Bearer {{token}}
+Accept: application/json
+
+### Create user
+POST {{api}}/users
+Content-Type: application/json
+X-Custom: a:b:c
+
+{
+  "name": "Ada",
+  "token": "{{token}}",
+  "unknown": "{{missing}}"
+}
+
+"""
+    let blocks = http_parse_document(doc)
+    assert blocks.len() == 2
+
+    assert blocks[0].name == "List users"
+    assert blocks[0].line == 6
+    assert blocks[0].method == "GET"
+    assert blocks[0].url == "https://api.example.com/v1/users"
+    assert blocks[0].headers == [("Authorization", "Bearer secret-123"), ("Accept", "application/json")]
+    assert blocks[0].body == ""
+
+    assert blocks[1].name == "Create user"
+    assert blocks[1].line == 11
+    assert blocks[1].method == "POST"
+    assert blocks[1].url == "https://api.example.com/v1/users"
+    assert blocks[1].headers == [("Content-Type", "application/json"), ("X-Custom", "a:b:c")]
+    assert blocks[1].body == "{\n  \"name\": \"Ada\",\n  \"token\": \"secret-123\",\n  \"unknown\": \"{{missing}}\"\n}"
+}
+
+test "http_parse_document defaults single-token request to GET and handles comments-only docs" {
+    let blocks = http_parse_document("https://example.org/health\n")
+    assert blocks.len() == 1
+    assert blocks[0].method == "GET"
+    assert blocks[0].url == "https://example.org/health"
+    assert blocks[0].name == ""
+    assert blocks[0].line == 0
+
+    let empty = http_parse_document("# just a comment\n// another\n@x = 1\n")
+    assert empty.is_empty()
+}
+
+test "http_parse_document supports per-section variable override and @name comment" {
+    let doc = """
+@env = dev
+
+# @name First Call
+get https://{{env}}.example.com/ping
+
+###
+@env = prod
+DELETE https://{{env}}.example.com/item/7
+"""
+    let blocks = http_parse_document(doc)
+    assert blocks.len() == 2
+    assert blocks[0].name == "First Call"
+    assert blocks[0].method == "GET"
+    assert blocks[0].url == "https://dev.example.com/ping"
+    assert blocks[1].name == ""
+    assert blocks[1].method == "DELETE"
+    assert blocks[1].url == "https://prod.example.com/item/7"
+}
+
+test "http_request_at_line locates active request block" {
+    let doc = """
+@base = https://x.test
+
+### First
+GET {{base}}/a
+Accept: */*
+
+### Second
+POST {{base}}/b
+
+body
+"""
+    let blocks = http_parse_document(doc)
+    assert blocks.len() == 2
+    assert http_request_at_line(blocks.view_of(), 0) is .None
+    assert http_request_at_line(blocks.view_of(), 2) is .None
+    assert http_request_at_line(blocks.view_of(), 3) == .Some(0)
+    assert http_request_at_line(blocks.view_of(), 5) == .Some(0)
+    assert http_request_at_line(blocks.view_of(), 7) == .Some(1)
+    assert http_request_at_line(blocks.view_of(), 100) == .Some(1)
+
+    let none: Vec<HttpRequestBlock> = []
+    assert http_request_at_line(none.view_of(), 0) is .None
+}
+
+test "http_build_curl_args builds safe argv without shell interpolation" {
+    let req = HttpRequestBlock {
+        name: "Post",
+        line: 0,
+        method: "POST",
+        url: r"https://api.example.com/items?a=1&b=$(whoami)",
+        headers: [("Content-Type", "application/json"), ("X-Quote", "a'b\"c;rm")],
+        body: r#"{"msg":"$(id)"}"#,
+    }
+    let args = http_build_curl_args(req)
+    assert args == [
+        "-sS",
+        "-i",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "X-Quote: a'b\"c;rm",
+        "--data-raw",
+        r#"{"msg":"$(id)"}"#,
+        "--",
+        r"https://api.example.com/items?a=1&b=$(whoami)",
+    ]
+
+    let simple = HttpRequestBlock { name: "", line: 0, method: "", url: "https://example.com", headers: [], body: "" }
+    assert http_build_curl_args(simple) == ["-sS", "-i", "-X", "GET", "--", "https://example.com"]
+}

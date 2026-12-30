@@ -1,0 +1,2604 @@
+/// Source control UI: the sidebar panel, side-by-side diff tabs, the all-changes tab, the commit
+/// graph, blame, and gutter marks. Every git answer is cached in `GitUi` and refreshed from `on`
+/// and `tick` (status every ~2 s while the panel shows, and after every write, scoped to what the
+/// write can change); drawing never runs git. Fetch, pull, and push run as background jobs.
+/// Drawing lives in `git_ui_panel.blood`, `git_ui_diff.blood`, and `git_ui_graph.blood`.
+namespace brio
+
+/// Status refresh period while the Source Control panel is visible.
+priv const GIT_UI_REFRESH_NS: u64 = 2_000_000_000
+/// Quiet time after an edit before gutter marks are recomputed.
+priv const GIT_UI_MARKS_DEBOUNCE_NS: u64 = 400_000_000
+/// Buffers larger than this get no gutter marks.
+priv const GIT_UI_MARKS_MAX: u64 = 2_097_152
+/// Commits loaded per graph page.
+priv const GIT_UI_LOG_PAGE: u64 = 400
+/// Context lines around diff hunks.
+priv const GIT_UI_CONTEXT: u64 = 3
+/// Git's empty tree, the parent side of a root commit's diff.
+priv const GIT_UI_EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+/// Which change set a diff tab shows.
+@derive(Eq, Show)
+pub enum GitUiTarget {
+    /// `HEAD` vs working tree (Winc's default Project Diff with per-hunk staging checkboxes).
+    Whole
+    /// Index vs working tree.
+    Unstaged
+    /// `HEAD` vs index.
+    Staged
+    /// An untracked file, shown as all-added.
+    Untracked
+    /// A commit vs the working tree.
+    Rev(str)
+    /// A commit vs its first parent (what the commit changed).
+    Commit(str)
+}
+
+/// Where a hunk or file action comes from: a diff tab (by id) or an all-changes file (by index).
+@derive(Copy, Eq, Show)
+pub enum GitUiSrc {
+    Tab(u64)
+    Change(u64)
+}
+
+/// A remote operation.
+@derive(Copy, Eq, Show)
+pub enum GitUiRemote {
+    Fetch
+    Pull
+    Push
+}
+
+/// A scrolled git view (they scroll by whole rows; `GitMsg.Scroll`).
+@derive(Copy, Eq, Show)
+pub enum GitUiView {
+    Diff(u64)
+    Changes
+    Graph
+}
+
+/// One side-by-side diff tab's cached content; `path` is relative to `repo`. `model` holds the
+/// full-file Winc diff model (syntax-highlighted lines, word marks, context folding, scroll-sync
+/// knots, per-hunk staging picks); `glide`, `pulse`, `fade`, and `fold_motion` drive Winc's
+/// smooth animations.
+pub struct GitUiDiff {
+    pub id: u64
+    pub repo: str
+    pub path: str
+    pub target: GitUiTarget
+    pub head_hash: str = ""
+    /// True when the index differs from `HEAD` for this file (so `.Unstaged` titles left as `Staging Area`).
+    pub index_differs_head: bool = false
+    pub file: Option<GitFileDiff> = .None
+    pub model: DiffModel = DiffModel {}
+    pub adds: u64 = 0
+    pub dels: u64 = 0
+    /// Smooth vertical scroll position (in logical scroll rows) and glide animation.
+    pub glide: DiffScrollGlide = DiffScrollGlide {}
+    /// Synchronized horizontal scroll offset in points.
+    pub scroll_x: f32 = 0.0
+    /// Hunk jump accent pulse (600 ms) and persistent focused hunk index.
+    pub pulse: DiffPulse = DiffPulse {}
+    /// Revert hunk fade-out ghost (420 ms).
+    pub fade: DiffFade = DiffFade {}
+    /// Unchanged-region fold/unfold transition (160 ms).
+    pub fold_motion: DiffFoldMotion = DiffFoldMotion {}
+    pub error: str = ""
+}
+
+/// One file of the all-changes (Project Combined Diff) tab.
+pub struct GitUiChangeFile {
+    pub target: GitUiTarget
+    pub file: GitFileDiff
+    pub model: DiffModel = DiffModel {}
+    pub adds: u64 = 0
+    pub dels: u64 = 0
+    pub pulse: DiffPulse = DiffPulse {}
+    pub fade: DiffFade = DiffFade {}
+    pub fold_motion: DiffFoldMotion = DiffFoldMotion {}
+}
+
+/// The all-changes (Project Combined Diff) tab: every changed file of `repo` stacked with sticky
+/// headers, animated section folding, hatched gaps, and full Winc syntax-highlighted diff rendering.
+pub struct GitUiChanges {
+    pub loaded: bool = false
+    pub repo: str = ""
+    pub head_hash: str = ""
+    pub files: Vec<GitUiChangeFile> = []
+    pub collapsed: Vec<str> = []
+    /// Smooth pixel scroll position across the combined stacked feed.
+    pub glide: DiffScrollGlide = DiffScrollGlide {}
+    pub scroll_x: f32 = 0.0
+    pub unified: bool = false
+    pub collapse: bool = true
+    /// Active 160 ms fold/unfold animations for file sections.
+    pub section_folds: Vec<DiffSectionFold> = []
+    /// Focused `(file_ix, hunk_ix)` for Prev/Next change navigation across files.
+    pub focus_file: u64 = 0
+    pub focus_hunk: u64 = 0
+    pub error: str = ""
+}
+
+/// Per-commit display strings, computed when a page loads.
+@derive(Eq, Show)
+pub struct GitUiCommitInfo {
+    pub short: str
+    pub date: str
+    pub initials: str
+    /// Badge color index of the author's avatar.
+    pub avatar: u64
+}
+
+/// The commit graph tab. `now_s` is the wall clock (Unix seconds) at load, for relative dates.
+/// `lanes` is the widest lane count any row uses (capped by `GIT_UI_MAX_LANES` when drawn).
+/// `files` lists the selected commit's changes (or, with `compare_wt`, what differs from the
+/// working tree), and `body` its message below the subject.
+pub struct GitUiGraph {
+    pub loaded: bool = false
+    pub repo: str = ""
+    pub commits: Vec<GitCommit> = []
+    pub infos: Vec<GitUiCommitInfo> = []
+    pub rows: Vec<GitGraphRow> = []
+    pub state: GitGraphState = GitGraphState {}
+    pub more: bool = false
+    pub lanes: u64 = 0
+    pub now_s: i64 = 0
+    pub selected: Option<u64> = .None
+    pub body: str = ""
+    pub files: Vec<GitNameStatus> = []
+    pub compare_wt: bool = false
+    pub top: u64 = 0
+    pub frac: f32 = 0.0
+    pub error: str = ""
+}
+
+/// Source control state. `repos` are absolute repository roots under the project (the selected
+/// one is `repo_ix`); `repo_env`, when set, replaces the git child environment (tests isolate
+/// global config with it). `checked` holds repo-relative paths ticked for a partial commit;
+/// `branch_folds` holds folded branch-tree keys (`L:path` / `R:path`), `branch_sel` the
+/// selected branch row. `jobs` are the running background remote operations.
+pub struct GitUi {
+    pub repos: Vec<str> = []
+    pub repo_ix: u64 = 0
+    pub repos_open: bool = false
+    pub repo_env: Option<Vec<str>> = .None
+    pub status: GitStatus = GitStatus {}
+    pub loaded: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub amend: bool = false
+    pub checked: Vec<str> = []
+    pub folded: Vec<GitStatusGroup> = []
+    pub branches: Vec<GitBranch> = []
+    pub branch_tree: Vec<GitBranchNode> = []
+    pub branch_folds: Vec<str> = []
+    pub branch_sel: str = ""
+    pub branches_open: bool = false
+    pub new_branch_open: bool = false
+    pub new_branch: str = ""
+    pub new_branch_error: str = ""
+    pub stashes: Vec<GitStash> = []
+    pub stashes_open: bool = false
+    pub worktrees: Vec<GitWorktree> = []
+    pub worktrees_open: bool = false
+    pub wt_path: str = ""
+    pub wt_branch: str = ""
+    pub jobs: Vec<(u64, GitUiRemote)> = []
+    pub refresh_ns: u64 = 0
+    pub stale: bool = false
+    pub diffs: Vec<GitUiDiff> = []
+    pub changes: GitUiChanges = GitUiChanges {}
+    pub graph: GitUiGraph = GitUiGraph {}
+    /// Shared split-pane ratio across diff views (`0.2..0.8`, default `0.5`, matching Winc `split_share`).
+    pub split_ratio: f32 = 0.5
+    /// Ratio captured at the start of a center-ribbon drag (prevents cumulative `ev.dx` feedback).
+    pub split_drag_start: f32 = 0.5
+    /// Whether the center ribbon split handle is currently being dragged.
+    pub split_dragging: bool = false
+}
+
+pub fn GitUi.new() -> GitUi { GitUi { branch_folds: ["R:"] } }
+
+/// A git tab's payload; the content lives in `GitUi` (`Diff` names a `GitUi.diffs` id).
+@derive(Copy, Eq, Show)
+pub enum GitTab {
+    Diff(u64)
+    Changes
+    Graph
+}
+
+/// Source control messages (wrapped as `Msg.Git`). Paths are relative to the selected repository
+/// unless a `repo` travels with them; confirmed destructive actions name their target by content
+/// (repository, path, hunk position), never by a list index that a refresh could shift.
+pub enum GitMsg {
+    Refresh
+    SelectRepo(u64)
+    ToggleRepos
+    CommitText(str)
+    ToggleAmend
+    /// Commit what the commit button says (ticked files, the index, or every tracked change).
+    Commit
+    CommitAll
+    /// Commit All after confirming that untracked files are staged too.
+    CommitAllUntracked
+    Remote(GitUiRemote)
+    /// The sync button: pull when behind, push (or publish) when ahead, else fetch.
+    Sync
+    MoreMenu { x: f32, y: f32 }
+    RowMenu { path: str, group: GitStatusGroup, x: f32, y: f32 }
+    ShowGraph
+    ShowChanges
+    Check(str)
+    Stage(str)
+    Unstage(str)
+    /// Asks to discard a sidebar row's changes (or delete an untracked file).
+    Discard { path: str, untracked: bool }
+    DiscardConfirmed { repo: str, paths: Vec<str>, untracked: bool }
+    StageAll
+    UnstageAll
+    OpenDiff { path: str, target: GitUiTarget }
+    Fold(GitStatusGroup)
+    ToggleBranches
+    ToggleStashes
+    ToggleWorktrees
+    FoldBranch(str)
+    SelectBranch(str)
+    /// Switch to a local branch name, asking first when the working tree has changes.
+    Switch(str)
+    SwitchConfirmed(str)
+    BranchMenu { name: str, remote: bool, current: bool, x: f32, y: f32 }
+    DeleteBranch(str)
+    DeleteBranchConfirmed { name: str, force: bool }
+    NewBranch
+    NewBranchText(str)
+    NewBranchCreate
+    NewBranchCancel
+    StashPush { untracked: bool }
+    StashPop(str)
+    StashApply(str)
+    StashDrop(str)
+    StashDropConfirmed(str)
+    StashMenu { hash: str, x: f32, y: f32 }
+    UndoCommit
+    WorktreePath(str)
+    WorktreeBranch(str)
+    WorktreeAdd
+    WorktreeRemove(str)
+    WorktreeRemoveConfirmed(str)
+    Hunk { src: GitUiSrc, hunk: u64, mode: GitApplyMode }
+    DiscardHunkConfirmed { repo: str, path: str, old_start: u64, old_end: u64, new_start: u64, new_end: u64, kind: DiffHunkKind, whole: bool }
+    FileAction { src: GitUiSrc, mode: GitApplyMode }
+    ReloadTab(u64)
+    /// Moves a diff tab to its next (`1`) or previous (`-1`) hunk.
+    JumpChange { id: u64, dir: i64 }
+    Scroll { view: GitUiView, dy: f32, precise: bool }
+    FoldChange(str)
+    ReloadChanges
+    /// Toggles Split vs Unified layout (`Some(id)` for a diff tab, `.None` for All Changes).
+    DiffToggleLayout(Option<u64>)
+    /// Toggles collapse-unchanged context folding (`Some(id)` for a diff tab, `.None` for All Changes).
+    DiffToggleCollapse(Option<u64>)
+    /// Expands or collapses one unchanged-lines gap with a 160 ms ease-out animation.
+    DiffToggleGap { src: GitUiSrc, gap: u64 }
+    /// Steps a diff tab to the previous (`-1`) or next (`1`) changed file in the repository.
+    DiffStepFile { id: u64, dir: i64 }
+    /// Center-ribbon split-pane drag lifecycle (`Start` captures baseline, `Move` applies cumulative `dx`).
+    DiffSplitDrag { view: GitUiView, kind: ui.DragKind, dx: f32, body_width: f32 }
+    /// Resets the shared split-pane ratio back to 50/50 (double-click on center ribbon).
+    DiffResetSplit(GitUiView)
+    /// Scrolls directly to a target position (from overview ruler / scrollbar click or drag).
+    DiffScrollTo { view: GitUiView, pos: f64, animate: bool }
+    /// Horizontal scroll delta in points (clamped to `[0, max_scroll_x]`).
+    DiffScrollX { view: GitUiView, dx: f32 }
+    /// Absolute horizontal scroll offset in points (from horizontal scrollbar drag).
+    DiffScrollXTo { view: GitUiView, x: f32 }
+    /// Clears focused hunk indicator (e.g. Escape key).
+    DiffClearFocus(GitUiView)
+    /// Folds or unfolds all file sections in the Project Combined Diff view with 160 ms animation.
+    DiffFoldAllChanges
+    /// Jumps to the previous (`-1`) or next (`1`) hunk across all files in Project Combined Diff.
+    DiffJumpChanges(i64)
+    /// Switches from Combined Project Diff back to the top visible file's single-file diff.
+    DiffExitCombined
+    /// Toggles staging/unstaging a hunk from the right-gutter checkbox (`[✓]`/`[ ]`/`[-]`).
+    DiffToggleHunkCheck { src: GitUiSrc, hunk: u64 }
+    /// Reverts a hunk from the left-gutter `»` button (confirmed -> 420 ms fade-out).
+    DiffRevertHunk { src: GitUiSrc, hunk: u64 }
+    GraphSelect(u64)
+    GraphSelectHash(str)
+    GraphOpen(str)
+    GraphCompare(bool)
+    ReloadGraph
+}
+
+/// A stash operation.
+@derive(Copy, Eq)
+priv enum GitUiStashOp {
+    Pop
+    Apply
+    Drop
+}
+
+/// What a git operation can have changed, so a refresh redoes only that.
+@derive(Copy, Eq)
+priv enum GitUiChange {
+    /// Stage or unstage: the index.
+    Index
+    /// Discard: the index and files on disk.
+    Files
+    /// Commit, branch create/delete, undo: refs and the index.
+    Commit
+    /// Fetch or push: remote refs.
+    Remote
+    /// Switch, pull, stash, refresh: everything, files on disk included.
+    All
+}
+
+// ---- small helpers shared by the git UI files -------------------------------------------------
+
+/// The first line of `s`, trimmed (git errors can span lines).
+priv fn git_ui_first_line(s: str) -> str {
+    let t = s.trim()
+    let at = std.text.find(t, "\n") ?? t.len()
+    t[0..at].trim()
+}
+
+/// The first 7 characters of a hash.
+priv fn git_ui_short(hash: str) -> str {
+    if hash.len() > 7 { hash[0..7].clone() } else { hash.clone() }
+}
+
+/// A repository handle for `root` with the configured environment.
+priv fn git_ui_repo_at(app: App, root: str) -> GitRepo {
+    GitRepo { root: root.clone(), env: app.git.repo_env.clone() }
+}
+
+/// The selected repository, if any.
+priv fn git_ui_repo(app: App) -> Option<GitRepo> {
+    if app.git.repo_ix < app.git.repos.len() { .Some(git_ui_repo_at(app, app.git.repos[app.git.repo_ix])) } else { .None }
+}
+
+/// The root of the selected repository, or `""`.
+priv fn git_ui_root(app: App) -> str {
+    if app.git.repo_ix < app.git.repos.len() { app.git.repos[app.git.repo_ix].clone() } else { "" }
+}
+
+/// The deepest known repository containing absolute `path`.
+priv fn git_ui_repo_for_path(app: App, path: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for r in app.git.repos {
+        if (path == r || path.starts_with("${r}/")) && r.len() >= best_len {
+            best = .Some(r.clone())
+            best_len = r.len()
+        }
+    }
+    best
+}
+
+/// Collapse key of an all-changes file.
+priv fn git_ui_change_key(f: GitUiChangeFile) -> str {
+    let k = match f.target {
+        .Whole => "w"
+        .Staged => "s"
+        .Unstaged => "u"
+        .Untracked => "n"
+        .Rev(_) => "r"
+        .Commit(_) => "c"
+    }
+    "${k}:${f.file.new_path}"
+}
+
+/// Whether `path` is still a changed entry of `s`.
+priv fn git_ui_has_entry(s: GitStatus, path: str) -> bool {
+    s.entries.any { e => e.path == path }
+}
+
+/// `path` without a trailing `/` (untracked folders end in one).
+priv fn git_ui_trim_dir(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+}
+
+/// Gutter marks for `current` against `base`, on 0-based lines as the editor draws them.
+priv fn git_ui_marks(base: str, current: str) -> Vec<GitLineMark> {
+    let out: Vec<GitLineMark> = []
+    for m in git_marks_between(base, current) {
+        out.push(GitLineMark { line: if m.line > 0 { m.line - 1 } else { 0 }, kind: m.kind })
+    }
+    out
+}
+
+/// The `(pane, tab)` showing `g`, if open.
+priv fn git_ui_find_tab(app: App, g: GitTab) -> Option<(u64, u64)> {
+    for pi in 0..app.panes.len() {
+        for ti in 0..app.panes[pi].tabs.len() {
+            if app.panes[pi].tabs[ti].kind is .Git(x) && x == g { return .Some((pi, ti)) }
+        }
+    }
+    .None
+}
+
+/// Focuses the tab showing `g`, or adds one to the active pane.
+priv fn git_ui_show_tab(mut app: App, g: GitTab) {
+    if git_ui_find_tab(app, g) is .Some((pi, ti)) {
+        app.active_pane = pi
+        app.panes[pi].active = ti
+        return
+    }
+    app_add_tab(mut app, app.active_pane, TabKind.Git(g))
+}
+
+/// Index into `GitUi.diffs` of diff tab `id`.
+priv fn git_ui_diff_ix(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.git.diffs.len() {
+        if app.git.diffs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Reports a failed git operation as an error notification and in the Output panel.
+priv fn git_ui_fail(mut app: App, what: str, message: str) {
+    app.notify(.Error, "${what} failed: ${git_ui_first_line(message)}")
+    app.log("git: ${what}: ${message}")
+}
+
+/// The name of a remote operation.
+priv fn git_ui_remote_name(op: GitUiRemote) -> str {
+    match op {
+        .Fetch => "Fetch"
+        .Pull => "Pull"
+        .Push => "Push"
+    }
+}
+
+/// The running remote operation, if any.
+priv fn git_ui_busy(app: App) -> Option<GitUiRemote> {
+    if app.git.jobs.len() > 0 { .Some(app.git.jobs[0].1) } else { .None }
+}
+
+/// Whether pushing the current branch publishes it (no upstream, or its upstream is gone).
+priv fn git_ui_needs_publish(s: GitStatus) -> bool {
+    s.branch.is_some() && (s.upstream.is_none() || s.upstream_gone)
+}
+
+/// A modal confirmation with a Cancel button and one destructive action.
+priv fn git_ui_confirm(mut app: App, title: str, body: str, action: str, move msg: Msg) {
+    app.dialog = .Some(Dialog {
+        title: title.clone()
+        body: body.clone()
+        buttons: [
+            DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+            DialogButton { label: action.clone(), kind: .Danger, msg },
+        ]
+    })
+}
+
+// ---- loading ------------------------------------------------------------------------------------
+
+/// Stores a fresh status and drops ticks of paths that are no longer changed.
+priv fn git_ui_apply_status(mut app: App, move st: GitStatus) {
+    app.git.status = st
+    app.git.loaded = true
+    app.git.error = ""
+    let keep: Vec<str> = []
+    for p in app.git.checked {
+        if git_ui_has_entry(app.git.status, p) { keep.push(p.clone()) }
+    }
+    app.git.checked = keep
+}
+
+/// Marks the selected repository as unreadable (`message`) or absent (`""`).
+priv fn git_ui_clear(mut app: App, message: str) {
+    app.git.status = GitStatus {}
+    app.git.loaded = false
+    app.git.error = message.clone()
+}
+
+/// Refreshes the selected repository's status (one git process).
+priv fn git_ui_refresh_status(mut app: App) needs { std.sys.Process } {
+    app.git.refresh_ns = app.now_ns
+    app.git.stale = false
+    let .Some(repo) = git_ui_repo(app) else {
+        git_ui_clear(mut app, "")
+        return
+    }
+    let st = git_status(repo) catch {
+        GitError { message, .. } => {
+            git_ui_clear(mut app, git_ui_first_line(message))
+            return
+        }
+    }
+    git_ui_apply_status(mut app, st)
+}
+
+/// Refreshes status, branches, worktrees, and stashes with parallel git processes.
+priv fn git_ui_refresh_all(mut app: App) needs { std.sys.Process } {
+    app.git.refresh_ns = app.now_ns
+    app.git.stale = false
+    let .Some(repo) = git_ui_repo(app) else {
+        git_ui_clear(mut app, "")
+        app.git.branches = []
+        app.git.branch_tree = []
+        app.git.worktrees = []
+        app.git.stashes = []
+        return
+    }
+    let snap = git_snapshot(repo) catch {
+        GitError { message, .. } => {
+            git_ui_clear(mut app, git_ui_first_line(message))
+            return
+        }
+    }
+    git_ui_apply_status(mut app, std.mem.replace(mut snap.status, GitStatus {}))
+    app.git.branches = std.mem.take(mut snap.branches)
+    app.git.branch_tree = git_branch_tree(app.git.branches)
+    app.git.worktrees = std.mem.take(mut snap.worktrees)
+    app.git.stashes = std.mem.take(mut snap.stashes)
+}
+
+/// The `git diff` target of a diff tab target (`.None` for untracked files, read from disk).
+priv fn git_ui_diff_target(t: GitUiTarget, parent: str) -> Option<GitDiffTarget> {
+    match t {
+        .Whole => .Some(.Rev("HEAD"))
+        .Untracked => .None
+        .Unstaged => .Some(.Unstaged)
+        .Staged => .Some(.Staged)
+        .Rev(h) => .Some(.Rev(h.clone()))
+        .Commit(h) => .Some(.Range { from: parent.clone(), to: h.clone() })
+    }
+}
+
+/// The first parent of commit `hash`, or the empty tree for a root commit.
+priv fn git_ui_parent_of(repo: GitRepo, hash: str) -> str needs { std.sys.Process } {
+    let line: str = git_run(repo, ["rev-list", "--parents", "-n", "1", hash.clone(), "--"]) ?? ""
+    let parts: Vec<str> = line.trim().split(" ")
+    if parts.len() > 1 { parts[1].clone() } else { GIT_UI_EMPTY_TREE }
+}
+
+/// Max bytes read for full-file diff syntax highlighting (larger files fall back to patch lines).
+priv const GIT_UI_FULL_TEXT_MAX: u64 = 4_194_304
+
+/// Safely reads a git blob `<rev>:<path>` after validating `rev` (against flag injection) and
+/// checking blob size via `git cat-file -s` before buffering content (prevents OOM on large blobs).
+priv fn git_ui_read_blob(repo: GitRepo, rev: str, path: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        if rev != ":0" && rev != "HEAD" { git_check_rev(rev)? }
+        let spec = "${rev}:${path}"
+        let size_s = git_run(repo, ["cat-file", "-s", "--", spec.clone()])?
+        let size = std.num.parse_u64(size_s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if size > GIT_UI_FULL_TEXT_MAX { return .None }
+        let s = git_run(repo, ["cat-file", "blob", "--", spec])?
+        if s.len() > GIT_UI_FULL_TEXT_MAX { return .None }
+        .Some(s)
+    } catch {
+        GitError { .. } => .None
+    }
+}
+
+/// Writes `content` directly into the git index at `path`, preserving its existing file mode.
+priv fn git_ui_write_index_blob(repo: GitRepo, path: str, content: str) needs { std.sys.Process } fails { GitError } {
+    let ls = git_run(repo, ["ls-files", "--stage", "--", path.clone()]) ?? ""
+    let mode: str = "100644"
+    let trimmed = ls.trim()
+    if trimmed.len() >= 6 {
+        let first = trimmed[0..6]
+        if first == "100755" || first == "100644" || first == "120000" { mode = first.clone() }
+    }
+    let sha = git_run_input(repo, ["hash-object", "-w", "--stdin"], content)?.trim()
+    let _ = git_run(repo, ["update-index", "--cacheinfo", "${mode},${sha},${path}"])?
+}
+
+/// Reads a working-tree file as UTF-8 text; `.None` if missing, binary, or over `GIT_UI_FULL_TEXT_MAX`.
+priv fn git_ui_read_worktree(repo: GitRepo, path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = std.path.join(repo.root, path)
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > GIT_UI_FULL_TEXT_MAX { return .None }
+    let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => return .None }
+    let check_len = std.num.min(bytes.len(), 8192)
+    for i in 0..check_len {
+        if bytes[i] == 0 { return .None }
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// Short 7-character `HEAD` hash for Winc's `HEAD · a4e557f` diff caption.
+priv fn git_ui_head_short(repo: GitRepo) -> str needs { std.sys.Process } {
+    let h = git_run(repo, ["rev-parse", "--short=7", "HEAD"]) ?? ""
+    h.trim()
+}
+
+/// Loads full old & new file snapshots for `target` and builds a syntax-highlighted `DiffModel`
+/// (with live 3-way `DiffHunkPick` staging checkboxes for `.Whole` / `.Unstaged` / `.Staged`).
+priv fn git_ui_build_model(
+    repo: GitRepo,
+    langs: LangTable,
+    tab_size: u64,
+    path: str,
+    target: GitUiTarget,
+    parent: str,
+    f: GitFileDiff,
+    collapse: bool,
+    aligned: bool,
+    unified: bool,
+) -> (DiffModel, bool) needs { std.sys.Process, std.sys.Fs } {
+    if f.binary || f.combined || f.skipped {
+        return (DiffModel { path: path.clone(), collapse, aligned, unified }, false)
+    }
+    let old_path = if f.old_path.is_empty() { path.clone() } else { f.old_path.clone() }
+    let new_path = if f.new_path.is_empty() { path.clone() } else { f.new_path.clone() }
+    let index_differs = false
+    let (old_text, new_text): (Option<str>, Option<str>) = match target {
+        .Whole => (git_ui_read_blob(repo, "HEAD", old_path), git_ui_read_worktree(repo, new_path))
+        .Unstaged => (git_ui_read_blob(repo, ":0", old_path), git_ui_read_worktree(repo, new_path))
+        .Staged => (git_ui_read_blob(repo, "HEAD", old_path), git_ui_read_blob(repo, ":0", new_path))
+        .Untracked => (.None, git_ui_read_worktree(repo, new_path))
+        .Rev(h) => (git_ui_read_blob(repo, h, old_path), git_ui_read_worktree(repo, new_path))
+        .Commit(h) => (
+            if parent == GIT_UI_EMPTY_TREE { .None } else { git_ui_read_blob(repo, parent, old_path) },
+            git_ui_read_blob(repo, h, new_path),
+        )
+    }
+    if old_text.is_none() && new_text.is_none() {
+        return (diff_model_from_patch(langs, f, tab_size, collapse, aligned, unified), false)
+    }
+    let m = diff_model_build(langs, new_path, old_text, new_text, tab_size, collapse, aligned, unified)
+    match target {
+        .Whole => {
+            let head_s = old_text ?? ""
+            let work_s = new_text ?? ""
+            let idx_s = git_ui_read_blob(repo, ":0", new_path) ?? head_s
+            index_differs = idx_s != head_s
+            m.picks = diff_staged_picks(head_s, idx_s, work_s, m.hunks.view_of())
+        }
+        .Unstaged => {
+            let head_s = git_ui_read_blob(repo, "HEAD", old_path) ?? ""
+            let idx_s = old_text ?? ""
+            index_differs = !head_s.is_empty() && idx_s != head_s
+            m.picks = Vec.filled(m.hunks.len(), DiffHunkPick.Skip)
+        }
+        .Staged => {
+            index_differs = true
+            m.picks = Vec.filled(m.hunks.len(), DiffHunkPick.Apply)
+        }
+        .Untracked => {
+            m.picks = Vec.filled(m.hunks.len(), DiffHunkPick.Skip)
+        }
+        .Rev(_) | .Commit(_) => {}
+    }
+    (m, index_differs)
+}
+
+/// Loads diff `d` from git (or the file itself for untracked files) and builds its full-file
+/// syntax-highlighted `DiffModel`.
+priv fn git_ui_load_diff(env: Option<Vec<str>>, langs: LangTable, tab_size: u64, mut d: GitUiDiff) needs { std.sys.Process, std.sys.Fs } {
+    let repo = GitRepo { root: d.repo.clone(), env: env.clone() }
+    d.error = ""
+    d.head_hash = git_ui_head_short(repo)
+    let parent: str = if d.target is .Commit(h) { git_ui_parent_of(repo, h) } else { "" }
+    let files: Vec<GitFileDiff> = match git_ui_diff_target(d.target, parent) {
+        .None => {
+            let bytes: Vec<u8> = std.sys.Fs.read(std.path.join(d.repo, d.path)) ?? []
+            [git_untracked_diff(d.path, bytes)]
+        }
+        .Some(tg) => git_diff(repo, tg, [d.path.clone()], GIT_UI_CONTEXT) catch { GitError { message, .. } => { d.error = git_ui_first_line(message); [] } }
+    }
+    let keep_collapse = d.model.collapse
+    let keep_unified = d.model.unified
+    let keep_pinned = d.model.pinned_new
+    d.file = .None
+    d.adds = 0
+    d.dels = 0
+    d.index_differs_head = false
+    d.model = DiffModel { path: d.path.clone(), collapse: keep_collapse, unified: keep_unified }
+    for f in move files {
+        let (model, idx_diff) = git_ui_build_model(repo, langs, tab_size, d.path, d.target, parent, f, keep_collapse, false, keep_unified)
+        model.pinned_new = keep_pinned
+        if keep_pinned.is_some() { model.relayout() }
+        d.adds = if model.hunks.len() > 0 { model.adds } else { f.counts().0 }
+        d.dels = if model.hunks.len() > 0 { model.dels } else { f.counts().1 }
+        d.index_differs_head = idx_diff
+        d.model = model
+        d.file = .Some(f)
+        break
+    }
+    let max_s = d.model.scroll_rows
+    if d.glide.to > max_s { d.glide.snap(if max_s > 0.0 { max_s } else { 0.0 }) }
+}
+
+/// Reloads the open diff tabs of repository `root` (`paths` limits them; empty = all).
+priv fn git_ui_reload_diffs(mut app: App, root: str, paths: [str]) needs { std.sys.Process, std.sys.Fs } {
+    let env = app.git.repo_env.clone()
+    let langs = app.langs
+    let tab_size = app.settings.tab_size
+    for i in 0..app.git.diffs.len() {
+        if app.git.diffs[i].repo != root { continue }
+        if paths.len() > 0 && !git_ui_path_hit(paths, app.git.diffs[i].path) { continue }
+        git_ui_load_diff(env, langs, tab_size, mut app.git.diffs[i])
+    }
+}
+
+/// Whether `path` is one of `paths` or below one of them (`"."` matches everything).
+priv fn git_ui_path_hit(paths: [str], path: str) -> bool {
+    for p in paths {
+        if p == "." || p == path { return true }
+        let d = if p.ends_with("/") { p.clone() } else { "${p}/" }
+        if path.starts_with(d) { return true }
+    }
+    false
+}
+
+/// Loads the all-changes tab for the selected repository, keeping folds and building syntax-highlighted
+/// `DiffModel`s (with `aligned = true` matching Winc's `CombinedTab`).
+priv fn git_ui_load_changes(mut app: App) needs { std.sys.Process, std.sys.Fs } {
+    app.git.changes.loaded = true
+    app.git.changes.repo = git_ui_root(app)
+    app.git.changes.files = []
+    app.git.changes.error = ""
+    let .Some(repo) = git_ui_repo(app) else {
+        app.git.changes.error = "No git repository in this project."
+        return
+    }
+    app.git.changes.head_hash = git_ui_head_short(repo)
+    let u = git_uncommitted(repo, GIT_UI_CONTEXT) catch {
+        GitError { message, .. } => {
+            app.git.changes.error = git_ui_first_line(message)
+            return
+        }
+    }
+    let langs = app.langs
+    let tab_size = app.settings.tab_size
+    let collapse = app.git.changes.collapse
+    let unified = app.git.changes.unified
+    let files: Vec<GitUiChangeFile> = []
+    let staged = std.mem.take(mut u.staged)
+    let unstaged = std.mem.take(mut u.unstaged)
+    let untracked = std.mem.take(mut u.untracked)
+    for f in move staged { files.push(git_ui_change_file(repo, langs, tab_size, GitUiTarget.Staged, move f, collapse, unified)) }
+    for f in move unstaged { files.push(git_ui_change_file(repo, langs, tab_size, GitUiTarget.Unstaged, move f, collapse, unified)) }
+    for f in move untracked { files.push(git_ui_change_file(repo, langs, tab_size, GitUiTarget.Untracked, move f, collapse, unified)) }
+    app.git.changes.files = files
+    git_ui_clamp_changes_scroll(mut app)
+}
+
+priv fn git_ui_change_file(repo: GitRepo, langs: LangTable, tab_size: u64, move target: GitUiTarget, move f: GitFileDiff, collapse: bool, unified: bool) -> GitUiChangeFile needs { std.sys.Process, std.sys.Fs } {
+    let (model, _) = git_ui_build_model(repo, langs, tab_size, f.new_path, target, "", f, collapse, true, unified)
+    let (fa, fd) = f.counts()
+    let adds = if model.hunks.len() > 0 { model.adds } else { fa }
+    let dels = if model.hunks.len() > 0 { model.dels } else { fd }
+    GitUiChangeFile { target, file: f, model, adds, dels }
+}
+
+/// Clamps Combined Diff scroll position after a load or fold so the viewport never ends up blank.
+priv fn git_ui_clamp_changes_scroll(mut app: App) {
+    let lh = git_ui_diff_lh(app)
+    let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+    let total_h = git_ui_changes_total_height(app, lh)
+    let view_h = (page.to_f32() * lh).to_f64()
+    let max_px = if total_h > view_h * 0.6 { total_h - view_h * 0.6 } else { 0.0 }
+    if app.git.changes.glide.to > max_px { app.git.changes.glide.snap(max_px) }
+}
+
+/// Display strings for commit `c` at wall clock `now`.
+priv fn git_ui_commit_info(now: i64, c: GitCommit) -> GitUiCommitInfo {
+    let who = if c.email.is_empty() { c.author.clone() } else { c.email.clone() }
+    GitUiCommitInfo { short: git_ui_short(c.hash), date: git_ui_relative_time(now, c.time), initials: chrome_initials(c.author), avatar: chrome_hash(who) }
+}
+
+/// Appends a page of commits to the graph (laid out after the rows already loaded).
+priv fn git_ui_graph_append(mut g: GitUiGraph, move page: Vec<GitCommit>) {
+    g.more = page.len() >= GIT_UI_LOG_PAGE
+    let rows = git_graph_extend(mut g.state, page.view_of())
+    for r in rows {
+        g.lanes = std.num.max(g.lanes, std.num.max(r.lane + 1, std.num.max(r.lanes_before.len(), r.lanes_after.len())))
+    }
+    g.rows.append_move(rows)
+    for c in page { g.infos.push(git_ui_commit_info(g.now_s, c)) }
+    g.commits.append_move(page)
+}
+
+/// Loads the graph tab's first page for the selected repository, keeping the selected commit.
+priv fn git_ui_load_graph(mut app: App) needs { std.sys.Process, std.sys.Clock } {
+    let prev: str = if app.git.graph.selected is .Some(i) && i < app.git.graph.commits.len() { app.git.graph.commits[i].hash.clone() } else { "" }
+    let root = git_ui_root(app)
+    let g = GitUiGraph { loaded: true, repo: root.clone(), now_s: std.sys.Clock.wall().ns / 1_000_000_000, compare_wt: app.git.graph.compare_wt, top: app.git.graph.top }
+    if root.is_empty() {
+        g.error = "No git repository in this project."
+        app.git.graph = g
+        return
+    }
+    let repo = git_ui_repo_at(app, root)
+    let page: Vec<GitCommit> = git_log_page(repo, 0, GIT_UI_LOG_PAGE) catch {
+        GitError { message, .. } => {
+            g.error = git_ui_first_line(message)
+            []
+        }
+    }
+    git_ui_graph_append(mut g, page)
+    if g.top >= g.rows.len() { g.top = 0 }
+    app.git.graph = g
+    for i in 0..app.git.graph.commits.len() {
+        if !prev.is_empty() && app.git.graph.commits[i].hash == prev {
+            git_ui_select_commit(mut app, i)
+            return
+        }
+    }
+    // Nothing (still) selected: show HEAD's details.
+    for i in 0..app.git.graph.commits.len() {
+        if (app.git.graph.commits[i].refs.any { r => r.kind == GitRefKind.Head }) {
+            git_ui_select_commit(mut app, i)
+            return
+        }
+    }
+}
+
+/// Loads the next page of history into the graph.
+priv fn git_ui_graph_more(mut app: App) needs { std.sys.Process } {
+    if !app.git.graph.more || app.git.graph.repo.is_empty() { return }
+    let repo = git_ui_repo_at(app, app.git.graph.repo)
+    let skip = app.git.graph.commits.len()
+    let page: Vec<GitCommit> = git_log_page(repo, skip, GIT_UI_LOG_PAGE) catch {
+        GitError { message, .. } => {
+            app.git.graph.more = false
+            git_ui_fail(mut app, "Load history", message)
+            return
+        }
+    }
+    git_ui_graph_append(mut app.git.graph, page)
+}
+
+/// Files commit `hash` changed against its first parent.
+priv fn git_ui_commit_files(repo: GitRepo, hash: str) -> Vec<GitNameStatus> needs { std.sys.Process } fails { GitError } {
+    git_check_rev(hash)?
+    let parent = git_ui_parent_of(repo, hash)
+    git_parse_name_status(git_run(repo, ["diff", "--name-status", "-z", "--no-ext-diff", parent, hash.clone(), "--"])?)
+}
+
+/// Selects commit `i` of the graph and loads its message and changed files.
+priv fn git_ui_select_commit(mut app: App, i: u64) needs { std.sys.Process } {
+    if i >= app.git.graph.commits.len() { return }
+    app.git.graph.selected = .Some(i)
+    let repo = git_ui_repo_at(app, app.git.graph.repo)
+    let hash = app.git.graph.commits[i].hash.clone()
+    let msg: str = git_run(repo, ["log", "-1", "--no-show-signature", "--format=%b", hash.clone(), "--"]) ?? ""
+    app.git.graph.body = msg.trim()
+    let files: Vec<GitNameStatus> = if app.git.graph.compare_wt {
+        git_changed_files(repo, hash) catch { GitError { message, .. } => { git_ui_fail(mut app, "Compare", message); [] } }
+    } else {
+        git_ui_commit_files(repo, hash) catch { GitError { message, .. } => { git_ui_fail(mut app, "Commit files", message); [] } }
+    }
+    app.git.graph.files = files
+}
+
+/// Reloads clean open buffers of repository `root` whose files git rewrote on disk and warns
+/// about dirty ones (their unsaved text is kept; saving would overwrite git's version).
+priv fn git_ui_reload_from_disk(mut app: App, root: str) needs { std.sys.Fs, std.sys.Process } {
+    let dirty: Vec<str> = []
+    for bi in 0..app.bufs.len() {
+        let path = app.bufs[bi].path.clone()
+        if path.is_empty() || !(path == root || path.starts_with("${root}/")) { continue }
+        let now = project_file_stamp(path)
+        if now == app.bufs[bi].stamp { continue }
+        if app.bufs[bi].doc.is_dirty() {
+            app.bufs[bi].stamp = now
+            dirty.push(app.bufs[bi].name.clone())
+            continue
+        }
+        if now.is_none() { continue }
+        app_reload_buffer(mut app, bi)
+        git_ui_buffer_changed(mut app, bi)
+    }
+    if dirty.len() == 1 {
+        app.notify(.Warning, "${dirty[0]} changed on disk but has unsaved edits; saving will overwrite git's version")
+    } else if dirty.len() > 1 {
+        app.notify(.Warning, "${dirty.len()} files with unsaved edits changed on disk; saving will overwrite git's version")
+    }
+}
+
+/// Reloads the index base text (gutter marks) of open buffers in `root` (`paths` limits them).
+priv fn git_ui_reload_bases(mut app: App, root: str, paths: [str]) needs { std.sys.Process } {
+    for bi in 0..app.bufs.len() {
+        let path = app.bufs[bi].path.clone()
+        if path.is_empty() || !path.starts_with("${root}/") { continue }
+        if paths.len() > 0 && !git_ui_path_hit(paths, std.path.relative(root, path)) { continue }
+        git_ui_buffer_changed(mut app, bi)
+    }
+}
+
+/// Refreshes what `change` in repository `root` can have affected (`paths` limits the per-file
+/// work for index and file changes; empty = every file).
+priv fn git_ui_after(mut app: App, change: GitUiChange, root: str, paths: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let full = change == GitUiChange.Commit || change == GitUiChange.Remote || change == GitUiChange.All
+    let every: Vec<str> = []
+    let scope: [str] = if full { every.view_of() } else { paths }
+    if full { git_ui_refresh_all(mut app) } else { git_ui_refresh_status(mut app) }
+    if change != GitUiChange.Remote {
+        if git_ui_find_tab(app, .Changes) is .Some(_) { git_ui_load_changes(mut app) } else { app.git.changes.loaded = false }
+        git_ui_reload_diffs(mut app, root, scope)
+    }
+    if full {
+        if git_ui_find_tab(app, .Graph) is .Some(_) { git_ui_load_graph(mut app) } else { app.git.graph.loaded = false }
+    }
+    if change == GitUiChange.Files || change == GitUiChange.All { git_ui_reload_from_disk(mut app, root) }
+    if change != GitUiChange.Remote { git_ui_reload_bases(mut app, root, scope) }
+}
+
+/// Opens (or focuses) a side-by-side diff of `path` (relative to `root`) in the active pane.
+priv fn git_ui_open_diff(mut app: App, root: str, path: str, move target: GitUiTarget) needs { std.sys.Process, std.sys.Fs } {
+    let langs = app.langs
+    let tab_size = app.settings.tab_size
+    for i in 0..app.git.diffs.len() {
+        let d = app.git.diffs[i]
+        if d.repo == root && d.path == path && d.target == target {
+            let id = d.id
+            if git_ui_find_tab(app, .Diff(id)) is .Some(_) {
+                let env = app.git.repo_env.clone()
+                git_ui_load_diff(env, langs, tab_size, mut app.git.diffs[i])
+                git_ui_show_tab(mut app, .Diff(id))
+                return
+            }
+        }
+    }
+    let id = app.fresh_id()
+    let d = GitUiDiff { id, repo: root.clone(), path: path.clone(), target }
+    git_ui_load_diff(app.git.repo_env, langs, tab_size, mut d)
+    app.git.diffs.push(d)
+    git_ui_show_tab(mut app, .Diff(id))
+}
+
+/// Drops cached diffs whose tabs were closed.
+priv fn git_ui_gc_diffs(mut app: App) {
+    let live: Vec<u64> = []
+    for p in app.panes {
+        for t in p.tabs {
+            if t.kind is .Git(.Diff(id)) { live.push(id) }
+        }
+    }
+    app.git.diffs.retain { d => live.contains(d.id) }
+}
+
+/// `(repo root, file diff, target)` behind `src`, cloned.
+priv fn git_ui_src_file(app: App, src: GitUiSrc) -> Option<(str, GitFileDiff, GitUiTarget)> {
+    match src {
+        .Tab(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return .None }
+            let d = app.git.diffs[i]
+            let .Some(f) = d.file else { return .None }
+            .Some((d.repo.clone(), f.clone(), d.target.clone()))
+        }
+        .Change(i) => {
+            if i >= app.git.changes.files.len() { return .None }
+            let c = app.git.changes.files[i]
+            .Some((app.git.changes.repo.clone(), c.file.clone(), c.target.clone()))
+        }
+    }
+}
+
+// ---- committing -----------------------------------------------------------------------------------
+
+/// What the commit button commits.
+@derive(Copy, Eq, Show)
+pub enum GitUiCommitKind {
+    /// The ticked files.
+    Checked
+    /// The index.
+    Staged
+    /// Every tracked change (untracked files stay out).
+    Tracked
+    /// Only untracked files are changed: committing them all needs a confirmation.
+    Untracked
+    /// Amend `HEAD` with nothing new (rewords it, or keeps the message when empty).
+    Amend
+    /// Nothing to commit.
+    Nothing
+}
+
+/// The commit button: what it commits, its label, and whether it can run now.
+@derive(Eq, Show)
+pub struct GitUiCommitScope {
+    pub kind: GitUiCommitKind
+    pub label: str
+    pub ready: bool
+    /// Untracked files a `Tracked` commit leaves out.
+    pub untracked: u64 = 0
+}
+
+/// The commit button's scope for `g` (pure: drawn every frame and tested).
+pub fn git_ui_commit_scope(g: GitUi) -> GitUiCommitScope {
+    let s = g.status
+    let staged = s.group(.Staged).len()
+    let tracked = s.group(.Changes).len()
+    let untracked = s.group(.Untracked).len()
+    let verb = if g.amend { "Amend" } else { "Commit" }
+    let has_msg = !g.message.trim().is_empty()
+    let checked = g.checked.len()
+    if s.group(.Conflicts).len() > 0 {
+        return GitUiCommitScope { kind: .Nothing, label: verb, ready: false }
+    }
+    if checked > 0 {
+        let what = if checked == 1 { "1 File" } else { "${checked} Files" }
+        return GitUiCommitScope { kind: .Checked, label: "${verb} ${what}", ready: has_msg || g.amend }
+    }
+    if staged > 0 { return GitUiCommitScope { kind: .Staged, label: "${verb} Staged", ready: has_msg || g.amend } }
+    if tracked > 0 { return GitUiCommitScope { kind: .Tracked, label: if untracked > 0 { "${verb} Tracked" } else { "${verb} All" }, ready: has_msg || g.amend, untracked } }
+    if untracked > 0 { return GitUiCommitScope { kind: .Untracked, label: "${verb} All", ready: has_msg || g.amend, untracked } }
+    if g.amend && !s.unborn() { return GitUiCommitScope { kind: .Amend, label: "Amend", ready: true } }
+    GitUiCommitScope { kind: .Nothing, label: verb, ready: false }
+}
+
+/// Paths of every tracked change (the `Changes` group).
+priv fn git_ui_tracked_paths(s: GitStatus) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.group(.Changes) { out.push(s.entries[i].path.clone()) }
+    out
+}
+
+/// Commits as `kind` says (`Untracked` stages everything first; the caller confirmed it).
+priv fn git_ui_commit_as(mut app: App, kind: GitUiCommitKind) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(repo) = git_ui_repo(app) else {
+        app.flash("No git repository in this project")
+        return
+    }
+    let msg = app.git.message.clone()
+    if msg.trim().is_empty() && !app.git.amend {
+        app.flash("Type a commit message first")
+        return
+    }
+    let paths: Vec<str> = []
+    match kind {
+        .Checked => paths = git_commit_paths(app.git.status, app.git.checked.view_of())
+        .Staged | .Amend => {}
+        .Tracked => {
+            git_stage(repo, git_ui_tracked_paths(app.git.status).view_of()) catch { GitError { message, .. } => { git_ui_fail(mut app, "Stage", message); return } }
+        }
+        .Untracked => {
+            git_stage(repo, ["."]) catch { GitError { message, .. } => { git_ui_fail(mut app, "Stage", message); return } }
+        }
+        .Nothing => {
+            app.flash("Nothing to commit")
+            return
+        }
+    }
+    let hash = git_commit(repo, msg, paths.view_of(), app.git.amend) catch {
+        GitError { message, .. } => {
+            git_ui_fail(mut app, if app.git.amend { "Amend" } else { "Commit" }, message)
+            git_ui_after(mut app, .Index, repo.root, [])
+            return
+        }
+    }
+    let left = git_ui_commit_scope(app.git).untracked
+    let amended = app.git.amend
+    app.git.message = ""
+    app.git.checked = []
+    app.git.amend = false
+    let what = if amended { "Amended" } else { "Committed" }
+    let tail = if kind == GitUiCommitKind.Tracked && left > 0 { " (${left} untracked files not included)" } else { "" }
+    app.notify(.Done, "${what} ${git_ui_short(hash)}${tail}")
+    app.log("git: committed ${hash}")
+    git_ui_after(mut app, .Commit, repo.root, [])
+}
+
+/// The commit button (and Ctrl+Enter): commits the current scope; committing only untracked
+/// files asks first, because it stages every one of them.
+priv fn git_ui_commit(mut app: App, all: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let scope = git_ui_commit_scope(app.git)
+    let kind = if all && (scope.kind == GitUiCommitKind.Checked || scope.kind == GitUiCommitKind.Staged) {
+        if app.git.status.group(.Changes).len() > 0 { GitUiCommitKind.Tracked } else { scope.kind }
+    } else {
+        scope.kind
+    }
+    if kind == GitUiCommitKind.Nothing {
+        app.flash(if app.git.status.group(.Conflicts).len() > 0 { "Resolve the conflicts first" } else { "Nothing to commit" })
+        return
+    }
+    if app.git.message.trim().is_empty() && !app.git.amend {
+        app.flash("Type a commit message first")
+        return
+    }
+    if kind == GitUiCommitKind.Untracked {
+        let n = scope.untracked
+        let noun = if n == 1 { "file" } else { "files" }
+        git_ui_confirm(mut app, "Commit ${n} untracked ${noun}?", "Every untracked file gets staged and committed. Tick files in the list to commit only some of them.", "Stage and Commit", Msg.Git(.CommitAllUntracked))
+        return
+    }
+    git_ui_commit_as(mut app, kind)
+}
+
+// ---- remote operations ------------------------------------------------------------------------
+
+/// Starts fetch, pull, or push as a background job (one at a time).
+priv fn git_ui_remote(mut app: App, op: GitUiRemote) needs { std.sys.Process } {
+    let .Some(repo) = git_ui_repo(app) else {
+        app.flash("No git repository in this project")
+        return
+    }
+    if git_ui_busy(app) is .Some(running) {
+        app.flash("${git_ui_remote_name(running)} is still running")
+        return
+    }
+    let name = git_ui_remote_name(op)
+    let c: GitCmd = match op {
+        .Fetch => git_fetch_cmd(repo)
+        .Pull => git_pull_cmd(repo, false)
+        .Push => {
+            let remotes: Vec<str> = git_remotes(repo) ?? []
+            git_push_cmd(repo, app.git.status.branch, app.git.status.upstream, remotes.view_of(), false) catch {
+                GitError { message, .. } => {
+                    app.notify(.Error, "${name} failed: ${git_ui_first_line(message)}")
+                    return
+                }
+            }
+        }
+    }
+    let kind = match op {
+        .Fetch => "git.fetch"
+        .Pull => "git.pull"
+        .Push => "git.push"
+    }
+    let id = app.start_job(kind, c.command())
+    app.git.jobs.push((id, op))
+    let publish = op == GitUiRemote.Push && git_ui_needs_publish(app.git.status)
+    app.flash(if publish { "Publishing branch..." } else { "${name}ing..." })
+}
+
+/// What the sync button does now: pull when behind, push when ahead or unpublished, else fetch.
+priv fn git_ui_sync_op(s: GitStatus) -> GitUiRemote {
+    if s.behind > 0 { return .Pull }
+    if s.ahead > 0 || git_ui_needs_publish(s) { return .Push }
+    .Fetch
+}
+
+// ---- discarding ---------------------------------------------------------------------------------
+
+/// Asks before discarding `paths` of `root` (deleting them when `untracked`).
+priv fn git_ui_ask_discard(mut app: App, root: str, move paths: Vec<str>, untracked: bool) {
+    let n = paths.len()
+    if n == 0 { return }
+    let name = if n == 1 { chrome_base_name(git_ui_trim_dir(paths[0])) } else { "${n} files" }
+    let folder = n == 1 && paths[0].ends_with("/")
+    let (title, body, action) = if untracked {
+        (if folder { "Delete the untracked folder ${name}?" } else { "Delete ${name}?" }, "Git does not track it, so it cannot be restored.", if folder { "Delete Folder" } else { "Delete File" })
+    } else {
+        ("Discard changes in ${name}?", "The working copy goes back to the staged or committed version. This cannot be undone.", "Discard Changes")
+    }
+    git_ui_confirm(mut app, title, body, action, Msg.Git(.DiscardConfirmed { repo: root.clone(), paths, untracked }))
+}
+
+/// Discards (or deletes, for untracked files) after the user confirmed.
+priv fn git_ui_discard(mut app: App, root: str, paths: Vec<str>, untracked: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let repo = git_ui_repo_at(app, root)
+    if untracked {
+        git_clean(repo, paths.view_of()) catch { GitError { message, .. } => { git_ui_fail(mut app, "Delete", message); return } }
+    } else {
+        git_discard(repo, paths.view_of()) catch { GitError { message, .. } => { git_ui_fail(mut app, "Discard", message); return } }
+    }
+    let what = if paths.len() == 1 { chrome_base_name(git_ui_trim_dir(paths[0])) } else { "${paths.len()} files" }
+    app.flash(if untracked { "Deleted ${what}" } else { "Discarded changes in ${what}" })
+    git_ui_after(mut app, .Files, root, paths.view_of())
+}
+
+/// Applies a whole-file stage, unstage, or discard from a diff tab or the all-changes tab.
+priv fn git_ui_file_action(mut app: App, src: GitUiSrc, mode: GitApplyMode) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some((root, f, target)) = git_ui_src_file(app, src) else { return }
+    let repo = git_ui_repo_at(app, root)
+    let path = f.new_path.clone()
+    match mode {
+        .Stage => {
+            git_stage(repo, [path.clone()]) catch { GitError { message, .. } => { git_ui_fail(mut app, "Stage", message); return } }
+            app.flash("Staged ${path}")
+            git_ui_after(mut app, .Index, root, [path.clone()])
+        }
+        .Unstage => {
+            let paths = git_commit_paths(app.git.status, [path.clone()])
+            git_unstage(repo, paths.view_of()) catch { GitError { message, .. } => { git_ui_fail(mut app, "Unstage", message); return } }
+            app.flash("Unstaged ${path}")
+            git_ui_after(mut app, .Index, root, paths.view_of())
+        }
+        .Discard => git_ui_ask_discard(mut app, root, [path.clone()], target == GitUiTarget.Untracked)
+    }
+}
+
+/// Applies one hunk from a diff tab or the all-changes tab; discarding asks first.
+priv fn git_ui_hunk(mut app: App, src: GitUiSrc, hunk: u64, mode: GitApplyMode) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some((root, f, target)) = git_ui_src_file(app, src) else { return }
+    if hunk >= f.hunks.len() { return }
+    if mode == GitApplyMode.Discard {
+        let h = f.hunks[hunk]
+        let old_s = if h.old_start > 0 { h.old_start - 1 } else { 0 }
+        let new_s = if h.new_start > 0 { h.new_start - 1 } else { 0 }
+        let kind: DiffHunkKind = if h.old_len > 0 && h.new_len > 0 { .Modified } else if h.new_len > 0 { .Added } else { .Deleted }
+        let msg = Msg.Git(.DiscardHunkConfirmed {
+            repo: root.clone(), path: f.new_path.clone(),
+            old_start: old_s, old_end: old_s + h.old_len,
+            new_start: new_s, new_end: new_s + h.new_len,
+            kind, whole: target == GitUiTarget.Whole,
+        })
+        git_ui_confirm(mut app, "Discard this change in ${chrome_base_name(f.new_path)}?", "Lines ${h.new_start}-${h.new_start + h.new_len} go back to the base version. This cannot be undone.", "Discard Change", move msg)
+        return
+    }
+    let repo = git_ui_repo_at(app, root)
+    git_apply_hunk(repo, f, hunk, [], mode) catch {
+        GitError { message, .. } => {
+            git_ui_fail(mut app, "Apply change", message)
+            return
+        }
+    }
+    app.flash(if mode == GitApplyMode.Stage { "Staged a change in ${f.new_path}" } else { "Unstaged a change in ${f.new_path}" })
+    git_ui_after(mut app, .Index, root, [f.new_path.clone()])
+}
+
+/// Starts a 420 ms `DiffFade` ghost (stored in 0-based post-reload file lines) on open diff tabs
+/// and Combined Diff sections matching `(root, path)`, and pins the reverted range open.
+priv fn git_ui_start_revert_fade(mut app: App, root: str, path: str, old_start: u64, old_end: u64, new_start: u64, kind: DiffHunkKind) {
+    let old_len = old_end - old_start
+    let fade = DiffFade {
+        old_start,
+        old_end,
+        new_start,
+        new_end: new_start + old_len,
+        kind,
+        start_ns: app.now_ns,
+        active: true,
+    }
+    for i in 0..app.git.diffs.len() {
+        if app.git.diffs[i].repo == root && app.git.diffs[i].path == path {
+            app.git.diffs[i].fade = fade
+            app.git.diffs[i].model.pinned_new = .Some((new_start, new_start + old_len))
+            app.git.diffs[i].model.relayout()
+        }
+    }
+    if app.git.changes.repo == root {
+        for fi in 0..app.git.changes.files.len() {
+            if app.git.changes.files[fi].file.new_path == path {
+                app.git.changes.files[fi].fade = fade
+            }
+        }
+    }
+}
+
+/// Discards a hunk directly against full old/new texts (`diff_revert_hunk_text`, avoiding `-U3`
+/// merged-hunk ambiguity), reloads diff views, and starts Winc's 420 ms post-revert fade ghost.
+priv fn git_ui_discard_hunk(mut app: App, root: str, path: str, old_start: u64, old_end: u64, new_start: u64, new_end: u64, kind: DiffHunkKind, whole: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let repo = git_ui_repo_at(app, root)
+    let base_rev = if whole { "HEAD" } else { ":0" }
+    let .Some(old_text) = git_ui_read_blob(repo, base_rev, path) else {
+        app.notify(.Warning, "Could not read base version of ${path}")
+        return
+    }
+    let .Some(new_text) = git_ui_read_worktree(repo, path) else {
+        app.notify(.Warning, "Could not read working tree file ${path}")
+        return
+    }
+    let hunk = DiffHunk { old_start, old_end, new_start, new_end, kind }
+    let updated = diff_revert_hunk_text(old_text, new_text, hunk)
+    std.sys.write_text(std.path.join(repo.root, path), updated) catch {
+        e => {
+            git_ui_fail(mut app, "Discard change", "$e")
+            return
+        }
+    }
+    app.flash("Discarded a change in ${path}")
+    git_ui_after(mut app, .Files, root, [path.clone()])
+    git_ui_start_revert_fade(mut app, root, path, old_start, old_end, new_start, kind)
+}
+
+/// Returns `(hunk, pick)` for `DiffModel` hunk `hi` of `src` without moving or cloning the model.
+priv fn git_ui_src_hunk(app: App, src: GitUiSrc, hi: u64) -> Option<(DiffHunk, DiffHunkPick)> {
+    match src {
+        .Tab(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return .None }
+            if hi >= app.git.diffs[i].model.hunks.len() { return .None }
+            let hk = app.git.diffs[i].model.hunks[hi]
+            let pk = if hi < app.git.diffs[i].model.picks.len() { app.git.diffs[i].model.picks[hi] } else { DiffHunkPick.Skip }
+            .Some((hk, pk))
+        }
+        .Change(ci) => {
+            if ci >= app.git.changes.files.len() || hi >= app.git.changes.files[ci].model.hunks.len() { return .None }
+            let hk = app.git.changes.files[ci].model.hunks[hi]
+            let pk = if hi < app.git.changes.files[ci].model.picks.len() { app.git.changes.files[ci].model.picks[hi] } else { DiffHunkPick.Skip }
+            .Some((hk, pk))
+        }
+    }
+}
+
+/// Toggles staging or unstaging exact `DiffModel` hunk `hi` directly into the git index using
+/// Winc's 3-way `diff_stage_hunk_text` / `diff_unstage_hunk_text` (no `-U3` merged-hunk drift).
+priv fn git_ui_toggle_model_hunk(mut app: App, src: GitUiSrc, hi: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some((root, f, target)) = git_ui_src_file(app, src) else { return }
+    let path = f.new_path.clone()
+    let repo = git_ui_repo_at(app, root)
+    if target == GitUiTarget.Untracked {
+        git_ui_file_action(mut app, src, .Stage)
+        return
+    }
+    let .Some((hk, pick)) = git_ui_src_hunk(app, src, hi) else { return }
+    let head_text = git_ui_read_blob(repo, "HEAD", path) ?? ""
+    let index_text = git_ui_read_blob(repo, ":0", path) ?? head_text
+    let work_text = git_ui_read_worktree(repo, path) ?? ""
+    let next_index: str = match target {
+        .Whole => {
+            if pick == DiffHunkPick.Apply {
+                diff_unstage_hunk_text(head_text, index_text, work_text, hk)
+            } else {
+                diff_stage_hunk_text(head_text, index_text, work_text, hk)
+            }
+        }
+        .Unstaged => diff_stage_hunk_text(index_text, index_text, work_text, hk)
+        .Staged => diff_unstage_hunk_text(head_text, index_text, index_text, hk)
+        .Untracked | .Rev(_) | .Commit(_) => return
+    }
+    git_ui_write_index_blob(repo, path, next_index) catch {
+        GitError { message, .. } => {
+            git_ui_fail(mut app, "Stage change", message)
+            return
+        }
+    }
+    git_ui_after(mut app, .Index, root, [path])
+}
+
+/// Asks confirmation to revert exact `DiffModel` hunk `hi` (triggers 420 ms fade only on confirm).
+priv fn git_ui_ask_revert_model_hunk(mut app: App, src: GitUiSrc, hi: u64) {
+    let .Some((root, f, target)) = git_ui_src_file(app, src) else { return }
+    if target != GitUiTarget.Whole && target != GitUiTarget.Unstaged { return }
+    let .Some((hk, _)) = git_ui_src_hunk(app, src, hi) else { return }
+    let msg = Msg.Git(.DiscardHunkConfirmed {
+        repo: root.clone(), path: f.new_path.clone(),
+        old_start: hk.old_start, old_end: hk.old_end,
+        new_start: hk.new_start, new_end: hk.new_end,
+        kind: hk.kind, whole: target == GitUiTarget.Whole,
+    })
+    let l1 = hk.new_start + 1
+    let l2 = std.num.max(l1, hk.new_end)
+    let base_lbl = if target == GitUiTarget.Whole { "HEAD" } else { "the staged version" }
+    git_ui_confirm(mut app, "Revert this change in ${chrome_base_name(f.new_path)}?", "Lines ${l1}-${l2} go back to ${base_lbl}. This cannot be undone.", "Revert Change", move msg)
+}
+
+// ---- menus ----------------------------------------------------------------------------------------
+
+priv fn git_ui_item(label: str, ic: Option<Icon>, move msg: Msg) -> MenuItem {
+    MenuItem { label: label.clone(), icon: ic, msg: .Some(msg) }
+}
+
+priv fn git_ui_sep() -> MenuItem { MenuItem {} }
+
+/// The `⋯` menu of the panel header.
+priv fn git_ui_more_items(app: App) -> Vec<MenuItem> {
+    let s = app.git.status
+    let out: Vec<MenuItem> = []
+    out.push(git_ui_item("Fetch", .Some(.Fetch), Msg.Git(.Remote(.Fetch))))
+    out.push(git_ui_item(if s.behind > 0 { "Pull (${s.behind})" } else { "Pull" }, .Some(.Pull), Msg.Git(.Remote(.Pull))))
+    out.push(git_ui_item(if git_ui_needs_publish(s) { "Publish Branch" } else if s.ahead > 0 { "Push (${s.ahead})" } else { "Push" }, .Some(.Push), Msg.Git(.Remote(.Push))))
+    out.push(git_ui_sep())
+    out.push(git_ui_item("Stash Changes", .Some(.Download), Msg.Git(.StashPush { untracked: false })))
+    out.push(git_ui_item("Stash Including Untracked", .None, Msg.Git(.StashPush { untracked: true })))
+    if app.git.stashes.len() > 0 { out.push(git_ui_item("Pop Latest Stash", .None, Msg.Git(.StashPop(app.git.stashes[0].hash.clone())))) }
+    out.push(git_ui_sep())
+    out.push(git_ui_item("New Branch...", .Some(.Branch), Msg.Git(.NewBranch)))
+    out.push(git_ui_item(if app.git.worktrees_open { "Hide Worktrees" } else { "Worktrees..." }, .Some(.Folder), Msg.Git(.ToggleWorktrees)))
+    if s.head_unpushed() { out.push(git_ui_item("Undo Last Commit", .Some(.Discard), Msg.Git(.UndoCommit))) }
+    out.push(git_ui_sep())
+    out.push(git_ui_item("Stage All Changes", .Some(.Plus), Msg.Git(.StageAll)))
+    out.push(git_ui_item("Unstage All Changes", .Some(.Minus), Msg.Git(.UnstageAll)))
+    out
+}
+
+/// The context menu of a change row.
+priv fn git_ui_row_items(app: App, path: str, group: GitStatusGroup) -> Vec<MenuItem> {
+    let root = git_ui_root(app)
+    let abs = std.path.join(root, git_ui_trim_dir(path))
+    let folder = path.ends_with("/")
+    let deleted = app.git.status.entries.any { e => e.path == path && (e.worktree_state == GitChange.Deleted || (group == GitStatusGroup.Staged && e.index_state == GitChange.Deleted)) }
+    let out: Vec<MenuItem> = []
+    if !folder && !deleted { out.push(git_ui_item("Open File", .Some(.File), Msg.OpenPath(abs.clone()))) }
+    if !folder {
+        let target: GitUiTarget = match group {
+            .Staged => .Staged
+            .Untracked => .Untracked
+            .Changes | .Conflicts => .Unstaged
+        }
+        out.push(git_ui_item("Open Changes", .Some(.Diff), Msg.Git(.OpenDiff { path: path.clone(), target })))
+    }
+    out.push(git_ui_sep())
+    match group {
+        .Staged => out.push(git_ui_item("Unstage", .Some(.Minus), Msg.Git(.Unstage(path.clone()))))
+        .Changes | .Untracked | .Conflicts => out.push(git_ui_item(if group == GitStatusGroup.Conflicts { "Mark Resolved" } else { "Stage" }, .Some(.Plus), Msg.Git(.Stage(path.clone()))))
+    }
+    if group == GitStatusGroup.Changes || group == GitStatusGroup.Untracked {
+        let untracked = group == GitStatusGroup.Untracked
+        out.push(MenuItem { label: if untracked { "Delete File" } else { "Discard Changes" }, icon: .Some(.Discard), msg: .Some(Msg.Git(.Discard { path: path.clone(), untracked })), danger: true })
+    }
+    out.push(git_ui_sep())
+    out.push(git_ui_item("Copy Path", .Some(.Copy), Msg.Wb(.CopyText(abs.clone()))))
+    out.push(git_ui_item("Copy Relative Path", .None, Msg.Wb(.CopyText(git_ui_trim_dir(path)))))
+    out
+}
+
+/// The context menu of a branch row.
+priv fn git_ui_branch_items(name: str, remote: bool, current: bool) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    if !current {
+        let local = if remote { git_ui_strip_remote(name) } else { name.clone() }
+        out.push(git_ui_item(if remote { "Check Out as ${local}" } else { "Switch to ${name}" }, .Some(.Branch), Msg.Git(.Switch(local))))
+    }
+    out.push(git_ui_item("New Branch...", .Some(.Plus), Msg.Git(.NewBranch)))
+    out.push(git_ui_item("Copy Name", .Some(.Copy), Msg.Wb(.CopyText(name.clone()))))
+    if !remote && !current {
+        out.push(git_ui_sep())
+        out.push(MenuItem { label: "Delete Branch", icon: .Some(.Trash), msg: .Some(Msg.Git(.DeleteBranch(name.clone()))), danger: true })
+    }
+    out
+}
+
+/// A remote branch name without its remote (`origin/feat/x` -> `feat/x`).
+priv fn git_ui_strip_remote(name: str) -> str {
+    let at = std.text.find(name, "/") ?? name.len()
+    if at + 1 < name.len() { name[at + 1..name.len()].clone() } else { name.clone() }
+}
+
+/// The context menu of a stash row.
+priv fn git_ui_stash_items(hash: str) -> Vec<MenuItem> {
+    [
+        git_ui_item("Pop (Apply and Drop)", .Some(.Download), Msg.Git(.StashPop(hash.clone()))),
+        git_ui_item("Apply", .Some(.Check), Msg.Git(.StashApply(hash.clone()))),
+        git_ui_sep(),
+        MenuItem { label: "Drop", icon: .Some(.Trash), msg: .Some(Msg.Git(.StashDrop(hash.clone()))), danger: true },
+    ]
+}
+
+/// The index of the stash with `hash`.
+priv fn git_ui_stash_ix(app: App, hash: str) -> Option<u64> {
+    for s in app.git.stashes {
+        if s.hash == hash { return .Some(s.index) }
+    }
+    .None
+}
+
+// ---- branches and stashes ---------------------------------------------------------------------
+
+/// Switches to `name` (a local branch; git creates it from `origin/NAME` when only that exists).
+priv fn git_ui_switch(mut app: App, name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(repo) = git_ui_repo(app) else { return }
+    git_switch(repo, name) catch {
+        GitError { message, .. } => {
+            git_ui_fail(mut app, "Switch to ${name}", message)
+            return
+        }
+    }
+    app.notify(.Done, "Switched to ${name}")
+    git_ui_after(mut app, .All, repo.root, [])
+}
+
+/// Tracked changes (staged, unstaged, conflicts) a branch switch carries along.
+priv fn git_ui_dirty_count(s: GitStatus) -> u64 {
+    let n: u64 = 0
+    for e in s.entries {
+        if !e.untracked { n += 1 }
+    }
+    n
+}
+
+/// Creates the branch typed in the new-branch field and switches to it.
+priv fn git_ui_create_branch(mut app: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(repo) = git_ui_repo(app) else { return }
+    let name = app.git.new_branch.trim()
+    if name.is_empty() {
+        app.git.new_branch_error = "Type a branch name"
+        return
+    }
+    git_branch_create(repo, name, "", true) catch {
+        GitError { message, .. } => {
+            app.git.new_branch_error = git_ui_first_line(message)
+            return
+        }
+    }
+    app.git.new_branch = ""
+    app.git.new_branch_error = ""
+    app.git.new_branch_open = false
+    app.notify(.Done, "Created and switched to ${name}")
+    git_ui_after(mut app, .Commit, repo.root, [])
+}
+
+/// Runs `op` on the stash with `hash` (found by hash: indexes shift as stashes come and go).
+priv fn git_ui_stash_op(mut app: App, hash: str, op: GitUiStashOp) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(repo) = git_ui_repo(app) else { return }
+    let .Some(ix) = git_ui_stash_ix(app, hash) else {
+        app.notify(.Warning, "That stash is gone")
+        return
+    }
+    let (r, verb): (Result<(), GitError>, str) = match op {
+        .Pop => (try git_stash_pop(repo, ix), "Popped")
+        .Apply => (try git_stash_apply(repo, ix), "Applied")
+        .Drop => (try git_stash_drop(repo, ix), "Dropped")
+    }
+    if r.err() is .Some(e) {
+        git_ui_fail(mut app, "Stash", e.message)
+        git_ui_after(mut app, .All, repo.root, [])
+        return
+    }
+    app.flash("${verb} stash@{${ix}}")
+    git_ui_after(mut app, if op == GitUiStashOp.Drop { GitUiChange.Commit } else { GitUiChange.All }, repo.root, [])
+}
+
+// ---- scrolling ----------------------------------------------------------------------------------
+
+/// Height of a diff row (the diff font's line height) for the current editor font size.
+priv fn git_ui_diff_lh(app: App) -> f32 {
+    let s = std.num.max(9.0, app.font_size() - 1.0)
+    (s * 1.5).round()
+}
+
+/// About how many rows of `row_h` fit in a git tab below `chrome_h` points of its own header.
+priv fn git_ui_page_rows(app: App, row_h: f32, chrome_h: f32) -> u64 {
+    let panel = if app.panel_open { app.panel_h + CHROME_GAP } else { 0.0 }
+    let panes = if app.layout == PaneLayout.Column { std.num.max(app.panes.len(), 1).to_f32() } else { 1.0 }
+    let h = (app.win_h - CHROME_STATUS_H - CHROME_GAP - panel) / panes - CHROME_TOP_H - chrome_h
+    let n = (h / std.num.max(row_h, 1.0)).floor()
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+/// `(top, frac)` after scrolling `lines` rows from `top` (the fraction left over in `frac`
+/// carries to the next event), clamped so the last `page` rows stay reachable.
+priv fn git_ui_scrolled(top: u64, frac: f32, lines: f32, len: u64, page: u64) -> (u64, f32) {
+    let acc = frac + lines
+    let step = if acc > 0.0 { acc.floor() } else { acc.ceil() }
+    let max_top = if len > page { len - page } else { 0 }
+    let t = top.to_i64() + step.to_i64()
+    let nt: u64 = if t < 0 { 0 } else if t.to_u64() > max_top { max_top } else { t.to_u64() }
+    let clamped = nt.to_i64() != t
+    (nt, if clamped { 0.0 } else { acc - step })
+}
+
+/// Finalizes any in-flight fold animation on `m` & `fm` (committing a pending collapse).
+priv fn git_ui_finish_fold(mut m: DiffModel, mut fm: DiffFoldMotion) {
+    if fm.active {
+        let gap = fm.gap
+        let collapsing = !fm.expanding
+        fm.active = false
+        if collapsing { m.collapse_gap(gap) }
+    }
+}
+
+/// Scrolls `view` by a wheel delta of `dy` points with Winc smooth scroll glide; clears active
+/// hunk focus so the header counter tracks live scroll position.
+priv fn git_ui_scroll(mut app: App, view: GitUiView, dy: f32, precise: bool) needs { std.sys.Process } {
+    match view {
+        .Diff(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return }
+            let lh = git_ui_diff_lh(app)
+            let lines = if precise { dy / lh } else { dy / lh * 3.0 }
+            let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+            let max_s = app.git.diffs[i].model.max_scroll(page.to_f64())
+            let cur = app.git.diffs[i].glide.to
+            let target = cur + lines.to_f64()
+            let clamped = if target < 0.0 { 0.0 } else if target > max_s { max_s } else { target }
+            let dur = if precise { DIFF_WHEEL_PRECISE_NS } else { DIFF_WHEEL_GLIDE_NS }
+            app.git.diffs[i].glide.retarget(clamped, app.now_ns, dur)
+            app.git.diffs[i].pulse.focus = .None
+            git_ui_finish_fold(mut app.git.diffs[i].model, mut app.git.diffs[i].fold_motion)
+        }
+        .Changes => {
+            let lh = git_ui_diff_lh(app)
+            let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+            let px_dy = (if precise { dy } else { dy * 3.0 }).to_f64()
+            for fi in 0..app.git.changes.files.len() {
+                git_ui_finish_fold(mut app.git.changes.files[fi].model, mut app.git.changes.files[fi].fold_motion)
+                app.git.changes.files[fi].pulse.focus = .None
+            }
+            let total_h = git_ui_changes_total_height(app, lh)
+            let view_h = (page.to_f32() * lh).to_f64()
+            let max_px = if total_h > view_h * 0.6 { total_h - view_h * 0.6 } else { 0.0 }
+            let next = app.git.changes.glide.to + px_dy
+            let clamped = if next < 0.0 { 0.0 } else if next > max_px { max_px } else { next }
+            let dur = if precise { DIFF_WHEEL_PRECISE_NS } else { DIFF_WHEEL_GLIDE_NS }
+            app.git.changes.glide.retarget(clamped, app.now_ns, dur)
+        }
+        .Graph => {
+            let lines = if precise { dy / GIT_UI_ROW_H } else { dy / GIT_UI_ROW_H * 3.0 }
+            let page = git_ui_page_rows(app, GIT_UI_ROW_H, GIT_UI_GRAPH_CHROME_H)
+            let len = app.git.graph.rows.len()
+            let (top, frac) = git_ui_scrolled(app.git.graph.top, app.git.graph.frac, lines, len, page)
+            app.git.graph.top = top
+            app.git.graph.frac = frac
+            if app.git.graph.more && top + page * 2 >= len { git_ui_graph_more(mut app) }
+        }
+    }
+}
+
+/// Moves diff tab `id` to the next (`dir > 0`) or previous hunk with Winc's 125 ms smooth glide
+/// and 600 ms accent hunk jump pulse on both sides.
+priv fn git_ui_jump_change(mut app: App, id: u64, dir: i64) {
+    let .Some(i) = git_ui_diff_ix(app, id) else { return }
+    let lh = git_ui_diff_lh(app)
+    let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+    let nh = app.git.diffs[i].model.hunks.len()
+    if nh == 0 { return }
+    let focus_opt = app.git.diffs[i].pulse.focus
+    let cur_pos = app.git.diffs[i].glide.to
+    let cur = if focus_opt is .Some(f) && f < nh { f } else { app.git.diffs[i].model.current_hunk(cur_pos, page.to_f64()) }
+    let target_h: Option<u64> = if dir > 0 {
+        if focus_opt.is_none() && app.git.diffs[i].model.hunk_pos(0) > cur_pos + 3.0 {
+            .Some(0)
+        } else if cur + 1 < nh {
+            .Some(cur + 1)
+        } else {
+            .None
+        }
+    } else {
+        if cur > 0 { .Some(cur - 1) } else { .None }
+    }
+    let .Some(hi) = target_h else {
+        app.flash(if dir > 0 { "No more changes below" } else { "No more changes above" })
+        return
+    }
+    let hp = app.git.diffs[i].model.hunk_pos(hi)
+    let desired = if hp > 3.0 { hp - 3.0 } else { 0.0 }
+    let max_s = app.git.diffs[i].model.max_scroll(page.to_f64())
+    let clamped = if desired > max_s { max_s } else { desired }
+    let now = app.now_ns
+    app.git.diffs[i].glide.retarget(clamped, now, DIFF_GLIDE_NS)
+    app.git.diffs[i].pulse = DiffPulse { hunk: hi, start_ns: now, active: true, focus: .Some(hi) }
+}
+
+/// Steps diff tab `id` to the previous (`dir < 0`) or next (`dir > 0`) changed file in `git.status`
+/// (stops at ends with flash message, clears `pinned_new`, lands on hunk 0 or last hunk — matching Winc).
+priv fn git_ui_step_file(mut app: App, id: u64, dir: i64) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(i) = git_ui_diff_ix(app, id) else { return }
+    let cur_path = app.git.diffs[i].path.clone()
+    let entries = app.git.status.entries
+    if entries.is_empty() { return }
+    let paths: Vec<(str, GitUiTarget)> = []
+    for e in entries {
+        if e.path.ends_with("/") { continue }
+        let tg: GitUiTarget = if e.untracked { .Untracked } else { .Whole }
+        paths.push((e.path.clone(), tg))
+    }
+    if paths.is_empty() { return }
+    let cur_ix: u64 = 0
+    for k in 0..paths.len() {
+        if paths[k].0 == cur_path { cur_ix = k; break }
+    }
+    if dir > 0 && cur_ix + 1 >= paths.len() {
+        app.flash("Already at the last changed file")
+        return
+    }
+    if dir < 0 && cur_ix == 0 {
+        app.flash("Already at the first changed file")
+        return
+    }
+    let next_ix: u64 = if dir > 0 { cur_ix + 1 } else { cur_ix - 1 }
+    app.git.diffs[i].path = paths[next_ix].0.clone()
+    app.git.diffs[i].target = paths[next_ix].1.clone()
+    app.git.diffs[i].model.pinned_new = .None
+    app.git.diffs[i].glide.snap(0.0)
+    app.git.diffs[i].scroll_x = 0.0
+    app.git.diffs[i].pulse = DiffPulse {}
+    app.git.diffs[i].fade = DiffFade {}
+    app.git.diffs[i].fold_motion = DiffFoldMotion {}
+    let env = app.git.repo_env.clone()
+    let langs = app.langs
+    let tab_size = app.settings.tab_size
+    git_ui_load_diff(env, langs, tab_size, mut app.git.diffs[i])
+    let nh = app.git.diffs[i].model.hunks.len()
+    if nh > 0 {
+        let land_h: u64 = if dir > 0 { 0 } else { nh - 1 }
+        let hp = app.git.diffs[i].model.hunk_pos(land_h)
+        let lh = git_ui_diff_lh(app)
+        let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+        let max_s = app.git.diffs[i].model.max_scroll(page.to_f64())
+        let desired = if hp > 3.0 { hp - 3.0 } else { 0.0 }
+        app.git.diffs[i].glide.snap(if desired > max_s { max_s } else { desired })
+        app.git.diffs[i].pulse = DiffPulse { hunk: land_h, start_ns: app.now_ns, active: true, focus: .Some(land_h) }
+    }
+}
+
+/// Toggles one unchanged-lines gap with Winc's 160 ms ease-out animation (finalizing any
+/// in-flight collapse first so a prior gap is never abandoned).
+priv fn git_ui_toggle_gap(mut app: App, src: GitUiSrc, gap: u64) {
+    match src {
+        .Tab(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return }
+            git_ui_finish_fold(mut app.git.diffs[i].model, mut app.git.diffs[i].fold_motion)
+            let already_open = app.git.diffs[i].model.expanded.contains(gap)
+            if already_open {
+                app.git.diffs[i].fold_motion = DiffFoldMotion { gap, expanding: false, start_ns: app.now_ns, active: true }
+            } else {
+                app.git.diffs[i].model.expand_gap(gap)
+                app.git.diffs[i].fold_motion = DiffFoldMotion { gap, expanding: true, start_ns: app.now_ns, active: true }
+            }
+        }
+        .Change(ci) => {
+            if ci >= app.git.changes.files.len() { return }
+            git_ui_finish_fold(mut app.git.changes.files[ci].model, mut app.git.changes.files[ci].fold_motion)
+            let already_open = app.git.changes.files[ci].model.expanded.contains(gap)
+            if already_open {
+                app.git.changes.files[ci].fold_motion = DiffFoldMotion { gap, expanding: false, start_ns: app.now_ns, active: true }
+            } else {
+                app.git.changes.files[ci].model.expand_gap(gap)
+                app.git.changes.files[ci].fold_motion = DiffFoldMotion { gap, expanding: true, start_ns: app.now_ns, active: true }
+            }
+        }
+    }
+}
+
+/// Animated open fraction `[0, 1]` of Combined Diff file section `key` at `app.now_ns`.
+priv fn git_ui_section_open(app: App, key: str) -> f32 {
+    for sf in app.git.changes.section_folds {
+        if sf.key == key { return sf.open_factor(app.now_ns) }
+    }
+    if app.git.changes.collapsed.contains(key) { 0.0 } else { 1.0 }
+}
+
+/// Toggles folding of one Combined Diff section with a 160 ms ease-out animation and clamps scroll.
+priv fn git_ui_toggle_change_fold(mut app: App, k: str) {
+    let was_closed = app.git.changes.collapsed.contains(k)
+    if was_closed {
+        app.git.changes.collapsed.retain { x => x != k }
+    } else {
+        app.git.changes.collapsed.push(k.clone())
+    }
+    app.git.changes.section_folds.retain { sf => sf.key != k }
+    app.git.changes.section_folds.push(DiffSectionFold { key: k.clone(), expanding: was_closed, start_ns: app.now_ns })
+    git_ui_clamp_changes_scroll(mut app)
+}
+
+/// Total height in pixels of the Combined Project Diff stacked sections (including animated folds).
+priv fn git_ui_changes_total_height(app: App, lh: f32) -> f64 {
+    let c = app.git.changes
+    let y: f64 = 0.0
+    for fi in 0..c.files.len() {
+        let f = c.files[fi]
+        let key = git_ui_change_key(f)
+        let open = git_ui_section_open(app, key)
+        if fi > 0 {
+            let prev_key = git_ui_change_key(c.files[fi - 1])
+            let prev_open = git_ui_section_open(app, prev_key)
+            y += (1.0 + (lh - 1.0) * prev_open).to_f64()
+        }
+        y += DIFF_SECTION_H.to_f64()
+        let body_h = git_ui_section_body_height(app, f, lh)
+        y += (body_h * open).to_f64()
+    }
+    y
+}
+
+/// Unfolded body height in pixels of one Combined Project Diff file section (accounting for any
+/// active 160 ms unchanged-region `fold_motion` so subsequent sections slide smoothly!).
+priv fn git_ui_section_body_height(app: App, f: GitUiChangeFile, lh: f32) -> f32 {
+    if f.file.binary || f.file.skipped || f.file.combined { return 28.0 }
+    let rows = if f.model.unified { f.model.unified_rows.len() } else { std.num.max(f.model.left_rows.len(), f.model.right_rows.len()) }
+    if rows == 0 { return 28.0 }
+    let base = rows.to_f32() * lh
+    let shift = diff_fold_shift(f.model, f.fold_motion, true, f.model.unified, lh, app.now_ns)
+    if shift.active { std.num.max(lh, base - shift.hidden_px) } else { base }
+}
+
+/// Index of the topmost visible file section in Combined Project Diff at the current scroll position.
+priv fn git_ui_changes_top_file(app: App) -> Option<u64> {
+    let c = app.git.changes
+    if c.files.is_empty() { return .None }
+    let lh = git_ui_diff_lh(app)
+    let scroll_y = c.glide.sample(app.now_ns)
+    let sec_y: f64 = 0.0
+    let best: u64 = 0
+    for fi in 0..c.files.len() {
+        let f = c.files[fi]
+        let open = git_ui_section_open(app, git_ui_change_key(f))
+        if fi > 0 {
+            let prev_open = git_ui_section_open(app, git_ui_change_key(c.files[fi - 1]))
+            sec_y += (1.0 + (lh - 1.0) * prev_open).to_f64()
+        }
+        if sec_y <= scroll_y + 1.0 { best = fi } else { break }
+        sec_y += DIFF_SECTION_H.to_f64() + (git_ui_section_body_height(app, f, lh) * open).to_f64()
+    }
+    .Some(best)
+}
+
+/// Jumps to previous (`dir < 0`) or next (`dir > 0`) hunk across all files in Combined Project Diff.
+priv fn git_ui_jump_changes_hunk(mut app: App, dir: i64) {
+    let c = app.git.changes
+    if c.files.is_empty() { return }
+    let lh = git_ui_diff_lh(app)
+    let targets: Vec<(u64, u64, f64)> = []
+    let y: f64 = 0.0
+    for fi in 0..c.files.len() {
+        let f = c.files[fi]
+        let key = git_ui_change_key(f)
+        let open = git_ui_section_open(app, key)
+        if fi > 0 {
+            let prev_open = git_ui_section_open(app, git_ui_change_key(c.files[fi - 1]))
+            y += (1.0 + (lh - 1.0) * prev_open).to_f64()
+        }
+        let body_y = y + DIFF_SECTION_H.to_f64()
+        if open > 0.01 && !f.file.binary {
+            for hi in 0..f.model.hunks.len() {
+                let hp = f.model.hunk_pos(hi) * lh.to_f64() * open.to_f64()
+                targets.push((fi, hi, body_y + hp))
+            }
+        }
+        y = body_y + (git_ui_section_body_height(app, f, lh) * open).to_f64()
+    }
+    if targets.is_empty() { return }
+    let cur_y = c.glide.to + (DIFF_SECTION_H + lh * 2.0).to_f64()
+    let pick: Option<u64> = .None
+    if dir > 0 {
+        for ti in 0..targets.len() {
+            if targets[ti].2 > cur_y + 2.0 { pick = .Some(ti); break }
+        }
+    } else {
+        for ti in 0..targets.len() {
+            if targets[ti].2 + 2.0 < cur_y { pick = .Some(ti) }
+        }
+    }
+    let .Some(ti) = pick else {
+        app.flash(if dir > 0 { "No more changes below" } else { "No more changes above" })
+        return
+    }
+    let (fi, hi, ty) = targets[ti]
+    let desired = if ty > (DIFF_SECTION_H + lh * 2.0).to_f64() { ty - (DIFF_SECTION_H + lh * 2.0).to_f64() } else { 0.0 }
+    app.git.changes.glide.retarget(desired, app.now_ns, DIFF_GLIDE_NS)
+    app.git.changes.focus_file = fi
+    app.git.changes.focus_hunk = hi
+    app.git.changes.files[fi].pulse = DiffPulse { hunk: hi, start_ns: app.now_ns, active: true, focus: .Some(hi) }
+}
+
+/// Computes horizontal scroll upper bound for `view` (clamping `scroll_x` cleanly like Winc).
+priv fn git_ui_max_scroll_x(app: App, view: GitUiView) -> f32 {
+    let cw = std.num.max(6.0, (app.font_size() - 1.0) * 0.6)
+    let (body_w, _) = git_ui_body_dims(app, GIT_UI_DIFF_CHROME_H)
+    match view {
+        .Diff(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return 0.0 }
+            let m = app.git.diffs[i].model
+            let pane_w = if m.unified { std.num.max(120.0, body_w - 110.0) } else { std.num.max(80.0, (body_w - 150.0) * std.num.min(app.git.split_ratio, 1.0 - app.git.split_ratio)) }
+            diff_max_scroll_x(m, cw, pane_w)
+        }
+        .Changes => {
+            let widest: u64 = 0
+            for f in app.git.changes.files {
+                if f.model.widest_cols > widest { widest = f.model.widest_cols }
+            }
+            let pane_w = if app.git.changes.unified { std.num.max(120.0, body_w - 122.0) } else { std.num.max(80.0, (body_w - 162.0) * 0.5) }
+            std.num.max(0.0, widest.to_f32() * cw - pane_w + DIFF_TEXT_PAD + cw * 8.0)
+        }
+        .Graph => 0.0
+    }
+}
+
+/// Whether any diff tab or the Project Combined Diff view has an active animation in flight.
+priv fn git_ui_animating(app: App) -> bool {
+    let now = app.now_ns
+    for d in app.git.diffs {
+        if d.glide.is_active(now) || d.pulse.is_active(now) || d.fade.is_active(now) || d.fold_motion.is_active(now) {
+            return true
+        }
+    }
+    let c = app.git.changes
+    if c.glide.is_active(now) { return true }
+    for sf in c.section_folds {
+        if sf.is_active(now) { return true }
+    }
+    for f in c.files {
+        if f.pulse.is_active(now) || f.fade.is_active(now) || f.fold_motion.is_active(now) { return true }
+    }
+    false
+}
+
+// ---- hooks --------------------------------------------------------------------------------------
+
+/// Discovers repositories under the project root and loads their status, branches, and stashes.
+pub fn git_ui_open(mut app: App) needs { std.sys.Fs, std.sys.Process } {
+    app.git.repos = git_discover_repos(app.root, 3)
+    if app.git.repo_ix >= app.git.repos.len() { app.git.repo_ix = 0 }
+    git_ui_refresh_all(mut app)
+}
+
+/// Handles a `Msg.Git` message.
+pub fn git_ui_on(mut app: App, move m: GitMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move m {
+        .Refresh => {
+            git_ui_open(mut app)
+            git_ui_after(mut app, .All, git_ui_root(app), [])
+            app.flash("Git: refreshed")
+        }
+        .SelectRepo(i) => {
+            if i < app.git.repos.len() {
+                app.git.repo_ix = i
+                app.git.repos_open = false
+                app.git.checked = []
+                app.git.branch_sel = ""
+                git_ui_after(mut app, .All, git_ui_root(app), [])
+            }
+        }
+        .ToggleRepos => app.git.repos_open = !app.git.repos_open && app.git.repos.len() > 1
+        .CommitText(s) => app.git.message = s
+        .ToggleAmend => {
+            app.git.amend = !app.git.amend
+            if app.git.amend && app.git.status.unborn() {
+                app.git.amend = false
+                app.flash("There is no commit to amend yet")
+            }
+        }
+        .Commit => git_ui_commit(mut app, false)
+        .CommitAll => git_ui_commit(mut app, true)
+        .CommitAllUntracked => git_ui_commit_as(mut app, .Untracked)
+        .Remote(op) => git_ui_remote(mut app, op)
+        .Sync => git_ui_remote(mut app, git_ui_sync_op(app.git.status))
+        .MoreMenu { x, y } => {
+            let items = git_ui_more_items(app)
+            app.menu = .Some(ContextMenu { x, y, items })
+        }
+        .RowMenu { path, group, x, y } => {
+            let items = git_ui_row_items(app, path, group)
+            app.menu = .Some(ContextMenu { x, y, items })
+        }
+        .ShowGraph => {
+            git_ui_load_graph(mut app)
+            git_ui_show_tab(mut app, .Graph)
+        }
+        .ShowChanges => {
+            git_ui_load_changes(mut app)
+            git_ui_show_tab(mut app, .Changes)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .Check(p) => {
+            if app.git.checked.contains(p) { app.git.checked.retain { x => x != p } } else { app.git.checked.push(p) }
+        }
+        .Stage(p) => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            git_stage(repo, [p.clone()]) catch { GitError { message, .. } => { git_ui_fail(mut app, "Stage", message); return } }
+            git_ui_after(mut app, .Index, repo.root, [p.clone()])
+        }
+        .Unstage(p) => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            let paths = git_commit_paths(app.git.status, [p.clone()])
+            git_unstage(repo, paths.view_of()) catch { GitError { message, .. } => { git_ui_fail(mut app, "Unstage", message); return } }
+            git_ui_after(mut app, .Index, repo.root, paths.view_of())
+        }
+        .Discard { path, untracked } => {
+            let root = git_ui_root(app)
+            if !root.is_empty() { git_ui_ask_discard(mut app, root, [path], untracked) }
+        }
+        .DiscardConfirmed { repo, paths, untracked } => git_ui_discard(mut app, repo, paths, untracked)
+        .StageAll => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            git_stage(repo, ["."]) catch { GitError { message, .. } => { git_ui_fail(mut app, "Stage all", message); return } }
+            git_ui_after(mut app, .Index, repo.root, [])
+        }
+        .UnstageAll => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            git_unstage(repo, ["."]) catch { GitError { message, .. } => { git_ui_fail(mut app, "Unstage all", message); return } }
+            git_ui_after(mut app, .Index, repo.root, [])
+        }
+        .OpenDiff { path, target } => {
+            let root = git_ui_root(app)
+            if !root.is_empty() {
+                git_ui_open_diff(mut app, root, path, move target)
+                app_focus_editor(mut app, mut cmds)
+            }
+        }
+        .Fold(g) => {
+            if app.git.folded.contains(g) { app.git.folded.retain { x => x != g } } else { app.git.folded.push(g) }
+        }
+        .ToggleBranches => app.git.branches_open = !app.git.branches_open
+        .ToggleStashes => app.git.stashes_open = !app.git.stashes_open
+        .ToggleWorktrees => app.git.worktrees_open = !app.git.worktrees_open
+        .FoldBranch(k) => {
+            if app.git.branch_folds.contains(k) { app.git.branch_folds.retain { x => x != k } } else { app.git.branch_folds.push(k) }
+        }
+        .SelectBranch(k) => app.git.branch_sel = k
+        .Switch(name) => {
+            let n = git_ui_dirty_count(app.git.status)
+            if n == 0 {
+                git_ui_switch(mut app, name)
+                return
+            }
+            let what = if n == 1 { "1 uncommitted change" } else { "${n} uncommitted changes" }
+            app.dialog = .Some(Dialog {
+                title: "Switch to ${name}?"
+                body: "You have ${what}. Git carries them over to ${name}, or refuses if they conflict with it. Commit or stash them first to keep them on this branch."
+                buttons: [
+                    DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+                    DialogButton { label: "Stash Changes", kind: .Normal, msg: Msg.Git(.StashPush { untracked: false }) },
+                    DialogButton { label: "Switch", kind: .Primary, msg: Msg.Git(.SwitchConfirmed(name.clone())) },
+                ]
+            })
+        }
+        .SwitchConfirmed(name) => git_ui_switch(mut app, name)
+        .BranchMenu { name, remote, current, x, y } => {
+            app.git.branch_sel = if remote { "R:${name}" } else { "L:${name}" }
+            app.menu = .Some(ContextMenu { x, y, items: git_ui_branch_items(name, remote, current) })
+        }
+        .DeleteBranch(name) => git_ui_confirm(mut app, "Delete branch ${name}?", "Git refuses when the branch has commits no other branch contains.", "Delete Branch", Msg.Git(.DeleteBranchConfirmed { name: name.clone(), force: false }))
+        .DeleteBranchConfirmed { name, force } => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            git_branch_delete(repo, name, force) catch {
+                GitError { message, .. } => {
+                    if !force && message.contains("not fully merged") {
+                        git_ui_confirm(mut app, "${name} is not fully merged", "Its commits are on no other branch. Deleting it loses them unless you note the hash.", "Delete Anyway", Msg.Git(.DeleteBranchConfirmed { name: name.clone(), force: true }))
+                    } else {
+                        git_ui_fail(mut app, "Delete ${name}", message)
+                    }
+                    return
+                }
+            }
+            app.flash("Deleted branch ${name}")
+            git_ui_after(mut app, .Commit, repo.root, [])
+        }
+        .NewBranch => {
+            app.git.new_branch_open = true
+            app.git.branches_open = true
+            app.git.new_branch_error = ""
+            app.side = .Git
+            app.side_open = true
+            cmds.focus(git_ui_new_branch_id())
+        }
+        .NewBranchText(s) => {
+            let name = s.trim()
+            let r: Result<(), GitError> = try git_check_branch_name(name)
+            app.git.new_branch_error = if name.is_empty() { "" } else if r.err() is .Some(e) { e.message.clone() } else { "" }
+            app.git.new_branch = s
+        }
+        .NewBranchCreate => git_ui_create_branch(mut app)
+        .NewBranchCancel => {
+            app.git.new_branch_open = false
+            app.git.new_branch = ""
+            app.git.new_branch_error = ""
+        }
+        .StashPush { untracked } => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            let saved = git_stash_push(repo, "", untracked) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Stash", message)
+                    return
+                }
+            }
+            if !saved {
+                app.flash("No local changes to stash")
+                return
+            }
+            app.notify(.Done, if untracked { "Stashed changes, untracked files included" } else { "Stashed changes" })
+            app.git.stashes_open = true
+            git_ui_after(mut app, .All, repo.root, [])
+        }
+        .StashPop(h) => git_ui_stash_op(mut app, h, .Pop)
+        .StashApply(h) => git_ui_stash_op(mut app, h, .Apply)
+        .StashDrop(h) => {
+            let .Some(ix) = git_ui_stash_ix(app, h) else { return }
+            git_ui_confirm(mut app, "Drop stash@{${ix}}?", "Its changes are deleted. This cannot be undone.", "Drop Stash", Msg.Git(.StashDropConfirmed(h.clone())))
+        }
+        .StashDropConfirmed(h) => git_ui_stash_op(mut app, h, .Drop)
+        .StashMenu { hash, x, y } => app.menu = .Some(ContextMenu { x, y, items: git_ui_stash_items(hash) })
+        .UndoCommit => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            if !app.git.status.head_unpushed() {
+                app.flash("The last commit is already pushed; undo it from a terminal if you must")
+                return
+            }
+            let u = git_undo_last_commit(repo) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Undo commit", message)
+                    return
+                }
+            }
+            if app.git.message.trim().is_empty() { app.git.message = u.message.clone() }
+            app.notify(.Done, "Undid ${git_ui_short(u.hash)}; its changes are staged")
+            git_ui_after(mut app, .Commit, repo.root, [])
+        }
+        .WorktreePath(s) => app.git.wt_path = s
+        .WorktreeBranch(s) => app.git.wt_branch = s
+        .WorktreeAdd => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            let path = app.git.wt_path.trim()
+            let branch = app.git.wt_branch.trim()
+            if path.is_empty() {
+                app.flash("Enter a folder for the new worktree")
+                return
+            }
+            let exists = app.git.branches.any { b => !b.remote && b.name == branch }
+            git_worktree_add(repo, path, branch, !branch.is_empty() && !exists) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Add worktree", message)
+                    return
+                }
+            }
+            app.git.wt_path = ""
+            app.git.wt_branch = ""
+            app.notify(.Done, "Added worktree ${path}")
+            git_ui_refresh_all(mut app)
+        }
+        .WorktreeRemove(path) => git_ui_confirm(mut app, "Remove the worktree ${chrome_base_name(path)}?", "Git deletes the folder ${path}. It refuses when the worktree has uncommitted changes.", "Remove Worktree", Msg.Git(.WorktreeRemoveConfirmed(path.clone())))
+        .WorktreeRemoveConfirmed(path) => {
+            let .Some(repo) = git_ui_repo(app) else { return }
+            git_worktree_remove(repo, path, false) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Remove worktree", message)
+                    return
+                }
+            }
+            app.flash("Removed worktree ${path}")
+            git_ui_refresh_all(mut app)
+        }
+        .Hunk { src, hunk, mode } => git_ui_hunk(mut app, src, hunk, mode)
+        .DiscardHunkConfirmed { repo, path, old_start, old_end, new_start, new_end, kind, whole } => git_ui_discard_hunk(mut app, repo, path, old_start, old_end, new_start, new_end, kind, whole)
+        .FileAction { src, mode } => git_ui_file_action(mut app, src, mode)
+        .ReloadTab(id) => {
+            if git_ui_diff_ix(app, id) is .Some(i) {
+                let env = app.git.repo_env.clone()
+                let langs = app.langs
+                let tab_size = app.settings.tab_size
+                git_ui_load_diff(env, langs, tab_size, mut app.git.diffs[i])
+            }
+        }
+        .JumpChange { id, dir } => git_ui_jump_change(mut app, id, dir)
+        .Scroll { view, dy, precise } => git_ui_scroll(mut app, view, dy, precise)
+        .FoldChange(k) => git_ui_toggle_change_fold(mut app, k)
+        .ReloadChanges => git_ui_load_changes(mut app)
+        .DiffToggleLayout(opt_id) => {
+            match opt_id {
+                .Some(id) => {
+                    if git_ui_diff_ix(app, id) is .Some(i) {
+                        git_ui_finish_fold(mut app.git.diffs[i].model, mut app.git.diffs[i].fold_motion)
+                        let anchor_line = app.git.diffs[i].model.new_line_at_scroll(app.git.diffs[i].glide.to)
+                        app.git.diffs[i].model.toggle_unified()
+                        let target_row = app.git.diffs[i].model.row_of(true, anchor_line).to_f64()
+                        let new_pos = app.git.diffs[i].model.pos_of(true, target_row)
+                        app.git.diffs[i].glide.snap(std.num.max(0.0, new_pos))
+                    }
+                }
+                .None => {
+                    app.git.changes.unified = !app.git.changes.unified
+                    for fi in 0..app.git.changes.files.len() {
+                        git_ui_finish_fold(mut app.git.changes.files[fi].model, mut app.git.changes.files[fi].fold_motion)
+                        app.git.changes.files[fi].model.unified = app.git.changes.unified
+                        app.git.changes.files[fi].model.relayout()
+                    }
+                    git_ui_clamp_changes_scroll(mut app)
+                }
+            }
+        }
+        .DiffToggleCollapse(opt_id) => {
+            match opt_id {
+                .Some(id) => {
+                    if git_ui_diff_ix(app, id) is .Some(i) {
+                        app.git.diffs[i].model.pinned_new = .None
+                        app.git.diffs[i].model.toggle_collapse()
+                        app.git.diffs[i].fold_motion.active = false
+                    }
+                }
+                .None => {
+                    app.git.changes.collapse = !app.git.changes.collapse
+                    for fi in 0..app.git.changes.files.len() {
+                        app.git.changes.files[fi].model.collapse = app.git.changes.collapse
+                        app.git.changes.files[fi].model.expanded.clear()
+                        app.git.changes.files[fi].model.relayout()
+                        app.git.changes.files[fi].fold_motion.active = false
+                    }
+                    git_ui_clamp_changes_scroll(mut app)
+                }
+            }
+        }
+        .DiffToggleGap { src, gap } => git_ui_toggle_gap(mut app, src, gap)
+        .DiffStepFile { id, dir } => git_ui_step_file(mut app, id, dir)
+        .DiffSplitDrag { kind, dx, body_width, .. } => {
+            let bw = std.num.max(200.0, body_width)
+            match kind {
+                .Start => {
+                    app.git.split_drag_start = app.git.split_ratio
+                    app.git.split_dragging = true
+                }
+                .Move => {
+                    let next = app.git.split_drag_start + dx / bw
+                    app.git.split_ratio = std.num.max(0.2, std.num.min(0.8, next))
+                    app.git.split_dragging = true
+                }
+                .End | .Cancel => {
+                    app.git.split_dragging = false
+                }
+            }
+        }
+        .DiffResetSplit(_) => {
+            app.git.split_ratio = 0.5
+            app.git.split_dragging = false
+        }
+        .DiffScrollTo { view, pos, animate } => {
+            match view {
+                .Diff(id) => {
+                    if git_ui_diff_ix(app, id) is .Some(i) {
+                        let lh = git_ui_diff_lh(app)
+                        let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+                        let max_s = app.git.diffs[i].model.max_scroll(page.to_f64())
+                        let p = if pos < 0.0 { 0.0 } else if pos > max_s { max_s } else { pos }
+                        app.git.diffs[i].pulse.focus = .None
+                        if animate { app.git.diffs[i].glide.retarget(p, app.now_ns, DIFF_GLIDE_NS) } else { app.git.diffs[i].glide.snap(p) }
+                    }
+                }
+                .Changes => {
+                    let lh = git_ui_diff_lh(app)
+                    let page = git_ui_page_rows(app, lh, GIT_UI_DIFF_CHROME_H)
+                    let total_h = git_ui_changes_total_height(app, lh)
+                    let view_h = (page.to_f32() * lh).to_f64()
+                    let max_px = if total_h > view_h * 0.6 { total_h - view_h * 0.6 } else { 0.0 }
+                    let p = if pos < 0.0 { 0.0 } else if pos > max_px { max_px } else { pos }
+                    if animate { app.git.changes.glide.retarget(p, app.now_ns, DIFF_GLIDE_NS) } else { app.git.changes.glide.snap(p) }
+                }
+                .Graph => {}
+            }
+        }
+        .DiffScrollX { view, dx } => {
+            let max_x = git_ui_max_scroll_x(app, view)
+            match view {
+                .Diff(id) => {
+                    if git_ui_diff_ix(app, id) is .Some(i) {
+                        let next = app.git.diffs[i].scroll_x + dx
+                        app.git.diffs[i].scroll_x = std.num.max(0.0, std.num.min(max_x, next))
+                    }
+                }
+                .Changes => {
+                    let next = app.git.changes.scroll_x + dx
+                    app.git.changes.scroll_x = std.num.max(0.0, std.num.min(max_x, next))
+                }
+                .Graph => {}
+            }
+        }
+        .DiffScrollXTo { view, x } => {
+            let max_x = git_ui_max_scroll_x(app, view)
+            let clamped = std.num.max(0.0, std.num.min(max_x, x))
+            match view {
+                .Diff(id) => { if git_ui_diff_ix(app, id) is .Some(i) { app.git.diffs[i].scroll_x = clamped } }
+                .Changes => app.git.changes.scroll_x = clamped
+                .Graph => {}
+            }
+        }
+        .DiffClearFocus(view) => {
+            match view {
+                .Diff(id) => {
+                    if git_ui_diff_ix(app, id) is .Some(i) {
+                        app.git.diffs[i].pulse.focus = .None
+                        app.git.diffs[i].pulse.active = false
+                    }
+                }
+                .Changes => {
+                    for fi in 0..app.git.changes.files.len() {
+                        app.git.changes.files[fi].pulse.focus = .None
+                        app.git.changes.files[fi].pulse.active = false
+                    }
+                }
+                .Graph => {}
+            }
+        }
+        .DiffFoldAllChanges => {
+            let all_closed = app.git.changes.files.len() > 0 && app.git.changes.collapsed.len() >= app.git.changes.files.len()
+            app.git.changes.collapsed.clear()
+            app.git.changes.section_folds.clear()
+            for f in app.git.changes.files {
+                let k = git_ui_change_key(f)
+                if !all_closed { app.git.changes.collapsed.push(k.clone()) }
+                app.git.changes.section_folds.push(DiffSectionFold { key: k, expanding: all_closed, start_ns: app.now_ns })
+            }
+            git_ui_clamp_changes_scroll(mut app)
+        }
+        .DiffJumpChanges(dir) => git_ui_jump_changes_hunk(mut app, dir)
+        .DiffExitCombined => {
+            if git_ui_changes_top_file(app) is .Some(fi) && fi < app.git.changes.files.len() {
+                let f = app.git.changes.files[fi]
+                let root = app.git.changes.repo.clone()
+                if !root.is_empty() {
+                    let tg: GitUiTarget = if f.target == GitUiTarget.Untracked { .Untracked } else { .Whole }
+                    git_ui_open_diff(mut app, root, f.file.new_path.clone(), move tg)
+                    app_focus_editor(mut app, mut cmds)
+                }
+            }
+        }
+        .DiffToggleHunkCheck { src, hunk } => git_ui_toggle_model_hunk(mut app, src, hunk)
+        .DiffRevertHunk { src, hunk } => git_ui_ask_revert_model_hunk(mut app, src, hunk)
+        .GraphSelect(i) => git_ui_select_commit(mut app, i)
+        .GraphSelectHash(h) => {
+            for i in 0..app.git.graph.commits.len() {
+                if app.git.graph.commits[i].hash == h {
+                    git_ui_select_commit(mut app, i)
+                    let page = git_ui_page_rows(app, GIT_UI_ROW_H, GIT_UI_GRAPH_CHROME_H)
+                    let top = app.git.graph.top
+                    if i < top || i >= top + page { app.git.graph.top = if i > page / 3 { i - page / 3 } else { 0 } }
+                    return
+                }
+            }
+            app.flash("That commit is not among the ${app.git.graph.commits.len()} loaded")
+        }
+        .GraphOpen(path) => {
+            let .Some(i) = app.git.graph.selected else { return }
+            if i >= app.git.graph.commits.len() { return }
+            let hash = app.git.graph.commits[i].hash.clone()
+            let root = app.git.graph.repo.clone()
+            git_ui_open_diff(mut app, root, path, if app.git.graph.compare_wt { GitUiTarget.Rev(hash) } else { GitUiTarget.Commit(hash) })
+        }
+        .GraphCompare(wt) => {
+            app.git.graph.compare_wt = wt
+            if app.git.graph.selected is .Some(i) { git_ui_select_commit(mut app, i) }
+        }
+        .ReloadGraph => git_ui_load_graph(mut app)
+    }
+}
+
+/// The id of the commit message field (for focusing it from `Command.GitCommit`).
+priv fn git_ui_message_id() -> ui.Id {
+    ui.key("root").child("main").child("body").child("side").child("view").child("commit").child("card").child("msg")
+}
+
+/// The id of the new-branch name field.
+priv fn git_ui_new_branch_id() -> ui.Id {
+    ui.key("root").child("main").child("body").child("side").child("view").child("sections").child("branches").child("nb").child("name")
+}
+
+/// Handles git `Command`s from the palette or key bindings.
+pub fn git_ui_command(mut app: App, c: Command, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match c {
+        .GitRefresh => git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        .GitCommit => {
+            if app.git.message.trim().is_empty() && !app.git.amend {
+                app.side = .Git
+                app.side_open = true
+                cmds.focus(git_ui_message_id())
+                app.flash("Type a commit message, then press Ctrl+Enter")
+            } else {
+                git_ui_commit(mut app, false)
+            }
+        }
+        .GitPush => git_ui_remote(mut app, .Push)
+        .GitPull => git_ui_remote(mut app, .Pull)
+        .GitFetch => git_ui_remote(mut app, .Fetch)
+        .GitShowGraph => git_ui_on(mut app, GitMsg.ShowGraph, mut cmds)
+        .GitShowChanges => git_ui_on(mut app, GitMsg.ShowChanges, mut cmds)
+        .GitToggleBlame => git_ui_toggle_blame(mut app)
+        .GitStageFile => {
+            let .Some((root, rel)) = git_ui_active_file(mut app) else { return }
+            git_stage(git_ui_repo_at(app, root), [rel.clone()]) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Stage", message)
+                    return
+                }
+            }
+            app.flash("Staged ${rel}")
+            git_ui_after(mut app, .Index, root, [rel.clone()])
+        }
+        .GitOpenDiff => {
+            let .Some((root, rel)) = git_ui_active_file(mut app) else { return }
+            let st = git_status(git_ui_repo_at(app, root)) catch {
+                GitError { message, .. } => {
+                    git_ui_fail(mut app, "Status", message)
+                    return
+                }
+            }
+            let target: Option<GitUiTarget> = .None
+            for e in st.entries {
+                if e.path == rel {
+                    target = .Some(if e.untracked { GitUiTarget.Untracked } else { GitUiTarget.Whole })
+                }
+            }
+            let .Some(tg) = target else {
+                app.flash("${rel} has no changes")
+                return
+            }
+            git_ui_open_diff(mut app, root, rel, move tg)
+            app_focus_editor(mut app, mut cmds)
+        }
+        _ => {}
+    }
+}
+
+/// Files `(path, target)` for the active buffer in its repository, or `.None` with a status message.
+priv fn git_ui_active_file(mut app: App) -> Option<(str, str)> {
+    let .Some(bi) = app.active_buf() else {
+        app.flash("No active editor")
+        return .None
+    }
+    let path = app.bufs[bi].path.clone()
+    if path.is_empty() {
+        app.flash("The buffer is not saved to a file")
+        return .None
+    }
+    let .Some(root) = git_ui_repo_for_path(app, path) else {
+        app.flash("${app.bufs[bi].name} is not in a git repository")
+        return .None
+    }
+    let rel = std.path.relative(root, path)
+    .Some((root, rel))
+}
+
+/// Toggles blame on the active buffer.
+priv fn git_ui_toggle_blame(mut app: App) needs { std.sys.Process } {
+    let .Some(bi) = app.active_buf() else {
+        app.flash("No active editor")
+        return
+    }
+    if app.bufs[bi].blame is .Some(_) {
+        app.bufs[bi].blame = .None
+        app.flash("Blame off")
+        return
+    }
+    if git_ui_blame(mut app, bi) { app.flash("Blame on") }
+}
+
+/// Computes blame for buffer `bi` (its unsaved text); reports and returns false on failure.
+priv fn git_ui_blame(mut app: App, bi: u64) -> bool needs { std.sys.Process } {
+    let path = app.bufs[bi].path.clone()
+    let .Some(root) = (if path.is_empty() { Option<str>.None } else { git_ui_repo_for_path(app, path) }) else {
+        app.flash("${app.bufs[bi].name} is not in a git repository")
+        return false
+    }
+    let repo = git_ui_repo_at(app, root)
+    let rel = std.path.relative(root, path)
+    let text = app.bufs[bi].doc.to_text()
+    let b = git_blame(repo, rel, .Some(text)) catch {
+        GitError { message, .. } => {
+            app.bufs[bi].blame = .None
+            git_ui_fail(mut app, "Blame", message)
+            return false
+        }
+    }
+    app.bufs[bi].blame = .Some(b)
+    true
+}
+
+/// Recomputes gutter marks of buffer `bi` from its cached base text.
+priv fn git_ui_update_marks(mut app: App, bi: u64) {
+    let rev = app.bufs[bi].doc.rev
+    app.bufs[bi].marks_rev = rev
+    if app.bufs[bi].doc.len() > GIT_UI_MARKS_MAX {
+        app.bufs[bi].git_marks = []
+        return
+    }
+    let marks: Vec<GitLineMark> = if app.bufs[bi].git_base is .Some(base) { git_ui_marks(base, app.bufs[bi].doc.to_text()) } else { [] }
+    app.bufs[bi].git_marks = marks
+}
+
+/// Periodic work: status refresh while the panel shows, debounced gutter marks, tab cleanup.
+pub fn git_ui_tick(mut app: App) {
+    let now = app.now_ns
+    let visible = app.side_open && app.side == SideView.Git
+    if (app.git.stale || (visible && now >= app.git.refresh_ns + GIT_UI_REFRESH_NS)) && app.git_status_job is .None {
+        app.git.refresh_ns = now
+        app.git.stale = false
+        if git_ui_repo(app) is .Some(repo) {
+            let c = git_status_cmd(repo)
+            app.git_status_job = .Some(app.start_job("git_status", c.command()))
+        }
+    }
+    for bi in 0..app.bufs.len() {
+        if app.bufs[bi].doc.rev == app.bufs[bi].marks_rev { continue }
+        if now < app.bufs[bi].edited_ns + GIT_UI_MARKS_DEBOUNCE_NS { continue }
+        git_ui_update_marks(mut app, bi)
+    }
+    // Advance and finalize completed diff animations.
+    for i in 0..app.git.diffs.len() {
+        if app.git.diffs[i].glide.active && !app.git.diffs[i].glide.is_active(now) {
+            let to = app.git.diffs[i].glide.to
+            app.git.diffs[i].glide.snap(to)
+        }
+        if app.git.diffs[i].pulse.active && !app.git.diffs[i].pulse.is_active(now) {
+            app.git.diffs[i].pulse.active = false
+        }
+        if app.git.diffs[i].fade.active && !app.git.diffs[i].fade.is_active(now) {
+            app.git.diffs[i].fade.active = false
+        }
+        if app.git.diffs[i].fold_motion.active && !app.git.diffs[i].fold_motion.is_active(now) {
+            let fm = app.git.diffs[i].fold_motion
+            app.git.diffs[i].fold_motion.active = false
+            if !fm.expanding { app.git.diffs[i].model.collapse_gap(fm.gap) }
+        }
+    }
+    if app.git.changes.glide.active && !app.git.changes.glide.is_active(now) {
+        let to = app.git.changes.glide.to
+        app.git.changes.glide.snap(to)
+    }
+    app.git.changes.section_folds.retain { sf => sf.is_active(now) }
+    for fi in 0..app.git.changes.files.len() {
+        if app.git.changes.files[fi].pulse.active && !app.git.changes.files[fi].pulse.is_active(now) {
+            app.git.changes.files[fi].pulse.active = false
+        }
+        if app.git.changes.files[fi].fade.active && !app.git.changes.files[fi].fade.is_active(now) {
+            app.git.changes.files[fi].fade.active = false
+        }
+        if app.git.changes.files[fi].fold_motion.active && !app.git.changes.files[fi].fold_motion.is_active(now) {
+            let fm = app.git.changes.files[fi].fold_motion
+            app.git.changes.files[fi].fold_motion.active = false
+            if !fm.expanding { app.git.changes.files[fi].model.collapse_gap(fm.gap) }
+        }
+    }
+    git_ui_gc_diffs(mut app)
+}
+
+/// Called after a buffer is opened or saved: reloads its index base text, gutter marks, and blame,
+/// and marks the status stale.
+pub fn git_ui_buffer_changed(mut app: App, bi: u64) needs { std.sys.Process } {
+    if bi >= app.bufs.len() { return }
+    app.git.stale = true
+    let path = app.bufs[bi].path.clone()
+    let rev = app.bufs[bi].doc.rev
+    app.bufs[bi].marks_rev = rev
+    let root_opt: Option<str> = if path.is_empty() || app.bufs[bi].doc.len() > GIT_UI_MARKS_MAX { .None } else { git_ui_repo_for_path(app, path) }
+    let .Some(root) = root_opt else {
+        app.bufs[bi].git_base = .None
+        app.bufs[bi].git_marks = []
+        return
+    }
+    let repo = git_ui_repo_at(app, root)
+    let base = git_base_text(repo, std.path.relative(root, path), .Index)
+    let marks: Vec<GitLineMark> = if base is .Some(b) { git_ui_marks(b, app.bufs[bi].doc.to_text()) } else { [] }
+    app.bufs[bi].git_marks = marks
+    app.bufs[bi].git_base = base
+    if app.bufs[bi].blame is .Some(_) { let _ = git_ui_blame(mut app, bi) }
+}
+
+/// A git tab's content (one column: the pane body is a stack).
+pub fn git_ui_draw_tab(app: App, t: GitTab, mut v: ui.View<Msg>) {
+    v.col("git", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match t {
+            .Diff(id) => git_ui_draw_diff(app, id, mut v)
+            .Changes => git_ui_draw_changes(app, mut v)
+            .Graph => git_ui_draw_graph(app, mut v)
+        }
+    }
+}
+
+pub fn git_ui_tab_title(app: App, t: GitTab) -> str {
+    match t {
+        .Diff(id) => {
+            let .Some(i) = git_ui_diff_ix(app, id) else { return "Diff" }
+            let d = app.git.diffs[i]
+            "${chrome_base_name(d.path)} · Diff"
+        }
+        .Changes => {
+            if git_ui_changes_top_file(app) is .Some(fi) && fi < app.git.changes.files.len() {
+                "${chrome_base_name(app.git.changes.files[fi].file.new_path)} · Diff"
+            } else {
+                "All Changes"
+            }
+        }
+        .Graph => "Git Graph"
+    }
+}
+
+/// Short branch text: `main ^1 v2` (ahead 1, behind 2), or a short hash when detached.
+priv fn git_ui_status_text(app: App) -> str {
+    if !app.git.loaded { return "" }
+    let s = app.git.status
+    let out: str = if s.branch is .Some(b) { b.clone() } else if s.oid is .Some(o) { "(${git_ui_short(o)})" } else { "(no branch)" }
+    let ab = git_ui_ahead_behind(s.ahead, s.behind)
+    if !ab.is_empty() {
+        out.push(" ")
+        out.push(ab)
+    }
+    out
+}
+
+/// Handles a finished background git job (`kind` starts with `git.`): reports the outcome as a
+/// notification (details go to the Output panel) and refreshes what the operation changed.
+pub fn git_ui_job_done(mut app: App, move d: HostJobDone, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let op: GitRemoteOp = if d.kind == "git.fetch" { .Fetch } else if d.kind == "git.pull" { .Pull } else { .Push }
+    let ui_op: GitUiRemote = match op {
+        .Fetch => .Fetch
+        .Pull => .Pull
+        .Push => .Push
+    }
+    let publish = ui_op == GitUiRemote.Push && git_ui_needs_publish(app.git.status)
+    app.git.jobs.retain { j => j.0 != d.id }
+    let name = if publish { "Publish" } else { git_ui_remote_name(ui_op) }
+    let code: u8 = if d.end == HostJobEnd.Exited && d.code >= 0 && d.code < 256 { d.code.to_u64().to_u8() } else { 255 }
+    let r = git_remote_report(op, code, d.stdout_text(), d.stderr)
+    let summary = match d.end {
+        .TimedOut => "timed out (network or credentials?)"
+        .SpawnFailed => if d.stderr.is_empty() { "git could not be started" } else { git_ui_first_line(d.stderr) }
+        .Cancelled => "cancelled"
+        .OutputLimit => "git printed too much output"
+        .Signaled => "git was killed"
+        .Exited => r.summary.clone()
+    }
+    if r.ok && d.end == HostJobEnd.Exited { app.notify(.Done, "${name}: ${summary}") } else { app.notify(.Error, "${name} failed: ${summary}") }
+    if !r.detail.is_empty() {
+        for l in r.detail.lines() { app.log("git ${name}: ${l}") }
+    }
+    let root = git_ui_root(app)
+    if root.is_empty() { return }
+    git_ui_after(mut app, if ui_op == GitUiRemote.Pull { GitUiChange.All } else { GitUiChange.Remote }, root, [])
+    let _ = cmds
+}

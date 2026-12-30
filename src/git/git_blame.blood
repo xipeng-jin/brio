@@ -1,0 +1,150 @@
+/// `git blame --porcelain` model: one entry per line pointing at deduplicated commit info.
+namespace brio
+
+/// A commit referenced by blame. `uncommitted` marks the all-zero hash git uses for lines not
+/// committed yet (or from an unsaved `--contents` buffer); `boundary` marks a boundary commit.
+@derive(Eq, Show)
+pub struct GitBlameCommit {
+    pub hash: str
+    pub author: str = ""
+    pub email: str = ""
+    pub author_time: i64 = 0
+    pub summary: str = ""
+    pub boundary: bool = false
+    pub uncommitted: bool = false
+}
+
+/// One blamed line: 1-based `line_no` in the blamed text, its line number in the commit that
+/// introduced it, and `commit`, an index into [[brio.GitBlame]]'s `commits`.
+@derive(Copy, Eq, Show)
+pub struct GitBlameLine {
+    pub line_no: u64
+    pub orig_line_no: u64
+    pub commit: u64
+}
+
+@derive(Eq, Show)
+pub struct GitBlame {
+    pub commits: Vec<GitBlameCommit> = Vec.new()
+    pub lines: Vec<GitBlameLine> = Vec.new()
+}
+
+/// The commit for line `ix` of `b`, if any.
+pub fn GitBlame.commit_of(b: GitBlame, ix: u64) -> Option<view GitBlameCommit> {
+    let .Some(l) = b.lines.get_view(ix) else {
+        return .None
+    }
+    b.commits.get_view(l.commit)
+}
+
+priv fn git_is_hex_hash(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn git_blame_key(mut c: GitBlameCommit, line: str) {
+    if line.starts_with("author ") {
+        c.author = line[7..line.len()].clone()
+    } else if line.starts_with("author-mail ") {
+        c.email = std.text.trim_matches(line[12..line.len()].clone(), "<>")
+    } else if line.starts_with("author-time ") {
+        c.author_time = std.text.parse_i64(line[12..line.len()]) ?? 0
+    } else if line.starts_with("summary ") {
+        c.summary = line[8..line.len()].clone()
+    } else if line == "boundary" {
+        c.boundary = true
+    }
+}
+
+/// Parses `git blame --porcelain` output. Commit details appear once per commit; lines whose
+/// header names an unknown hash still get a commit entry with empty details.
+pub fn git_parse_blame(text: str) -> GitBlame {
+    let out = GitBlame {}
+    let index: Map<str, u64> = Map.new()
+    let cur: u64 = 0
+    let final_no: u64 = 0
+    let orig_no: u64 = 0
+    for line in std.text.split_views(text, "\n") {
+        if line.starts_with("\t") {
+            out.lines.push(GitBlameLine { line_no: final_no, orig_line_no: orig_no, commit: cur })
+            continue
+        }
+        let sp: u64 = std.text.find_byte_in(line, 0, line.len(), ' ')
+        let head: str = line[0..sp].clone()
+        if sp < line.len() && git_is_hex_hash(head) {
+            let rest: str = line[sp + 1..line.len()].clone()
+            let nums: Vec<str> = rest.split(" ")
+            orig_no = if nums.len() > 0 { std.text.parse_u64(nums[0]) ?? 0 } else { 0 }
+            final_no = if nums.len() > 1 { std.text.parse_u64(nums[1]) ?? 0 } else { 0 }
+            if index.get_view(head) is .Some(ix) {
+                cur = ix
+            } else {
+                cur = out.commits.len()
+                let zero: bool = git_all_zero(head)
+                out.commits.push(GitBlameCommit { hash: head.clone(), uncommitted: zero })
+                index.insert(head, cur)
+            }
+        } else if !line.is_empty() && out.commits.len() > 0 {
+            git_blame_key(mut out.commits[cur], line.to_owned())
+        }
+    }
+    out
+}
+
+/// Whether `s` is all `0` digits (the uncommitted blame hash).
+priv fn git_all_zero(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) != '0' {
+            return false
+        }
+    }
+    true
+}
+
+/// A blame of `text` with every line uncommitted (a file git has never committed).
+pub fn git_blame_uncommitted(text: str) -> GitBlame {
+    let out = GitBlame { commits: [GitBlameCommit { hash: "0000000000000000000000000000000000000000", author: "Not Committed Yet", summary: "Not committed yet", uncommitted: true }] }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            n += 1
+        }
+    }
+    if text.len() > 0 && text.byte(text.len() - 1) != '\n' {
+        n += 1
+    }
+    for k in 1..=n {
+        out.lines.push(GitBlameLine { line_no: k, orig_line_no: k, commit: 0 })
+    }
+    out
+}
+
+/// Blames `path` (relative to `repo.root`). With `contents`, blames that unsaved buffer text
+/// instead of the file on disk (`--contents -`); a file not in `HEAD` yet (new, untracked, or an
+/// unborn branch) then blames as all uncommitted instead of failing.
+pub fn git_blame(repo: GitRepo, path: str, contents: Option<str>) -> GitBlame needs { std.sys.Process } fails { GitError } {
+    let text: str = match contents {
+        .Some(buffer) => {
+            try {
+                git_run_input(repo, ["blame", "--porcelain", "--no-textconv", "--contents", "-", "--", path.clone()], buffer)?
+            } catch {
+                e => {
+                    if e.kind == GitError.Kind.Failed && (e.message.contains("no such path") || e.message.contains("no such ref") || e.message.contains("bad revision 'HEAD'")) {
+                        return git_blame_uncommitted(buffer)
+                    }
+                    fail e
+                },
+            }
+        },
+        .None => git_run(repo, ["blame", "--porcelain", "--no-textconv", "--", path.clone()])?,
+    }
+    git_parse_blame(text)
+}

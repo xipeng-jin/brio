@@ -1,0 +1,356 @@
+/// Unit and end-to-end headless UI tests for the Winc-parity Diff View and Project Combined Diff:
+/// full-file diff + Git/Winc indent heuristic (with EOL sensitivity), 3-way hunk staging,
+/// cross-hunk syntax highlighting, word-level marks, context folding + pinned-range splitting,
+/// piecewise-linear scroll-sync knots, all animations (scroll glide, hunk jump pulse, post-confirm
+/// revert fade, unchanged fold in both split and unified modes, combined section fold), split-drag
+/// linearity, overview ruler band coalescing, dense-hunk `CTX_STROKES` safety, and headless scene
+/// rendering across modes and themes.
+namespace brio
+
+test "diff_compute_hunks detects added, deleted, modified, and EOF-newline hunks with indent heuristic" {
+    let old_lines: Vec<str> = [
+        "fn a() {",
+        "    x()",
+        "}",
+        "",
+        "fn c() {",
+        "    z()",
+        "}",
+    ]
+    let new_lines: Vec<str> = [
+        "fn a() {",
+        "    x()",
+        "}",
+        "",
+        "fn b() {",
+        "    y()",
+        "}",
+        "",
+        "fn c() {",
+        "    z()",
+        "}",
+    ]
+    let hunks = diff_compute_hunks(old_lines.view_of(), new_lines.view_of())
+    assert hunks.len() == 1
+    assert hunks[0].kind == DiffHunkKind.Added
+    assert hunks[0].old_start == hunks[0].old_end
+    assert hunks[0].new_end - hunks[0].new_start == 4
+    // Indent heuristic places the inserted function cleanly starting at `fn b() {` (line 4).
+    assert hunks[0].new_start == 4
+
+    // EOF missing-newline difference is detected as a modified last line.
+    let eof_a = diff_split_raw("a\nb\n")
+    let eof_b = diff_split_raw("a\nb")
+    let eof_h = diff_compute_hunks_raw(eof_a.view_of(), eof_b.view_of())
+    assert eof_h.len() == 1 && eof_h[0].old_start == 1 && eof_h[0].new_start == 1
+}
+
+test "3-way hunk staging computes Apply, Skip, and Partial picks and rebuilds index accurately" {
+    let head = "a\nb\nc\nd\ne\n"
+    let work = "a\nB\nc\nd\nE\nf\n"
+    let hunks = diff_compute_hunks_raw(diff_split_raw(head).view_of(), diff_split_raw(work).view_of())
+    assert hunks.len() == 2
+    assert diff_staged_picks(head, head, work, hunks.view_of()) == [.Skip, .Skip]
+    assert diff_staged_picks(head, work, work, hunks.view_of()) == [.Apply, .Apply]
+
+    // Stage only hunk 1, leaving hunk 0 unstaged.
+    let idx1 = diff_stage_hunk_text(head, head, work, hunks[1])
+    assert idx1 == "a\nb\nc\nd\nE\nf\n"
+    assert diff_staged_picks(head, idx1, work, hunks.view_of()) == [.Skip, .Apply]
+
+    // Partial index edit inside hunk 1 shows `Partial` (`[-]`).
+    let idx_part = "a\nb\nc\nd\nE\n"
+    assert diff_staged_picks(head, idx_part, work, hunks.view_of()) == [.Skip, .Partial]
+
+    // Stage hunk 0 too -> index matches work; unstage hunk 1 -> only hunk 0 remains staged.
+    let idx2 = diff_stage_hunk_text(head, idx1, work, hunks[0])
+    assert idx2 == work
+    let idx3 = diff_unstage_hunk_text(head, idx2, work, hunks[1])
+    assert idx3 == "a\nB\nc\nd\ne\n"
+    assert diff_staged_picks(head, idx3, work, hunks.view_of()) == [.Apply, .Skip]
+
+    // Direct hunk revert restores hunk 0 back to HEAD without touching hunk 1.
+    let rev0 = diff_revert_hunk_text(head, work, hunks[0])
+    assert rev0 == "a\nb\nc\nd\nE\nf\n"
+}
+
+test "full-file diff syntax highlighting preserves multi-line state across both sides" {
+    let langs = LangTable.builtin()
+    let old_text = "/* block\n   comment */\nfn main() {\n    let x = 1\n}\n"
+    let new_text = "/* block\n   comment */\nfn main() {\n    let y = \"hello\"\n}\n"
+    let m = diff_model_build(langs, "demo.rs", .Some(old_text), .Some(new_text), 4, true, false, false)
+    assert m.hunks.len() == 1
+    assert m.hunks[0].kind == DiffHunkKind.Modified
+    assert m.old_lines[1].runs.len() > 0 && m.old_lines[1].runs[0].tone == syntax.Tone.Comment
+    assert m.new_lines[1].runs.len() > 0 && m.new_lines[1].runs[0].tone == syntax.Tone.Comment
+    assert m.new_lines[3].runs.any { r => r.tone == syntax.Tone.Keyword }
+    assert m.new_lines[3].runs.any { r => r.tone == syntax.Tone.StringLit }
+    assert m.old_lines[3].marks.len() > 0
+    assert m.new_lines[3].marks.len() > 0
+}
+
+test "context folding hides long unchanged regions, splits around pinned_new, and expands/collapses cleanly" {
+    let langs = LangTable.builtin()
+    let old_b = std.bytes.Bytes.new()
+    let new_b = std.bytes.Bytes.new()
+    for i in 1..=60u64 {
+        old_b.push_str("line ${i}\n")
+        if i == 5 {
+            new_b.push_str("changed_5\n")
+        } else if i == 55 {
+            new_b.push_str("changed_55\n")
+        } else {
+            new_b.push_str("line ${i}\n")
+        }
+    }
+    let m = diff_model_build(langs, "test.txt", .Some(std.text.from_utf8_lossy(old_b.view_of())), .Some(std.text.from_utf8_lossy(new_b.view_of())), 4, true, false, false)
+    assert m.hunks.len() == 2
+    assert m.shows_folds()
+    let found_41 = false
+    for r in m.left_rows {
+        if r is .Fold { count, .. } && count == 41 { found_41 = true }
+    }
+    assert found_41
+    // Expanding gap 1 unfolds those 41 lines and records exact left, right, and unified row starts.
+    m.expand_gap(1)
+    assert m.open_folds.len() == 1 && m.open_folds[0].gap == 1 && m.open_folds[0].count == 41
+    assert m.open_folds[0].unified_row == m.open_folds[0].right_row + 1
+    // Collapsing gap 1 restores the fold bar.
+    m.collapse_gap(1)
+    assert m.open_folds.is_empty() && m.shows_folds()
+    // Pinning lines 28..30 splits the 49-line gap into two fold bars around the pinned window!
+    m.pinned_new = .Some((28, 30))
+    m.relayout()
+    let fold_count: u64 = 0
+    for fr in m.fold_rows {
+        if fr.gap == 1 { fold_count += 1 }
+    }
+    assert fold_count == 2
+}
+
+test "piecewise-linear knots synchronize scroll positions and overview ruler coalesces overlapping bands" {
+    let langs = LangTable.builtin()
+    let old_b = std.bytes.Bytes.new()
+    let new_b = std.bytes.Bytes.new()
+    for i in 0..10u64 { old_b.push_str("ctx ${i}\n"); new_b.push_str("ctx ${i}\n") }
+    for i in 0..12u64 { new_b.push_str("added ${i}\n") }
+    for i in 10..20u64 { old_b.push_str("ctx ${i}\n"); new_b.push_str("ctx ${i}\n") }
+    let m = diff_model_build(langs, "a.go", .Some(std.text.from_utf8_lossy(old_b.view_of())), .Some(std.text.from_utf8_lossy(new_b.view_of())), 4, false, false, false)
+    assert m.hunks.len() == 1
+    assert m.left_rows.len() == 20 && m.right_rows.len() == 32
+    assert m.side_scroll(false, 0.0, 20.0) == 0.0
+    assert m.side_scroll(true, 0.0, 20.0) == 0.0
+    let l_after = m.row_at(false, 25.0)
+    let r_after = m.row_at(true, 25.0)
+    assert (r_after - l_after - 12.0).abs() < 0.001
+    let p_back = m.pos_of(true, r_after)
+    assert (p_back - 25.0).abs() < 0.001
+    let (o0, o1, n0, n1) = m.hunk_halves(0)
+    assert o0 == o1 && (n1 - n0 - 12.0).abs() < 0.001
+    // Coalescing overlapping ruler bands bounds quad counts.
+    let bands: Vec<(f32, f32)> = []
+    diff_push_ruler_band(mut bands, 10.0, 16.0)
+    diff_push_ruler_band(mut bands, 14.0, 20.0)
+    diff_push_ruler_band(mut bands, 30.0, 36.0)
+    assert bands.len() == 2 && bands[0] == (10.0, 20.0) && bands[1] == (30.0, 36.0)
+}
+
+test "diff animation curves and state machines follow Winc timings" {
+    assert diff_ease_out(0.0) == 0.0 && diff_ease_out(1.0) == 1.0
+    assert diff_ease_out(0.5) > 0.85 && diff_ease_out(0.5) < 0.89
+    assert diff_smoothstep(0.0) == 0.0 && diff_smoothstep(0.5) == 0.5 && diff_smoothstep(1.0) == 1.0
+    assert (diff_pulse_alpha(1000, 1000) - 0.28).abs() < 0.001
+    assert diff_pulse_alpha(1000, 1000 + DIFF_PULSE_NS / 2) > 0.13 && diff_pulse_alpha(1000, 1000 + DIFF_PULSE_NS / 2) < 0.15
+    assert diff_pulse_alpha(1000, 1000 + DIFF_PULSE_NS) == 0.0
+    assert diff_fade_alpha(0, 0) == 1.0
+    assert (diff_fade_alpha(0, DIFF_FADE_NS / 2) - 0.25).abs() < 0.01
+    assert diff_fade_alpha(0, DIFF_FADE_NS) == 0.0
+    let g = DiffScrollGlide {}
+    g.retarget(10.0, 1000, DIFF_GLIDE_NS)
+    let mid = g.sample(1000 + DIFF_GLIDE_NS / 2)
+    assert mid > 8.0 && mid < 9.5
+    g.retarget(20.0, 1000 + DIFF_GLIDE_NS / 2, DIFF_GLIDE_NS)
+    assert (g.from - mid).abs() < 0.001 && g.to == 20.0
+    let sf = DiffSectionFold { key: "u:a.go", expanding: true, start_ns: 0 }
+    assert sf.open_factor(0) == 0.0
+    assert sf.open_factor(DIFF_FOLD_NS / 2) > 0.8
+    assert sf.open_factor(DIFF_FOLD_NS) == 1.0
+}
+
+test "end-to-end Winc Whole diff, 3-way checkbox staging, revert fade, split drag, and Combined Diff" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-winc-diff")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let go_v1 = std.bytes.Bytes.new()
+        go_v1.push_str("package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\n")
+        for i in 1..=55u64 { go_v1.push_str("func helper_${i}(x int) int { return x + ${i} }\n") }
+        go_v1.push_str("var titles = map[string]string{\n\t\"settings.open\": \"Settings\",\n\t\"app.quit\": \"Quit\",\n}\n")
+        std.sys.write_text(std.path.join(repo.root, "actions.go"), std.text.from_utf8_lossy(go_v1.view_of()))?
+        git_stage(repo, ["actions.go"])?
+        let _ = git_commit(repo, "add actions.go", [], false)?
+
+        // Modify actions.go with an addition hunk near top + modified hunk near bottom, plus a new .blood file.
+        let go_v2 = std.bytes.Bytes.new()
+        go_v2.push_str("package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n)\n\n")
+        go_v2.push_str("// Added dispatcher block\nfunc dispatch(cmd string) {\n\tfmt.Println(strings.TrimSpace(cmd), os.Args)\n}\n\n")
+        for i in 1..=55u64 { go_v2.push_str("func helper_${i}(x int) int { return x + ${i} }\n") }
+        go_v2.push_str("var titles = map[string]string{\n\t\"settings.open\": \"Open Settings\",\n\t\"app.quit\": \"Quit Brio\",\n}\n")
+        std.sys.write_text(std.path.join(repo.root, "actions.go"), std.text.from_utf8_lossy(go_v2.view_of()))?
+        std.sys.write_text(std.path.join(repo.root, "extra.blood"), "namespace demo\n\npub fn greet() -> str { \"hi\" }\n")?
+
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        // Open Winc `Whole` (`HEAD · <hash>` <-> `Working Tree`) diff.
+        git_ui_on(mut app, GitMsg.OpenDiff { path: "actions.go", target: .Whole }, mut cmds)
+        assert app.git.diffs.len() == 1
+        let id = app.git.diffs[0].id
+        assert git_ui_tab_title(app, .Diff(id)) == "actions.go · Diff"
+        assert !app.git.diffs[0].head_hash.is_empty()
+        assert app.git.diffs[0].model.hunks.len() == 3
+        assert app.git.diffs[0].model.picks == [.Skip, .Skip, .Skip]
+        assert app.git.diffs[0].model.shows_folds()
+        assert app.git.diffs[0].model.new_lines[0].runs.any { r => r.tone == syntax.Tone.Keyword }
+
+        // Toggle hunk 1 checkbox -> stages ONLY hunk 1 in index (`Apply`), leaving hunks 0 & 2 `Skip`!
+        git_ui_on(mut app, GitMsg.DiffToggleHunkCheck { src: .Tab(id), hunk: 1 }, mut cmds)
+        assert app.git.diffs[0].model.picks == [.Skip, .Apply, .Skip]
+        // Staging never triggers the revert fade ghost.
+        assert !app.git.diffs[0].fade.active
+
+        let w = ui.Scene.open<Msg>(65536, 1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        // 1. Render Split Diff with S-curve Bezier ribbons & per-hunk checkboxes (dark theme).
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        assert sh.quads > 0 && sh.runs > 0 && sh.strokes > 0
+        w.invalidate()
+
+        // 2. Jump to next hunk -> activates 125 ms scroll glide + 600 ms accent pulse; manual scroll clears focus.
+        app.now_ns = 1_000_000_000
+        git_ui_on(mut app, GitMsg.JumpChange { id, dir: 1 }, mut cmds)
+        assert git_ui_animating(app)
+        assert app.git.diffs[0].pulse.is_active(app.now_ns)
+        assert app.git.diffs[0].pulse.focus.is_some()
+        app.now_ns = 1_060_000_000
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        git_ui_on(mut app, GitMsg.Scroll { view: .Diff(id), dy: 20.0, precise: true }, mut cmds)
+        assert app.git.diffs[0].pulse.focus.is_none()
+
+        // 3. Click unchanged fold bar -> triggers 160 ms fold expand animation, step mid-flight & settled.
+        let gap = app.git.diffs[0].model.fold_rows[0].gap
+        git_ui_on(mut app, GitMsg.DiffToggleGap { src: .Tab(id), gap }, mut cmds)
+        assert app.git.diffs[0].fold_motion.is_active(app.now_ns)
+        app.now_ns += DIFF_FOLD_NS / 2
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        app.now_ns += DIFF_FOLD_NS
+        git_ui_tick(mut app)
+        assert !app.git.diffs[0].fold_motion.active
+
+        // 4. Split-pane drag uses cumulative `dx` linearly (no exponential runaway) + double-click reset.
+        git_ui_on(mut app, GitMsg.DiffSplitDrag { view: .Diff(id), kind: .Start, dx: 0.0, body_width: 1000.0 }, mut cmds)
+        git_ui_on(mut app, GitMsg.DiffSplitDrag { view: .Diff(id), kind: .Move, dx: 50.0, body_width: 1000.0 }, mut cmds)
+        git_ui_on(mut app, GitMsg.DiffSplitDrag { view: .Diff(id), kind: .Move, dx: 100.0, body_width: 1000.0 }, mut cmds)
+        git_ui_on(mut app, GitMsg.DiffSplitDrag { view: .Diff(id), kind: .End, dx: 100.0, body_width: 1000.0 }, mut cmds)
+        assert (app.git.split_ratio - 0.6).abs() < 0.001
+        assert !app.git.split_dragging
+        git_ui_on(mut app, GitMsg.DiffResetSplit(.Diff(id)), mut cmds)
+        assert (app.git.split_ratio - 0.5).abs() < 0.001
+
+        // 5. Revert hunk asks confirmation first (fade NOT started yet), then starts 420 ms fade on confirm!
+        let hk0 = app.git.diffs[0].model.hunks[0]
+        git_ui_on(mut app, GitMsg.DiffRevertHunk { src: .Tab(id), hunk: 0 }, mut cmds)
+        assert app.dialog.is_some()
+        assert !app.git.diffs[0].fade.active
+        app.dialog = .None
+        git_ui_on(mut app, GitMsg.DiscardHunkConfirmed {
+            repo: repo.root.clone(), path: "actions.go",
+            old_start: hk0.old_start, old_end: hk0.old_end,
+            new_start: hk0.new_start, new_end: hk0.new_end,
+            kind: hk0.kind, whole: true,
+        }, mut cmds)
+        assert app.git.diffs[0].fade.is_active(app.now_ns)
+        assert app.git.diffs[0].model.hunks.len() == 2
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+
+        // 6. Toggle Unified/Inline layout (preserving anchor line), horizontal scroll clamp, light theme.
+        git_ui_on(mut app, GitMsg.DiffToggleLayout(.Some(id)), mut cmds)
+        assert app.git.diffs[0].model.unified
+        git_ui_on(mut app, GitMsg.DiffScrollX { view: .Diff(id), dx: 999_999.0 }, mut cmds)
+        assert app.git.diffs[0].scroll_x < 5000.0
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        git_ui_on(mut app, GitMsg.DiffToggleLayout(.Some(id)), mut cmds)
+        app.theme = Theme.light()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        app.theme = Theme.dark()
+
+        // 7. Open Project Combined Diff with dynamic tab title, sticky push-up, hatched gaps, fold animation.
+        git_ui_on(mut app, GitMsg.ShowChanges, mut cmds)
+        assert app.git.changes.files.len() >= 2
+        assert git_ui_tab_title(app, .Changes).ends_with(" · Diff")
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        git_ui_on(mut app, GitMsg.DiffScrollTo { view: .Changes, pos: 120.0, animate: false }, mut cmds)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        let k0 = git_ui_change_key(app.git.changes.files[0])
+        git_ui_on(mut app, GitMsg.FoldChange(k0.clone()), mut cmds)
+        assert app.git.changes.section_folds.len() == 1
+        assert git_ui_animating(app)
+        app.now_ns += DIFF_FOLD_NS / 2
+        let open_mid = git_ui_section_open(app, k0)
+        assert open_mid > 0.0 && open_mid < 1.0
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        git_ui_on(mut app, GitMsg.DiffFoldAllChanges, mut cmds)
+        git_ui_on(mut app, GitMsg.DiffToggleLayout(.None), mut cmds)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        // Exit Combined Diff switches back to single-file diff of the top visible file.
+        git_ui_on(mut app, GitMsg.DiffExitCombined, mut cmds)
+        assert app.active_tab() is .Some(Tab { kind: .Git(.Diff(_)), .. })
+    }
+}
+
+test "dense 40-hunk diff chunks ribbon Bezier strokes cleanly without CTX_STROKES overflow" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("brio-dense-diff")?
+        let root: str = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo: GitRepo = git_test_init(root)?
+        let v1 = std.bytes.Bytes.new()
+        let v2 = std.bytes.Bytes.new()
+        for i in 0..80u64 {
+            v1.push_str("same_${i}\n")
+            v2.push_str("same_${i}\n")
+            if i % 2 == 0 {
+                v1.push_str("old_${i}\n")
+                v2.push_str("new_${i}_a\nnew_${i}_b\n")
+            }
+        }
+        std.sys.write_text(std.path.join(repo.root, "dense.txt"), std.text.from_utf8_lossy(v1.view_of()))?
+        git_stage(repo, ["dense.txt"])?
+        let _ = git_commit(repo, "init dense", [], false)?
+        std.sys.write_text(std.path.join(repo.root, "dense.txt"), std.text.from_utf8_lossy(v2.view_of()))?
+
+        let app = App.open(repo.root)
+        app.git.repo_env = repo.env.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        git_ui_on(mut app, GitMsg.Refresh, mut cmds)
+        git_ui_on(mut app, GitMsg.OpenDiff { path: "dense.txt", target: .Whole }, mut cmds)
+        assert app.git.diffs[0].model.hunks.len() == 40
+        let w = ui.Scene.open<Msg>(65536, 1400.0, 1600.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        assert sh.strokes > 0 && sh.quads > 0
+    }
+}

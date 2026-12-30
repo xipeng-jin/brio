@@ -1,0 +1,900 @@
+/// Unified-diff model: parsing `git diff` output into files, hunks and numbered lines, building
+/// one-hunk (or selected-line) patches for `git apply`, and gutter marks.
+namespace brio
+
+@derive(Copy, Eq, Show)
+pub enum GitLineKind {
+    Context
+    Add
+    Del
+}
+
+/// One hunk line without its `+`/`-`/` ` marker. `old_no`/`new_no` are 1-based and set for the
+/// sides the line exists on; `no_eol` means `\ No newline at end of file` followed it.
+@derive(Eq, Show)
+pub struct GitDiffLine {
+    pub kind: GitLineKind
+    pub old_no: Option<u64> = .None
+    pub new_no: Option<u64> = .None
+    pub text: str
+    pub no_eol: bool = false
+}
+
+/// One `@@ -old_start,old_len +new_start,new_len @@` hunk; `header` is that whole line.
+@derive(Eq, Show)
+pub struct GitHunk {
+    pub old_start: u64
+    pub old_len: u64
+    pub new_start: u64
+    pub new_len: u64
+    pub header: str
+    pub lines: Vec<GitDiffLine> = Vec.new()
+}
+
+/// One file of a unified diff. For added and deleted files both paths name the file; `status`
+/// says which. `header` keeps the verbatim lines from `diff --git` through `+++` so partial
+/// patches reuse them. `combined` marks a conflicted `diff --cc` entry (its hunks are skipped).
+/// `skipped` marks an untracked file whose content was not read (too large or over the read
+/// budget); it is also `binary`, so no hunk actions apply.
+@derive(Eq, Show)
+pub struct GitFileDiff {
+    pub old_path: str
+    pub new_path: str
+    pub status: GitChange = .Modified
+    pub binary: bool = false
+    pub skipped: bool = false
+    pub combined: bool = false
+    pub old_mode: Option<str> = .None
+    pub new_mode: Option<str> = .None
+    pub header: str = ""
+    pub hunks: Vec<GitHunk> = Vec.new()
+}
+
+/// Added and deleted line counts over every hunk.
+pub fn GitFileDiff.counts(d: GitFileDiff) -> (u64, u64) {
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for h in d.hunks {
+        for l in h.lines {
+            match l.kind {
+                .Add => adds += 1,
+                .Del => dels += 1,
+                .Context => {},
+            }
+        }
+    }
+    (adds, dels)
+}
+
+/// Decodes a C-quoted git path (`"a\tb\303\251"`); unquoted input comes back unchanged.
+pub fn git_unquote(s: str) -> str {
+    if s.len() < 2 || s.byte(0) != '"' || s.byte(s.len() - 1) != '"' {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 1
+    let end: u64 = s.len() - 1
+    while i < end {
+        let c: u8 = s.byte(i)
+        if c != '\\' || i + 1 >= end {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e: u8 = s.byte(i + 1)
+        if e >= '0' && e <= '7' && i + 3 < end + 1 {
+            let v: u64 = 0
+            let k: u64 = i + 1
+            while k < end && k < i + 4 && s.byte(k) >= '0' && s.byte(k) <= '7' {
+                v = v * 8 + (s.byte(k) - '0').to_u64()
+                k += 1
+            }
+            out.push_byte((v & 255).to_u8())
+            i = k
+            continue
+        }
+        let b: u8 = match e {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'a' => 7,
+            'b' => 8,
+            'f' => 12,
+            'v' => 11,
+            _ => e,
+        }
+        out.push_byte(b)
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `p` as a patch header writes it: C-quoted (`"a\tb"`) when it holds a control byte, `"`, or
+/// `\`, else unchanged (non-ASCII stays raw, as with `core.quotepath=off`). Inverse of
+/// [[brio.git_unquote]].
+pub fn git_quote_path(p: str) -> str {
+    let plain: bool = true
+    for i in 0..p.len() {
+        let c: u8 = p.byte(i)
+        if c < 32 || c == 127 || c == '"' || c == '\\' {
+            plain = false
+        }
+    }
+    if plain {
+        return p.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len() + 8)
+    out.push_byte('"')
+    for i in 0..p.len() {
+        let c: u8 = p.byte(i)
+        let esc: u8 = match c {
+            '\n' => 'n',
+            '\t' => 't',
+            '\r' => 'r',
+            '"' => '"',
+            '\\' => '\\',
+            _ => 0,
+        }
+        if esc != 0 {
+            out.push_byte('\\')
+            out.push_byte(esc)
+        } else if c < 32 || c == 127 {
+            out.push_byte('\\')
+            out.push_byte('0' + (c >> 6))
+            out.push_byte('0' + ((c >> 3) & 7))
+            out.push_byte('0' + (c & 7))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `prefix` + `p`, quoted as a whole when `p` needs it (`"b/a\tb"`).
+priv fn git_header_name(prefix: str, p: str) -> str {
+    let q: str = git_quote_path(p)
+    if q.starts_with("\"") {
+        return "\"$prefix${q[1..q.len()]}"
+    }
+    "$prefix$p"
+}
+
+/// The path on a `--- `/`+++ ` line (marker already removed): drops a trailing tab suffix,
+/// unquotes, and strips `prefix`. `.None` for `/dev/null`.
+priv fn git_marker_path(raw: str, prefix: str) -> Option<str> {
+    let tab: u64 = std.text.find_byte_in(raw, 0, raw.len(), '\t')
+    let p: str = git_unquote(raw[0..tab].clone())
+    if p == "/dev/null" {
+        return .None
+    }
+    .Some(std.text.strip_prefix(p, prefix) ?? p)
+}
+
+/// The `a/` and `b/` paths of a `diff --git` line (`rest` is the text after `diff --git `).
+priv fn git_header_paths(rest: str) -> (str, str) {
+    if rest.starts_with("\"") {
+        let close: u64 = git_quote_end(rest, 0)
+        let a: str = git_unquote(rest[0..close].clone())
+        let tail: str = if close + 1 < rest.len() { git_unquote(rest[close + 1..rest.len()].clone()) } else { "" }
+        return (std.text.strip_prefix(a, "a/") ?? a, std.text.strip_prefix(tail, "b/") ?? tail)
+    }
+    let n: u64 = rest.len()
+    if n >= 5 && (n - 1) % 2 == 0 {
+        let mid: u64 = (n - 1) / 2
+        let left: str = rest[0..mid].clone()
+        let right: str = rest[mid + 1..n].clone()
+        if left.starts_with("a/") && right.starts_with("b/") && left[2..left.len()] == right[2..right.len()] {
+            return (left[2..left.len()].clone(), right[2..right.len()].clone())
+        }
+    }
+    // Only the new name quoted (`a/f "b/g\th"`, a rename to a name with a tab).
+    let q: u64 = std.text.find(rest, " \"b/") ?? n
+    if q < n && rest.ends_with("\"") {
+        let a: str = rest[0..q].clone()
+        let b: str = git_unquote(rest[q + 1..n].clone())
+        return (std.text.strip_prefix(a, "a/") ?? a, std.text.strip_prefix(b, "b/") ?? b)
+    }
+    let at: u64 = std.text.find(rest, " b/") ?? n
+    if at < n {
+        let a: str = rest[0..at].clone()
+        let b: str = git_unquote(rest[at + 1..n].clone())
+        return (std.text.strip_prefix(a, "a/") ?? a, std.text.strip_prefix(b, "b/") ?? b)
+    }
+    (rest.clone(), rest.clone())
+}
+
+/// The offset just past the closing quote of the quoted string opening at `from`.
+priv fn git_quote_end(s: str, from: u64) -> u64 {
+    let i: u64 = from + 1
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '"' {
+            return i + 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Reads a decimal at `at`, advancing it; `0` when no digit is there.
+priv fn git_take_num(s: str, mut at: u64) -> u64 {
+    let v: u64 = 0
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+        v = v * 10 + (s.byte(at) - '0').to_u64()
+        at += 1
+    }
+    v
+}
+
+/// Parses `@@ -a[,b] +c[,d] @@...` into `(a, b, c, d)`; `.None` when malformed.
+pub fn git_parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") {
+        return .None
+    }
+    let at: u64 = 4
+    let a: u64 = git_take_num(line, mut at)
+    let b: u64 = 1
+    if at < line.len() && line.byte(at) == ',' {
+        at += 1
+        b = git_take_num(line, mut at)
+    }
+    if at + 2 > line.len() || line.byte(at) != ' ' || line.byte(at + 1) != '+' {
+        return .None
+    }
+    at += 2
+    let c: u64 = git_take_num(line, mut at)
+    let d: u64 = 1
+    if at < line.len() && line.byte(at) == ',' {
+        at += 1
+        d = git_take_num(line, mut at)
+    }
+    if at + 3 > line.len() || line[at..at + 3] != " @@" {
+        return .None
+    }
+    .Some((a, b, c, d))
+}
+
+priv fn git_mark_last_no_eol(mut h: GitHunk) {
+    let n: u64 = h.lines.len()
+    if n > 0 {
+        h.lines[n - 1].no_eol = true
+    }
+}
+
+/// Parses one hunk starting at `ls[i]`, advancing `i` past its lines.
+priv fn git_parse_hunk(ls: Vec<view str>, mut i: u64) -> Option<GitHunk> {
+    let header: str = ls[i].to_owned()
+    let .Some(nums) = git_parse_hunk_header(header) else {
+        i += 1
+        return .None
+    }
+    let h = GitHunk { old_start: nums.0, old_len: nums.1, new_start: nums.2, new_len: nums.3, header }
+    i += 1
+    let old_rem: u64 = nums.1
+    let new_rem: u64 = nums.3
+    let old_no: u64 = nums.0
+    let new_no: u64 = nums.2
+    while i < ls.len() && (old_rem > 0 || new_rem > 0) {
+        let l: view str = ls[i]
+        let first: u8 = if l.len() > 0 { l.byte(0) } else { ' ' }
+        let text: str = if l.len() > 0 { l[1..l.len()].clone() } else { "" }
+        if first == ' ' && old_rem > 0 && new_rem > 0 {
+            h.lines.push(GitDiffLine { kind: .Context, old_no: .Some(old_no), new_no: .Some(new_no), text })
+            old_no += 1
+            new_no += 1
+            old_rem -= 1
+            new_rem -= 1
+        } else if first == '-' && old_rem > 0 {
+            h.lines.push(GitDiffLine { kind: .Del, old_no: .Some(old_no), text })
+            old_no += 1
+            old_rem -= 1
+        } else if first == '+' && new_rem > 0 {
+            h.lines.push(GitDiffLine { kind: .Add, new_no: .Some(new_no), text })
+            new_no += 1
+            new_rem -= 1
+        } else if first == '\\' {
+            git_mark_last_no_eol(mut h)
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i < ls.len() && ls[i].starts_with("\\") {
+        git_mark_last_no_eol(mut h)
+        i += 1
+    }
+    .Some(h)
+}
+
+priv fn git_is_file_start(l: view str) -> bool {
+    l.starts_with("diff --git ") || l.starts_with("diff --cc ") || l.starts_with("diff --combined ")
+}
+
+/// Applies one extended header line (between `diff --git` and the first hunk) to `f`.
+priv fn git_file_header_line(mut f: GitFileDiff, l: str) {
+    if l.starts_with("new file mode ") {
+        f.status = .Added
+        f.new_mode = .Some(l[14..l.len()].clone())
+    } else if l.starts_with("deleted file mode ") {
+        f.status = .Deleted
+        f.old_mode = .Some(l[18..l.len()].clone())
+    } else if l.starts_with("old mode ") {
+        f.old_mode = .Some(l[9..l.len()].clone())
+    } else if l.starts_with("new mode ") {
+        f.new_mode = .Some(l[9..l.len()].clone())
+    } else if l.starts_with("rename from ") {
+        f.status = .Renamed
+        f.old_path = git_unquote(l[12..l.len()].clone())
+    } else if l.starts_with("rename to ") {
+        f.status = .Renamed
+        f.new_path = git_unquote(l[10..l.len()].clone())
+    } else if l.starts_with("copy from ") {
+        f.status = .Copied
+        f.old_path = git_unquote(l[10..l.len()].clone())
+    } else if l.starts_with("copy to ") {
+        f.status = .Copied
+        f.new_path = git_unquote(l[8..l.len()].clone())
+    } else if l.starts_with("Binary files ") || l == "GIT binary patch" {
+        f.binary = true
+    } else if l.starts_with("--- ") {
+        if git_marker_path(l[4..l.len()].clone(), "a/") is .Some(p) {
+            f.old_path = p
+        }
+    } else if l.starts_with("+++ ") {
+        if git_marker_path(l[4..l.len()].clone(), "b/") is .Some(p) {
+            f.new_path = p
+        }
+    }
+}
+
+/// Parses unified diff text (`git diff`, `--cached`, `<rev>`, `--no-index`, `-U<n>`) into one
+/// entry per file. Text before the first `diff ` line is ignored; malformed hunks are dropped.
+pub fn git_parse_diff(text: str) -> Vec<GitFileDiff> {
+    let ls: Vec<view str> = std.text.split_views(text, "\n")
+    let files: Vec<GitFileDiff> = []
+    let i: u64 = 0
+    while i < ls.len() {
+        if !git_is_file_start(ls[i]) {
+            i += 1
+            continue
+        }
+        let first: str = ls[i].to_owned()
+        let combined: bool = !first.starts_with("diff --git ")
+        let paths: (str, str) = if combined {
+            let name: str = first[std.text.find(first, " ") ?? 0..first.len()].trim()
+            let at: u64 = std.text.find(name, " ") ?? name.len()
+            let p: str = git_unquote(name[at..name.len()].trim())
+            (p.clone(), p)
+        } else {
+            git_header_paths(first[11..first.len()].clone())
+        }
+        let f = GitFileDiff { old_path: paths.0, new_path: paths.1, combined }
+        if combined {
+            f.status = .Unmerged
+        }
+        let header: str = first.clone()
+        header.push("\n")
+        i += 1
+        while i < ls.len() && !ls[i].starts_with("@@") && !git_is_file_start(ls[i]) {
+            let l: str = ls[i].to_owned()
+            if !(l.is_empty() && i + 1 == ls.len()) {
+                header.push(l)
+                header.push("\n")
+                git_file_header_line(mut f, l)
+            }
+            i += 1
+        }
+        f.header = header
+        while i < ls.len() && ls[i].starts_with("@@") {
+            if combined {
+                i += 1
+                while i < ls.len() && !git_is_file_start(ls[i]) {
+                    i += 1
+                }
+            } else if git_parse_hunk(ls, mut i) is .Some(h) {
+                f.hunks.push(h)
+            }
+        }
+        files.push(f)
+    }
+    files
+}
+
+/// An untracked file shown as all-added: binary when it holds a NUL in its first 8000 bytes or
+/// is not UTF-8.
+pub fn git_untracked_diff(path: str, content: [u8]) -> GitFileDiff {
+    let f = GitFileDiff { old_path: path.clone(), new_path: path.clone(), status: .Added, new_mode: .Some("100644") }
+    let a: str = git_header_name("a/", path)
+    let b: str = git_header_name("b/", path)
+    f.header = "diff --git $a $b\nnew file mode 100644\n--- /dev/null\n+++ $b\n"
+    let probe: u64 = std.num.min(content.len(), 8000)
+    if std.bytes.find_byte(content, 0, probe, 0) < probe || !content.is_valid_utf8() {
+        f.binary = true
+        return f
+    }
+    if content.is_empty() {
+        return f
+    }
+    let text: str = std.text.from_utf8_lossy(content)
+    let parts: Vec<view str> = std.text.split_views(text, "\n")
+    let ends_nl: bool = text.byte(text.len() - 1) == '\n'
+    let count: u64 = if ends_nl { parts.len() - 1 } else { parts.len() }
+    let h = GitHunk { old_start: 0, old_len: 0, new_start: 1, new_len: count, header: "@@ -0,0 +1,$count @@" }
+    for k in 0..count {
+        h.lines.push(GitDiffLine { kind: .Add, new_no: .Some(k + 1), text: parts[k].to_owned(), no_eol: !ends_nl && k + 1 == count })
+    }
+    f.hunks.push(h)
+    f
+}
+
+// ---- patches for `git apply` ----
+
+/// How a hunk patch is applied: `Stage` adds working-tree changes to the index (hunks from
+/// `git diff`), `Unstage` removes staged changes (hunks from `git diff --cached`), and `Discard`
+/// reverts working-tree changes (hunks from `git diff`).
+@derive(Copy, Eq, Show)
+pub enum GitApplyMode {
+    Stage
+    Unstage
+    Discard
+}
+
+/// `mask[k]` says whether line `k` of `h` is selected (an empty `selected` selects all), so each
+/// lookup is O(1) however large the selection.
+priv fn git_selection_mask(h: GitHunk, selected: [u64]) -> Vec<bool> {
+    let n: u64 = h.lines.len()
+    if selected.is_empty() {
+        return Vec.filled(n, true)
+    }
+    let mask: Vec<bool> = Vec.filled(n, false)
+    for s in selected {
+        if s < n {
+            mask[s] = true
+        }
+    }
+    mask
+}
+
+/// One line of a rebuilt hunk: `marker` is `' '`, `'+'`, or `'-'`.
+priv struct GitBodyLine {
+    marker: u8
+    text: str
+    no_eol: bool
+}
+
+/// A hunk body being rebuilt; `changes` counts the `+`/`-` lines kept.
+priv struct GitHunkBody {
+    lines: Vec<GitBodyLine> = Vec.new()
+    changes: u64 = 0
+}
+
+/// Appends line `l` with `marker` (`' '`, `'+'`, `'-'`; `0` drops it).
+priv fn git_body_line(mut b: GitHunkBody, marker: u8, l: GitDiffLine) {
+    if marker == 0 {
+        return
+    }
+    if marker != ' ' {
+        b.changes += 1
+    }
+    b.lines.push(GitBodyLine { marker, text: l.text.clone(), no_eol: l.no_eol })
+}
+
+/// Emits one change run (deletions `dels`, then additions `adds`, as indices into `h.lines`),
+/// interleaving each addition right after the deletion it pairs with so a partial selection keeps
+/// the replacement where the original line was.
+priv fn git_body_run(mut b: GitHunkBody, h: GitHunk, dels: [u64], adds: [u64], mask: [bool], reverse: bool) {
+    let n: u64 = std.num.max(dels.len(), adds.len())
+    for i in 0..n {
+        if i < dels.len() {
+            let marker: u8 = if mask[dels[i]] { '-' } else if reverse { 0 } else { ' ' }
+            git_body_line(mut b, marker, h.lines[dels[i]])
+        }
+        if i < adds.len() {
+            let marker: u8 = if mask[adds[i]] { '+' } else if reverse { ' ' } else { 0 }
+            git_body_line(mut b, marker, h.lines[adds[i]])
+        }
+    }
+}
+
+/// A rendered hunk body with its old- and new-side line counts.
+priv struct GitBodyText {
+    text: str = ""
+    old_n: u64 = 0
+    new_n: u64 = 0
+}
+
+priv fn git_body_emit(mut t: GitBodyText, marker: u8, text: str, no_eol: bool) {
+    if marker != '+' {
+        t.old_n += 1
+    }
+    if marker != '-' {
+        t.new_n += 1
+    }
+    t.text.push(match marker {
+        '+' => "+",
+        '-' => "-",
+        _ => " ",
+    })
+    t.text.push(text)
+    t.text.push("\n")
+    if no_eol {
+        t.text.push("\\ No newline at end of file\n")
+    }
+}
+
+/// Renders `b` so `\ No newline at end of file` only follows the last line of a side. A selection
+/// can leave a no-newline line with more lines after it on one side (an unselected deletion kept
+/// as context before a selected addition); git would glue those lines together, so such a line
+/// is split into `-` (no newline, on the side where it stays last) and `+` (with newline), or
+/// loses the marker when it is last on neither side.
+priv fn git_body_render(b: GitHunkBody) -> GitBodyText {
+    let n: u64 = b.lines.len()
+    let last_old: u64 = n
+    let last_new: u64 = n
+    for k in 0..n {
+        if b.lines[k].marker != '+' {
+            last_old = k
+        }
+        if b.lines[k].marker != '-' {
+            last_new = k
+        }
+    }
+    let t = GitBodyText {}
+    for k in 0..n {
+        let l: view GitBodyLine = b.lines[k]
+        let end_old: bool = k == last_old
+        let end_new: bool = k == last_new
+        if l.marker == '-' {
+            git_body_emit(mut t, '-', l.text, l.no_eol && end_old)
+        } else if l.marker == '+' {
+            git_body_emit(mut t, '+', l.text, l.no_eol && end_new)
+        } else if !l.no_eol || (end_old && end_new) {
+            git_body_emit(mut t, ' ', l.text, l.no_eol)
+        } else if end_old {
+            git_body_emit(mut t, '-', l.text, true)
+            git_body_emit(mut t, '+', l.text, false)
+        } else if end_new {
+            git_body_emit(mut t, '-', l.text, false)
+            git_body_emit(mut t, '+', l.text, true)
+        } else {
+            git_body_emit(mut t, ' ', l.text, false)
+        }
+    }
+    t
+}
+
+/// Rebuilds hunk `h` keeping only the change lines in `selected` (indices into `h.lines`; empty
+/// keeps all). For a `reverse` patch (applied with `--reverse`) unselected additions become
+/// context and unselected deletions vanish; forward, the opposite. `.None` when no change is left.
+pub fn git_hunk_text(h: GitHunk, selected: [u64], reverse: bool) -> Option<str> {
+    let mask: Vec<bool> = git_selection_mask(h, selected)
+    let body = GitHunkBody {}
+    let dels: Vec<u64> = []
+    let adds: Vec<u64> = []
+    for k in 0..h.lines.len() {
+        match h.lines[k].kind {
+            .Context => {
+                git_body_run(mut body, h, dels, adds, mask, reverse)
+                dels.clear()
+                adds.clear()
+                git_body_line(mut body, ' ', h.lines[k])
+            },
+            .Del => {
+                if !adds.is_empty() {
+                    git_body_run(mut body, h, dels, adds, mask, reverse)
+                    dels.clear()
+                    adds.clear()
+                }
+                dels.push(k)
+            },
+            .Add => adds.push(k),
+        }
+    }
+    git_body_run(mut body, h, dels, adds, mask, reverse)
+    if body.changes == 0 {
+        return .None
+    }
+    let b: GitBodyText = git_body_render(body)
+    let old_start: u64 = h.old_start
+    let new_start: u64 = h.new_start
+    if reverse {
+        let pre: u64 = if h.new_len == 0 { h.new_start } else { h.new_start - 1 }
+        old_start = if b.old_n == 0 { pre } else { pre + 1 }
+    } else {
+        let pre: u64 = if h.old_len == 0 { h.old_start } else { h.old_start - 1 }
+        new_start = if b.new_n == 0 { pre } else { pre + 1 }
+    }
+    let out: str = "@@ -$old_start,${b.old_n} +$new_start,${b.new_n} @@\n"
+    out.push(b.text)
+    .Some(out)
+}
+
+priv fn git_all_changes_selected(h: GitHunk, selected: [u64]) -> bool {
+    if selected.is_empty() {
+        return true
+    }
+    let mask: Vec<bool> = git_selection_mask(h, selected)
+    for k in 0..h.lines.len() {
+        if h.lines[k].kind != GitLineKind.Context && !mask[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// A complete single-file patch for hunk `hunk_ix` of `f`, keeping only `selected` lines (empty
+/// keeps the whole hunk); see [[brio.git_hunk_text]] for `reverse`. `.None` for binary and
+/// conflicted files. The file header is reused except where it would do more than the hunk: a
+/// partial deletion staged forward or a partial addition applied in reverse becomes a plain
+/// modification, and a reversed rename or copy patches only the new path (unstaging one hunk
+/// must not undo the rename).
+pub fn git_hunk_patch(f: GitFileDiff, hunk_ix: u64, selected: [u64], reverse: bool) -> Option<str> {
+    if f.binary || f.combined {
+        return .None
+    }
+    let .Some(h) = f.hunks.get_view(hunk_ix) else {
+        return .None
+    }
+    let .Some(body) = git_hunk_text(h, selected, reverse) else {
+        return .None
+    }
+    let partial: bool = !git_all_changes_selected(h, selected)
+    let moved: bool = f.status == GitChange.Renamed || f.status == GitChange.Copied
+    let plain: bool = (reverse && moved) || (partial && ((f.status == GitChange.Deleted && !reverse) || (f.status == GitChange.Added && reverse)))
+    let out: str = if plain {
+        let p: str = if reverse { f.new_path.clone() } else { f.old_path.clone() }
+        let a: str = git_header_name("a/", p)
+        let b: str = git_header_name("b/", p)
+        "diff --git $a $b\n--- $a\n+++ $b\n"
+    } else {
+        f.header.clone()
+    }
+    out.push(body)
+    .Some(out)
+}
+
+// ---- gutter marks ----
+
+@derive(Copy, Eq, Show)
+pub enum GitMarkKind {
+    Added
+    Modified
+    Deleted
+}
+
+/// A gutter mark on 1-based new-side `line`. `Deleted` sits on the line above the removed lines
+/// (line `1` when they were at the top).
+@derive(Copy, Eq, Show)
+pub struct GitLineMark {
+    pub line: u64
+    pub kind: GitMarkKind
+}
+
+/// Gutter marks for unsaved `current` text against `base` (the index or `HEAD` blob from
+/// [[brio.git_base_text]]), diffed in memory with `pkg/diff`.
+pub fn git_marks_between(base: str, current: str) -> Vec<GitLineMark> {
+    let out: Vec<GitLineMark> = []
+    let edits: Vec<diff.Edit> = diff.diff_lines(base, current)
+    let k: u64 = 0
+    while k < edits.len() {
+        let e: view diff.Edit = edits[k]
+        if e.op == diff.EditOp.Delete {
+            let dels: u64 = e.a_len
+            if k + 1 < edits.len() && edits[k + 1].op == diff.EditOp.Insert {
+                let ins: view diff.Edit = edits[k + 1]
+                for j in 0..ins.b_len {
+                    out.push(GitLineMark { line: ins.b_start + j + 1, kind: if j < dels { .Modified } else { .Added } })
+                }
+                k += 2
+                continue
+            }
+            out.push(GitLineMark { line: if e.b_start > 0 { e.b_start } else { 1 }, kind: .Deleted })
+        } else if e.op == diff.EditOp.Insert {
+            for j in 0..e.b_len {
+                out.push(GitLineMark { line: e.b_start + j + 1, kind: .Added })
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+// ---- running diffs ----
+
+/// Which two trees `git diff` compares.
+@derive(Eq, Show)
+pub enum GitDiffTarget {
+    /// Index vs working tree (`git diff`).
+    Unstaged
+    /// `HEAD` vs index (`git diff --cached`).
+    Staged
+    /// A commit vs the working tree (`git diff REV`).
+    Rev(str)
+    /// Two commits (`git diff FROM TO`).
+    Range { from: str, to: str }
+    /// Two paths outside the index (`git diff --no-index OLD NEW`).
+    Files { old: str, new: str }
+}
+
+/// The `git diff` arguments for `target`. Output is always an appliable patch: no colors, external
+/// diff tools, or textconv filters, and fixed `a/`/`b/` prefixes. Fails `Invalid` on a revision
+/// that could read as an option (`--output=...`).
+pub fn git_diff_args(target: GitDiffTarget, paths: [str], context: u64) -> Vec<str> fails { GitError } {
+    let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U$context"]
+    match target {
+        .Unstaged => {},
+        .Staged => args.push("--cached"),
+        .Rev(rev) => {
+            git_check_rev(rev)?
+            args.push(rev.clone())
+        },
+        .Range { from, to } => {
+            git_check_rev(from)?
+            git_check_rev(to)?
+            args.push(from.clone())
+            args.push(to.clone())
+        },
+        .Files { old, new } => {
+            args.push("--no-index")
+            args.push("--")
+            args.push(old.clone())
+            args.push(new.clone())
+        },
+    }
+    if !(target is .Files { .. }) {
+        args.push("--")
+        for p in paths {
+            args.push(p.clone())
+        }
+    }
+    args
+}
+
+/// Diffs `target`, limited to `paths` when non-empty, with `context` lines around changes.
+pub fn git_diff(repo: GitRepo, target: GitDiffTarget, paths: [str], context: u64) -> Vec<GitFileDiff> needs { std.sys.Process } fails { GitError } {
+    let max_ok: u8 = if target is .Files { .. } { 1 } else { 0 }
+    git_parse_diff(git_output(repo, git_diff_args(target, paths, context)?, max_ok)?.stdout)
+}
+
+/// Every uncommitted change: staged diffs, unstaged diffs, and untracked files as all-added.
+@derive(Eq, Show)
+pub struct GitUncommitted {
+    pub staged: Vec<GitFileDiff> = Vec.new()
+    pub unstaged: Vec<GitFileDiff> = Vec.new()
+    pub untracked: Vec<GitFileDiff> = Vec.new()
+}
+
+/// Untracked files larger than this are listed as binary without being read.
+priv const GIT_UNTRACKED_READ_MAX: u64 = 8_388_608
+/// [[brio.git_uncommitted]] reads at most this many untracked bytes in total; later files are
+/// listed `skipped`.
+pub const GIT_UNTRACKED_TOTAL_MAX: u64 = 33_554_432
+/// ... and at most this many untracked files.
+pub const GIT_UNTRACKED_FILES_MAX: u64 = 2000
+
+/// Paths split from NUL-terminated `-z` output.
+priv fn git_nul_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.text.find_byte_in(text, at, n, 0)
+        if end > at {
+            out.push(text[at..end].clone())
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// Collects staged, unstaged, and untracked changes of `repo` with `context` lines. Untracked
+/// files are read within `GIT_UNTRACKED_FILES_MAX` files and `GIT_UNTRACKED_TOTAL_MAX` bytes;
+/// the rest (and files over `GIT_UNTRACKED_READ_MAX`) come back `skipped`.
+pub fn git_uncommitted(repo: GitRepo, context: u64) -> GitUncommitted needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let out = GitUncommitted {
+        staged: git_diff(repo, .Staged, [], context)?,
+        unstaged: git_diff(repo, .Unstaged, [], context)?,
+    }
+    let budget: u64 = GIT_UNTRACKED_TOTAL_MAX
+    for rel in git_nul_fields(git_run(repo, ["ls-files", "--others", "--exclude-standard", "-z"])?) {
+        let full: str = std.path.join(repo.root, rel)
+        let size: u64 = if out.untracked.len() < GIT_UNTRACKED_FILES_MAX {
+            try { std.sys.Fs.stat(full)?.len } catch { std.sys.IoError { .. } => GIT_UNTRACKED_READ_MAX + 1 }
+        } else {
+            GIT_UNTRACKED_READ_MAX + 1
+        }
+        if size > GIT_UNTRACKED_READ_MAX || size > budget {
+            out.untracked.push(GitFileDiff { old_path: rel.clone(), new_path: rel.clone(), status: .Added, binary: true, skipped: true })
+            continue
+        }
+        budget -= size
+        let bytes: Vec<u8> = std.sys.Fs.read(full) ?? []
+        out.untracked.push(git_untracked_diff(rel, bytes))
+    }
+    out
+}
+
+/// Whether some hunk of `patch` has no context line (a `-U0` diff), which `git apply` only
+/// accepts with `--unidiff-zero`.
+priv fn git_patch_zero_context(patch: str) -> bool {
+    let in_hunk: bool = false
+    let has_context: bool = true
+    for l in std.text.split_views(patch, "\n") {
+        if l.starts_with("@@") {
+            if in_hunk && !has_context {
+                return true
+            }
+            in_hunk = true
+            has_context = false
+        } else if in_hunk && l.starts_with(" ") {
+            has_context = true
+        } else if l.starts_with("diff ") {
+            if in_hunk && !has_context {
+                return true
+            }
+            in_hunk = false
+        }
+    }
+    in_hunk && !has_context
+}
+
+/// Applies `patch` with `git apply --recount` through stdin as `mode` says: `Stage` applies it to
+/// the index, `Unstage` reverses it in the index, `Discard` reverses it in the working tree.
+/// Zero-context (`-U0`) hunks get `--unidiff-zero`.
+pub fn git_apply_patch(repo: GitRepo, patch: str, mode: GitApplyMode) needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["apply", "--recount", "--whitespace=nowarn"]
+    if git_patch_zero_context(patch) {
+        args.push("--unidiff-zero")
+    }
+    if mode != GitApplyMode.Discard {
+        args.push("--cached")
+    }
+    if mode != GitApplyMode.Stage {
+        args.push("--reverse")
+    }
+    args.push("-")
+    let _ = git_run_input(repo, args, patch)?
+}
+
+/// Stages, unstages, or discards hunk `hunk_ix` of `f` (or only its `selected` lines; empty means
+/// the whole hunk). See [[brio.GitApplyMode]] for which diff `f` must come from.
+pub fn git_apply_hunk(repo: GitRepo, f: GitFileDiff, hunk_ix: u64, selected: [u64], mode: GitApplyMode) needs { std.sys.Process } fails { GitError } {
+    if f.binary {
+        fail GitError { kind: .Invalid, message: "${f.new_path} is binary; stage or discard the whole file" }
+    }
+    if f.combined {
+        fail GitError { kind: .Invalid, message: "${f.new_path} has conflicts; resolve them and stage the whole file" }
+    }
+    let reverse: bool = mode != GitApplyMode.Stage
+    let .Some(patch) = git_hunk_patch(f, hunk_ix, selected, reverse) else {
+        fail GitError { kind: .Invalid, message: "no change selected in hunk $hunk_ix" }
+    }
+    git_apply_patch(repo, patch, mode)?
+}
+
+/// Which saved version a buffer is compared against for gutter marks.
+@derive(Copy, Eq, Show)
+pub enum GitBase {
+    Index
+    Head
+}
+
+/// The text of `path` (relative to `repo.root`) in the index or at `HEAD`; `.None` when the
+/// file is not there (new or untracked). Reads the raw blob (`git cat-file blob`, no textconv);
+/// the index side names stage `0` explicitly so a path like `1:x` is not read as a stage.
+pub fn git_base_text(repo: GitRepo, path: str, base: GitBase) -> Option<str> needs { std.sys.Process } {
+    let spec: str = match base {
+        .Index => ":0:$path",
+        .Head => "HEAD:$path",
+    }
+    try {
+        .Some(git_run(repo, ["cat-file", "blob", spec])?)
+    } catch {
+        GitError { .. } => .None,
+    }
+}

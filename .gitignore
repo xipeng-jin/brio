@@ -1,0 +1,15 @@
+.blood/
+.blood-db/
+target/
+/brio
+*.db
+*.db-*
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+._*
+.DS_Store
+.env
+.env.*

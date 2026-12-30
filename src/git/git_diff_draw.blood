@@ -1,0 +1,1143 @@
+/// Winc-parity diff painting primitives: S-curve Bezier ribbon connectors (`View.tris` fill +
+/// chunked GPU SDF antialiased `Ctx.cubic_bezier` top/bottom edges), syntax-highlighted lines
+/// with full-height word-level diff marks, `N unchanged lines` fold bars with cross-pane hover
+/// and 160 ms fold/unfold shift & clipping, gutter `»` revert & `[✓]`/`[ ]`/`[-]` stage controls,
+/// 45-degree diagonal hatched inter-section gaps, synchronized horizontal scrollbars, and the
+/// coalesced two-lane overview ruler + draggable scrollbar.
+namespace brio
+
+/// Width of the center S-curve ribbon connector band (matches Winc `DIFF_RIBBON = 18.0`).
+priv const DIFF_RIBBON_W: f32 = 18.0
+/// Width of the right-edge two-lane overview ruler + scrollbar track (`SCROLLBAR_HIT = 12.0`).
+priv const DIFF_SCROLL_W: f32 = 12.0
+/// Left text inset inside each diff code pane (`DIFF_TEXT_PAD = 10.0`).
+priv const DIFF_TEXT_PAD: f32 = 10.0
+/// Outer gutter button column width (`»` on left, `[✓]` on right).
+priv const DIFF_OUTER_W: f32 = 22.0
+/// Single-file diff header bar height (`DIFF_HEADER = 36.0`).
+priv const DIFF_HEADER_H: f32 = 36.0
+/// Combined Project Diff per-file sticky section header height (`SECTION_ROW = 32.0`).
+priv const DIFF_SECTION_H: f32 = 32.0
+/// Number of horizontal subdivisions in each S-curve ribbon triangle strip.
+priv const DIFF_RIBBON_SEGS: u64 = 16
+/// Maximum visible curves stroked per `canvas_static` batch (stays well below `CTX_STROKES = 256`).
+priv const DIFF_EDGE_BATCH: u64 = 10
+/// Diagonal hatch spacing in Combined Project Diff inter-section gaps (`HATCH = 6.0`).
+priv const DIFF_HATCH_STEP: f32 = 6.0
+/// Horizontal scrollbar track height at the bottom of code panes.
+priv const DIFF_HSCROLL_H: f32 = 10.0
+
+/// One hunk kind's 3-slot Winc shade `(line, word, edge)`.
+@derive(Copy)
+priv struct DiffShade {
+    pub line: ui.Color
+    pub word: ui.Color
+    pub edge: ui.Color
+}
+
+/// Resolves Winc's `(line, word, edge)` shade for `kind` from `t`.
+priv fn diff_shade(t: Theme, kind: DiffHunkKind) -> DiffShade {
+    match kind {
+        .Added => DiffShade { line: t.diff_added_line, word: t.diff_added_word, edge: t.diff_added_edge }
+        .Deleted => DiffShade { line: t.diff_removed_line, word: t.diff_removed_word, edge: t.diff_removed_edge }
+        .Modified => DiffShade { line: t.diff_changed_line, word: t.diff_changed_word, edge: t.diff_changed_edge }
+    }
+}
+
+/// Active fold animation state for one side (or unified view).
+@derive(Copy)
+priv struct DiffFoldShift {
+    pub active: bool = false
+    pub start_row: u64 = 0
+    pub end_row: u64 = 0
+    pub hidden_px: f32 = 0.0
+    pub shown_px: f32 = 0.0
+}
+
+priv fn diff_fold_shift(m: DiffModel, fm: DiffFoldMotion, right: bool, unified: bool, lh: f32, now_ns: u64) -> DiffFoldShift {
+    if !fm.is_active(now_ns) { return DiffFoldShift {} }
+    let reveal = fm.reveal(now_ns)
+    for of in m.open_folds {
+        if of.gap == fm.gap {
+            let start = if unified { of.unified_row } else if right { of.right_row } else { of.left_row }
+            let count = of.count
+            if count <= 1 { return DiffFoldShift {} }
+            let total_extra = (count - 1).to_f32() * lh
+            let hidden = (1.0 - reveal) * total_extra
+            let shown = count.to_f32() * lh - hidden
+            return DiffFoldShift { active: true, start_row: start, end_row: start + count, hidden_px: hidden, shown_px: shown }
+        }
+    }
+    DiffFoldShift {}
+}
+
+/// Visual Y coordinate (in body-local px) of row index `row`, accounting for scroll & fold shift.
+priv fn diff_row_y(row: u64, scroll_row: f64, lh: f32, shift: DiffFoldShift) -> f32 {
+    let base = ((row.to_f64() - scroll_row) * lh.to_f64()).to_f32()
+    if !shift.active { return base }
+    if row >= shift.end_row { return base - shift.hidden_px }
+    base
+}
+
+/// Whether `row` is clipped out while an unchanged-region fold/unfold animation is mid-flight.
+priv fn diff_row_hidden(row: u64, lh: f32, shift: DiffFoldShift) -> bool {
+    if !shift.active { return false }
+    if row >= shift.start_row && row < shift.end_row {
+        let local_bottom = (row + 1 - shift.start_row).to_f32() * lh
+        return local_bottom > shift.shown_px + 0.5
+    }
+    false
+}
+
+/// Digits needed to display line numbers up to `max_lines`.
+priv fn diff_line_digits(max_lines: u64) -> u64 {
+    if max_lines >= 100_000 { 6 } else if max_lines >= 10_000 { 5 } else if max_lines >= 1000 { 4 } else if max_lines >= 100 { 3 } else { 2 }
+}
+
+/// Computed horizontal geometry of a split diff body of width `body_width`.
+@derive(Copy)
+priv struct DiffSplitGeometry {
+    pub body_width: f32
+    pub left_text_width: f32
+    pub left_outer_width: f32
+    pub number_width: f32
+    pub right_outer_width: f32
+    pub right_text_width: f32
+    pub show_revert: bool
+    pub show_check: bool
+}
+
+/// Computes column widths for split mode matching Winc's `diff_parts()`.
+priv fn diff_split_geometry(
+    body_width: f32,
+    m: DiffModel,
+    cw: f32,
+    split_ratio: f32,
+    show_revert: bool,
+    show_check: bool,
+    reserve_scrollbar: bool,
+) -> DiffSplitGeometry {
+    let max_lines = std.num.max(m.old_lines.len(), m.new_lines.len())
+    let digits = diff_line_digits(max_lines)
+    let number_width = (digits.to_f32() * cw + 18.0).round()
+    let left_outer_width: f32 = if show_revert { DIFF_OUTER_W } else { 8.0 }
+    let right_outer_width: f32 = if show_check { DIFF_OUTER_W } else { 8.0 }
+    let sb_w: f32 = if reserve_scrollbar { DIFF_SCROLL_W } else { 0.0 }
+    let fixed = left_outer_width + number_width + DIFF_RIBBON_W + number_width + right_outer_width + sb_w
+    let avail = std.num.max(160.0, body_width - fixed)
+    let ratio = std.num.max(0.2, std.num.min(0.8, split_ratio))
+    let lw = std.num.max(80.0, (avail * ratio).round())
+    let rw = std.num.max(80.0, avail - lw)
+    DiffSplitGeometry {
+        body_width,
+        left_text_width: lw,
+        left_outer_width,
+        number_width,
+        right_outer_width,
+        right_text_width: rw,
+        show_revert,
+        show_check,
+    }
+}
+
+/// Maximum horizontal scroll distance in points for `m` across panes of minimum width `min_pane_w`.
+priv fn diff_max_scroll_x(m: DiffModel, cw: f32, min_pane_w: f32) -> f32 {
+    let widest_px = m.widest_cols.to_f32() * cw
+    std.num.max(0.0, widest_px - min_pane_w + DIFF_TEXT_PAD + cw * 8.0)
+}
+
+/// Bundled per-frame rendering parameters for split and unified diff body drawing.
+priv struct DiffBodyParams {
+    pub src: GitUiSrc
+    pub view_id: GitUiView
+    pub scroll_pos: f64
+    pub scroll_x: f32
+    pub split_ratio: f32
+    pub split_dragging: bool
+    pub pulse: DiffPulse
+    pub fade: DiffFade
+    pub fold_motion: DiffFoldMotion
+    pub body_width: f32
+    pub body_height: f32
+    pub show_scrollbar: bool
+    pub show_revert: bool
+    pub show_check: bool
+    pub default_checked: bool
+    pub met: GitUiMetrics
+    pub st: GitUiDiffStyles
+}
+
+// ---- syntax-highlighted line painting -----------------------------------------------------------
+
+/// Paints one syntax-highlighted `DiffCodeLine` at `y` with optional word-level inline diff marks
+/// (full height `lh`, 0 radius, min width 2 px, 40% alpha for whitespace-only marks in split mode).
+priv fn diff_paint_code_line(
+    mut v: ui.View<Msg>,
+    t: Theme,
+    line: DiffCodeLine,
+    y: f32,
+    pane_w: f32,
+    scroll_x: f32,
+    shade_word: ui.Color,
+    show_marks: bool,
+    unified: bool,
+    m: GitUiMetrics,
+) {
+    let x0 = DIFF_TEXT_PAD - scroll_x
+    if show_marks && shade_word.a > 0.0 && !(unified && line.marks_cover && !line.continuous) {
+        for mk in line.marks {
+            let mx = x0 + mk.start.to_f32() * m.cw
+            let mw = std.num.max(2.0, (mk.end - mk.start).to_f32() * m.cw)
+            if mx + mw < 0.0 || mx > pane_w { continue }
+            let fill = if mk.whitespace && !unified { shade_word.scale_alpha(0.4) } else { shade_word }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mx, y, mw, m.lh), fill, radius: 0.0 })
+        }
+    }
+    for run in line.runs {
+        let rx = x0 + run.col.to_f32() * m.cw
+        let rw = run.cols.to_f32() * m.cw
+        if rx + rw < 0.0 { continue }
+        if rx > pane_w { break }
+        let tt = t.tone(run.tone)
+        let face = if tt.bold { FACE_CODE_BOLD } else if tt.italic { FACE_CODE_ITALIC } else { FACE_CODE }
+        let font = ui.Font { face, ..m.font }
+        let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(rx, y, rw + m.cw * 2.0, m.lh), color: tt.color, font })
+    }
+}
+
+/// Paints a single fold bar background and `"N unchanged lines"` label in a code pane.
+priv fn diff_paint_fold_bar_text(mut v: ui.View<Msg>, t: Theme, count: u64, y: f32, pane_w: f32, lh: f32, hovered: bool) {
+    let fill = if hovered { t.hover } else { t.hover.scale_alpha(0.6) }
+    let color = if hovered { t.text_muted } else { t.text_dim }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, pane_w, lh), fill })
+    let label = if count == 1 { "1 unchanged line" } else { "${count} unchanged lines" }
+    let _ = v.paint_text(label, ui.PaintText {
+        at: ui.Rect.new(DIFF_TEXT_PAD, y, std.num.max(80.0, pane_w - DIFF_TEXT_PAD * 2.0), lh),
+        color,
+        font: ui.Font.sized(UI_SMALL_PT, FACE_UI),
+    })
+}
+
+/// Paints a reverted hunk's translucent fade-out ghost behind code/gutter text (resolved from
+/// 0-based file line ranges via `m.row_of`).
+priv fn diff_paint_fade_band(
+    mut v: ui.View<Msg>,
+    t: Theme,
+    m: DiffModel,
+    right: bool,
+    fade: DiffFade,
+    now_ns: u64,
+    scroll: f64,
+    lh: f32,
+    shift: DiffFoldShift,
+    w: f32,
+    body_h: f32,
+) {
+    if !fade.is_active(now_ns) { return }
+    let fa = fade.alpha(now_ns)
+    if fa <= 0.004 { return }
+    let l0 = if right { fade.new_start } else { fade.old_start }
+    let l1 = if right { fade.new_end } else { fade.old_end }
+    let r0 = m.row_of(right, l0)
+    let r1 = m.row_of(right, l1)
+    let y0 = diff_row_y(r0, scroll, lh, shift)
+    let y1 = diff_row_y(r1, scroll, lh, shift)
+    if y1 < -2.0 || y0 > body_h + 2.0 { return }
+    if y1 > y0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, w, y1 - y0), fill: t.diff_fade_fill(fade.kind, fa) })
+    } else {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 0.5, w, 1.0), fill: t.diff_fade_edge(fade.kind, fa) })
+    }
+}
+
+// ---- S-curve Bezier ribbon connector (Winc view/diff/ribbon.rs) ---------------------------------
+
+/// One ribbon curve to stroke in a chunked `canvas_static` batch.
+@derive(Copy)
+priv struct DiffRibbonEdge {
+    pub ly0: f32
+    pub ly1: f32
+    pub ry0: f32
+    pub ry1: f32
+    pub color: ui.Color
+}
+
+priv fn diff_append_ribbon_tris(mut tris: Vec<ui.engine.TriInst>, w: f32, ly0: f32, ly1: f32, ry0: f32, ry1: f32, body_h: f32, fill: ui.Color) {
+    if fill.a <= 0.001 { return }
+    let max_y = std.num.max(ly1, ry1)
+    let min_y = std.num.min(ly0, ry0)
+    if max_y < -2.0 || min_y > body_h + 2.0 { return }
+    let segs = DIFF_RIBBON_SEGS
+    for k in 0..segs {
+        let t0 = k.to_f32() / segs.to_f32()
+        let t1 = (k + 1).to_f32() / segs.to_f32()
+        let e0 = diff_smoothstep(t0)
+        let e1 = diff_smoothstep(t1)
+        let x0 = w * t0
+        let x1 = w * t1
+        let top0 = ly0 + (ry0 - ly0) * e0
+        let bot0 = ly1 + (ry1 - ly1) * e0
+        let top1 = ly0 + (ry0 - ly0) * e1
+        let bot1 = ly1 + (ry1 - ly1) * e1
+        if bot0 > top0 + 0.05 || bot1 > top1 + 0.05 {
+            tris.push(ui.engine.tri_solid(x0, top0, x1, top1, x1, bot1, fill, 1.0, 0u32, 0u32))
+            tris.push(ui.engine.tri_solid(x0, top0, x1, bot1, x0, bot0, fill, 1.0, 0u32, 0u32))
+        }
+    }
+}
+
+priv fn diff_stroke_ribbon_edge(mut c: ui.canvas.Ctx, w: f32, e: DiffRibbonEdge) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: e.color }
+    let c1x = w / 3.0
+    let c2x = w * 2.0 / 3.0
+    c.cubic_bezier(ui.canvas.Pt.new(0.0, e.ly0), ui.canvas.Pt.new(c1x, e.ly0), ui.canvas.Pt.new(c2x, e.ry0), ui.canvas.Pt.new(w, e.ry0), st)
+    if (e.ly1 - e.ly0).abs() > 0.25 || (e.ry1 - e.ry0).abs() > 0.25 {
+        c.cubic_bezier(ui.canvas.Pt.new(0.0, e.ly1), ui.canvas.Pt.new(c1x, e.ly1), ui.canvas.Pt.new(c2x, e.ry1), ui.canvas.Pt.new(w, e.ry1), st)
+    }
+}
+
+/// Draws the 18 px center S-curve ribbon column: all visible hunk ribbons (`View.tris` fill +
+/// chunked `Ctx.cubic_bezier` edges safe from `CTX_STROKES`), paired fold-bar connectors with
+/// top/bottom edges, fade/pulse ribbons, and the draggable split resize handle (`2 px` accent
+/// bar on hover or active drag, double-click resets to 50/50).
+priv fn diff_draw_ribbon_column(
+    mut v: ui.View<Msg>,
+    t: Theme,
+    m: DiffModel,
+    left_scroll: f64,
+    right_scroll: f64,
+    lshift: DiffFoldShift,
+    rshift: DiffFoldShift,
+    hovered_gap: Option<u64>,
+    p: DiffBodyParams,
+    now_ns: u64,
+) {
+    let w = DIFF_RIBBON_W
+    let body_h = p.body_height
+    let lh = p.met.lh
+    let suppress = m.one_side_empty()
+    let rib_id = v.scope_id().child("ribbon")
+    let rib_active = p.split_dragging || v.is_hovered(rib_id)
+
+    v.stack("ribbon", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+        if !suppress {
+            let tris: Vec<ui.engine.TriInst> = []
+            let edges: Vec<DiffRibbonEdge> = []
+
+            // 1. Reverted hunk fade ribbon (underneath live hunks).
+            if p.fade.is_active(now_ns) {
+                let fa = p.fade.alpha(now_ns)
+                if fa > 0.004 {
+                    let ly0 = diff_row_y(m.row_of(false, p.fade.old_start), left_scroll, lh, lshift)
+                    let ly1 = diff_row_y(m.row_of(false, p.fade.old_end), left_scroll, lh, lshift)
+                    let ry0 = diff_row_y(m.row_of(true, p.fade.new_start), right_scroll, lh, rshift)
+                    let ry1 = diff_row_y(m.row_of(true, p.fade.new_end), right_scroll, lh, rshift)
+                    diff_append_ribbon_tris(mut tris, w, ly0, ly1, ry0, ry1, body_h, t.diff_fade_fill(p.fade.kind, fa))
+                    if std.num.max(ly1, ry1) >= -2.0 && std.num.min(ly0, ry0) <= body_h + 2.0 {
+                        edges.push(DiffRibbonEdge { ly0, ly1, ry0, ry1, color: t.diff_fade_edge(p.fade.kind, fa) })
+                    }
+                }
+            }
+
+            // 2. Folded unchanged-region connectors (fill + subtle matching top/bottom edge).
+            for fr in m.fold_rows {
+                let ly0 = diff_row_y(fr.left_row, left_scroll, lh, lshift)
+                let ry0 = diff_row_y(fr.right_row, right_scroll, lh, rshift)
+                if std.num.max(ly0, ry0) + lh < -2.0 { continue }
+                if std.num.min(ly0, ry0) > body_h + 2.0 { break }
+                let hov = hovered_gap == .Some(fr.gap)
+                let fold_fill = if hov { t.hover } else { t.hover.scale_alpha(0.6) }
+                diff_append_ribbon_tris(mut tris, w, ly0, ly0 + lh, ry0, ry0 + lh, body_h, fold_fill)
+                edges.push(DiffRibbonEdge { ly0, ly1: ly0 + lh, ry0, ry1: ry0 + lh, color: fold_fill })
+            }
+
+            // 3. Visible hunk ribbons + active jump pulse overlay.
+            for hi in 0..m.hunks.len() {
+                let sp = m.hunk_spans[hi]
+                let l_cnt = sp.left_end - sp.left_start
+                let r_cnt = sp.right_end - sp.right_start
+                let ly0 = diff_row_y(sp.left_start, left_scroll, lh, lshift)
+                let ly1 = if m.aligned { diff_row_y(sp.left_start + std.num.max(l_cnt, r_cnt), left_scroll, lh, lshift) } else { diff_row_y(sp.left_end, left_scroll, lh, lshift) }
+                let ry0 = diff_row_y(sp.right_start, right_scroll, lh, rshift)
+                let ry1 = if m.aligned { ly1 } else { diff_row_y(sp.right_end, right_scroll, lh, rshift) }
+                if std.num.max(ly1, ry1) < -2.0 { continue }
+                if std.num.min(ly0, ry0) > body_h + 2.0 { break }
+                let sh = diff_shade(t, m.hunks[hi].kind)
+                diff_append_ribbon_tris(mut tris, w, ly0, ly1, ry0, ry1, body_h, sh.line)
+                if p.pulse.hunk == hi {
+                    let pa = p.pulse.alpha(now_ns)
+                    if pa > 0.004 {
+                        diff_append_ribbon_tris(mut tris, w, ly0, ly1, ry0, ry1, body_h, t.accent.with_alpha(pa))
+                    }
+                }
+                if sh.edge.a > 0.001 {
+                    edges.push(DiffRibbonEdge { ly0, ly1, ry0, ry1, color: sh.edge })
+                }
+            }
+
+            if tris.len() > 0 { v.tris(tris.view_of()) }
+
+            // Stroke antialiased cubic Bezier borders in safe batches (<= 10 ribbons per canvas).
+            let ne = edges.len()
+            let batch_idx: u64 = 0
+            let ei: u64 = 0
+            while ei < ne {
+                let end = std.num.min(ne, ei + DIFF_EDGE_BATCH)
+                v.canvas_static("ed_${batch_idx}", ui.Size { w, h: body_h }) { mut c =>
+                    for k in ei..end { diff_stroke_ribbon_edge(mut c, w, edges[k]) }
+                }
+                ei = end
+                batch_idx += 1
+            }
+        }
+        // 2 px accent split-resize handle (visible on hover and throughout drag).
+        if rib_active {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((w - 2.0) * 0.5, 0.0, 2.0, body_h), fill: t.accent })
+        }
+    }
+    let drag_bw = std.num.max(200.0, p.body_width)
+    let vid = p.view_id
+    v.on_drag { ev =>
+        match ev.kind {
+            .Start => .Some(Msg.Git(.DiffSplitDrag { view: vid, kind: .Start, dx: 0.0, body_width: drag_bw })),
+            .Move => .Some(Msg.Git(.DiffSplitDrag { view: vid, kind: .Move, dx: ev.dx, body_width: drag_bw })),
+            .End | .Cancel => .Some(Msg.Git(.DiffSplitDrag { view: vid, kind: .End, dx: ev.dx, body_width: drag_bw })),
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks, .. } if clicks >= 2 => .Send(Msg.Git(.DiffResetSplit(vid))),
+            _ => .Pass,
+        }
+    }
+}
+
+// ---- custom vector hunk checkbox (`[✓]` / `[ ]` / `[-]`) and `»` revert button ------------------
+
+priv fn diff_hunk_checkbox(mut v: ui.View<Msg>, key: str, pick: DiffHunkPick, t: Theme, st: GitUiDiffStyles, move msg: Msg) {
+    let ink = match pick {
+        .Apply | .Partial => t.accent
+        .Skip => t.text_dim.with_alpha(0.75)
+    }
+    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: st.hunk_btn }) { mut v =>
+        v.on_click(move msg)
+        match pick {
+            .Partial => icon_checkbox_mixed(mut v, "box", 13.0, ink)
+            .Apply => icon_checkbox_glyph(mut v, "box", true, 13.0, ink)
+            .Skip => icon_checkbox_glyph(mut v, "box", false, 13.0, ink)
+        }
+    }
+}
+
+priv fn diff_hunk_revert_button(mut v: ui.View<Msg>, key: str, t: Theme, st: GitUiDiffStyles, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: st.hunk_btn }) { mut v =>
+        v.on_click(move msg)
+        icon_styled(mut v, "ic", Icon.ChevronsRight, 12.0, t.accent, st.hunk_dim)
+    }
+}
+
+/// Synchronized horizontal scrollbar at the bottom of a diff code pane (matches Winc `draw_diff_hscroll`).
+priv fn diff_draw_hscroll(mut v: ui.View<Msg>, key: str, t: Theme, view_id: GitUiView, pane_w: f32, body_h: f32, scroll_x: f32, max_x: f32) {
+    if max_x <= 0.5 || pane_w < 40.0 { return }
+    let track_w = std.num.max(24.0, pane_w - 12.0)
+    let thumb_w = std.num.max(28.0, (pane_w / (pane_w + max_x)) * track_w)
+    let frac = std.num.max(0.0, std.num.min(1.0, scroll_x / max_x))
+    let tx = 6.0 + (track_w - thumb_w) * frac
+    let hs_id = v.scope_id().child(key)
+    let hovered = v.is_hovered(hs_id)
+    let thumb_h: f32 = if hovered { 7.0 } else { 5.0 }
+    let ty = body_h - thumb_h - 2.0
+    let fill = if hovered { t.scrollbar_active } else { t.scrollbar_thumb }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(tx, ty, thumb_w, thumb_h), fill, radius: thumb_h * 0.5 })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: std.num.max(0.0, body_h - DIFF_HSCROLL_H), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: DIFF_HSCROLL_H } }) { mut _v => }
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start | .Move => {
+                    let r = std.num.max(0.0, std.num.min(1.0, (ev.x - ev.rect.x - 6.0) / std.num.max(track_w, 1.0)))
+                    .Some(Msg.Git(.DiffScrollXTo { view: view_id, x: r * max_x }))
+                }
+                _ => .None,
+            }
+        }
+    }
+}
+
+// ---- split mode body renderer (shared by Single-File Diff & Combined Project Diff) --------------
+
+/// Detects if any fold bar across left/right panes or gutters is currently hovered (for Winc
+/// cross-pane synchronized fold-bar hover highlighting).
+priv fn diff_hovered_fold_gap(mut v: ui.View<Msg>, m: DiffModel, key: str) -> Option<u64> {
+    let base = v.scope_id().child(key)
+    let lp = base.child("lp")
+    let rp = base.child("rp")
+    let lg = base.child("lg")
+    let rg = base.child("rg")
+    for fr in m.fold_rows {
+        let g = fr.gap
+        let fk = "fb_${g}"
+        let gk = "gf_${g}"
+        if v.is_hovered(lp.child(fk)) || v.is_hovered(rp.child(fk)) || v.is_hovered(lg.child(gk)) || v.is_hovered(rg.child(gk)) {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+/// Draws a complete Winc Split Diff body (`body_width` x `body_height`), with syntax-highlighted
+/// left & right code panes, inner separator rules drawn before hunk fills, gutters with line
+/// numbers, `»` revert & `[✓]`/`[ ]`/`[-]` stage buttons, `N unchanged lines` fold bars with
+/// cross-pane hover & 160 ms ease-out animation, S-curve Bezier ribbons, synchronized horizontal
+/// scrollbars, and optional coalesced two-lane overview ruler + draggable scrollbar.
+priv fn diff_draw_split_body(app: App, mut v: ui.View<Msg>, key: str, m: DiffModel, p: DiffBodyParams) {
+    let t = app.theme
+    let lh = p.met.lh
+    let now = app.now_ns
+    let visible = (p.body_height / std.num.max(lh, 1.0)).to_f64()
+    let left_scroll = m.side_scroll(false, p.scroll_pos, visible)
+    let right_scroll = m.side_scroll(true, p.scroll_pos, visible)
+    let lshift = diff_fold_shift(m, p.fold_motion, false, false, lh, now)
+    let rshift = diff_fold_shift(m, p.fold_motion, true, false, lh, now)
+    let g = diff_split_geometry(p.body_width, m, p.met.cw, p.split_ratio, p.show_revert, p.show_check, p.show_scrollbar)
+    let hovered_gap = diff_hovered_fold_gap(mut v, m, key)
+    let max_x = diff_max_scroll_x(m, p.met.cw, std.num.min(g.left_text_width, g.right_text_width))
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: p.body_height }, style: p.st.clip }) { mut v =>
+        diff_draw_code_pane(mut v, "lp", t, m, false, left_scroll, lshift, hovered_gap, g.left_text_width, max_x, p, now)
+        diff_draw_side_gutter(mut v, "lg", t, m, false, left_scroll, lshift, hovered_gap, g.left_outer_width, g.number_width, p, now)
+        diff_draw_ribbon_column(mut v, t, m, left_scroll, right_scroll, lshift, rshift, hovered_gap, p, now)
+        diff_draw_side_gutter(mut v, "rg", t, m, true, right_scroll, rshift, hovered_gap, g.right_outer_width, g.number_width, p, now)
+        diff_draw_code_pane(mut v, "rp", t, m, true, right_scroll, rshift, hovered_gap, g.right_text_width, max_x, p, now)
+        if p.show_scrollbar {
+            diff_draw_single_scrollbar(mut v, t, m, p.scroll_pos, visible, p.body_height, p.view_id)
+        }
+    }
+}
+
+/// Draws either the left (`!right`) or right (`right`) code pane of a split diff.
+priv fn diff_draw_code_pane(
+    mut v: ui.View<Msg>,
+    key: str,
+    t: Theme,
+    m: DiffModel,
+    right: bool,
+    scroll: f64,
+    shift: DiffFoldShift,
+    hovered_gap: Option<u64>,
+    pane_w: f32,
+    max_x: f32,
+    p: DiffBodyParams,
+    now_ns: u64,
+) {
+    let lh = p.met.lh
+    let body_h = p.body_height
+    let rows = if right { m.right_rows } else { m.left_rows }
+    let lines = if right { m.new_lines } else { m.old_lines }
+    let suppress_edges = m.one_side_empty()
+    let click_folds: Vec<(u64, f32)> = []
+
+    v.stack(key, ui.Box { w: if right { .Fill } else { .Fixed { pt: pane_w } }, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+        // 1. Reverted hunk fade ghost underneath text (matching Winc `draw_fade`).
+        diff_paint_fade_band(mut v, t, m, right, p.fade, now_ns, scroll, lh, shift, pane_w + 40.0, body_h)
+
+        // 2. Vertical 1px separator between code and gutter, painted BEFORE hunk backgrounds and
+        // stopping at the side's last row (matching Winc `draw_pane_rules`).
+        let rule_end = std.num.min(body_h, diff_row_y(rows.len(), scroll, lh, shift))
+        if rule_end > 0.0 {
+            let rule_x: f32 = if right { 0.0 } else { pane_w - 1.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(rule_x, 0.0, 1.0, rule_end), fill: t.separator })
+        }
+
+        // Empty file hint when side exists (not missing) with 0 lines.
+        let is_missing = if right { m.new_missing } else { m.old_missing }
+        if lines.is_empty() && !is_missing && m.hunks.len() > 0 {
+            let _ = v.paint_text("Empty File", ui.PaintText {
+                at: ui.Rect.new(DIFF_TEXT_PAD, lh * 2.0, std.num.max(80.0, pane_w - 20.0), lh),
+                color: t.text_dim,
+                font: ui.Font.sized(UI_SMALL_PT, FACE_UI_ITALIC),
+            })
+        }
+
+        // 3. Paint visible rows (hunk background tint covers vertical rule seamlessly!).
+        let start_i: u64 = if scroll > 2.0 { (scroll - 2.0).floor().to_u64() } else { 0 }
+        let extra_rows: u64 = if shift.active { (shift.end_row - shift.start_row) + 4 } else { 4 }
+        let end_i = std.num.min(rows.len(), start_i + (body_h / std.num.max(lh, 1.0)).ceil().to_u64() + extra_rows)
+        for ri in start_i..end_i {
+            if diff_row_hidden(ri, lh, shift) { continue }
+            let y = diff_row_y(ri, scroll, lh, shift)
+            if y + lh < -2.0 || y > body_h + 2.0 { continue }
+            match rows[ri] {
+                .Line { line, hunk } => {
+                    let sh = if hunk is .Some(hi) { diff_shade(t, m.hunks[hi].kind) } else { DiffShade { line: ui.Color.clear(), word: ui.Color.clear(), edge: ui.Color.clear() } }
+                    if sh.line.a > 0.0 {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, pane_w + 40.0, lh), fill: sh.line })
+                    }
+                    if line < lines.len() {
+                        diff_paint_code_line(mut v, t, lines[line], y, pane_w, p.scroll_x, sh.word, hunk.is_some(), false, p.met)
+                    }
+                }
+                .Pad { hunk } => {
+                    if hunk < m.hunks.len() {
+                        let sh = diff_shade(t, m.hunks[hunk].kind)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, pane_w + 40.0, lh), fill: sh.line.scale_alpha(0.5) })
+                    }
+                }
+                .Fold { gap, count, .. } => {
+                    diff_paint_fold_bar_text(mut v, t, count, y, pane_w + 40.0, lh, hovered_gap == .Some(gap))
+                    click_folds.push((gap, y))
+                }
+            }
+        }
+
+        // 4. Paint 0-row insertion lines (Winc does NOT draw top/bottom edge boxes across code panes)
+        // plus active hunk 3px focus bar & 600 ms pulse on BOTH panes.
+        if !suppress_edges {
+            for hi in 0..m.hunks.len() {
+                let sp = m.hunk_spans[hi]
+                let s0 = if right { sp.right_start } else { sp.left_start }
+                let s1 = if right { sp.right_end } else { sp.left_end }
+                let opp_cnt = if right { sp.left_end - sp.left_start } else { sp.right_end - sp.right_start }
+                let row_end = if m.aligned { s0 + std.num.max(s1 - s0, opp_cnt) } else { s1 }
+                let y0 = diff_row_y(s0, scroll, lh, shift)
+                let y1 = diff_row_y(row_end, scroll, lh, shift)
+                if y1 < -2.0 { continue }
+                if y0 > body_h + 2.0 { break }
+                let sh = diff_shade(t, m.hunks[hi].kind)
+                // Zero-height insertion line on opposite side (Winc 1px edge at y0 - 0.5).
+                if row_end == s0 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 0.5, pane_w + 40.0, 1.0), fill: sh.edge })
+                }
+                // Focused hunk 3px accent bar & 600 ms pulse on BOTH left & right panes (Winc `draw_hunk_focus`).
+                if p.pulse.focus == .Some(hi) {
+                    if row_end > s0 {
+                        let pa = if p.pulse.hunk == hi { p.pulse.alpha(now_ns) } else { 0.0 }
+                        if pa > 0.004 {
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, pane_w + 40.0, y1 - y0), fill: t.accent.with_alpha(pa) })
+                        }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, 3.0, std.num.max(lh, y1 - y0)), fill: t.accent })
+                    } else {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 1.5, pane_w + 40.0, 3.0), fill: t.accent })
+                    }
+                } else if p.pulse.hunk == hi && row_end > s0 {
+                    let pa = p.pulse.alpha(now_ns)
+                    if pa > 0.004 {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, pane_w + 40.0, y1 - y0), fill: t.accent.with_alpha(pa) })
+                    }
+                }
+            }
+        }
+
+        // 5. Clickable transparent overlays for visible `N unchanged lines` fold bars.
+        for cf in click_folds {
+            let gap = cf.0
+            let fy = cf.1
+            if fy >= 0.0 && fy + lh <= body_h + 1.0 {
+                v.col("fb_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: fy, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("hit", ui.Box { w: .Fill, h: .Fixed { pt: lh } }) { mut v =>
+                        v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                    }
+                }
+            }
+        }
+
+        // 6. Synchronized horizontal scrollbar at bottom of code pane (single-file diff only).
+        if p.show_scrollbar {
+            diff_draw_hscroll(mut v, "hs", t, p.view_id, pane_w, body_h, p.scroll_x, max_x)
+        }
+    }
+}
+
+/// Draws either the left gutter (`[» | line numbers]`) or right gutter (`[refold | line numbers | ✓]`).
+priv fn diff_draw_side_gutter(
+    mut v: ui.View<Msg>,
+    key: str,
+    t: Theme,
+    m: DiffModel,
+    right: bool,
+    scroll: f64,
+    shift: DiffFoldShift,
+    hovered_gap: Option<u64>,
+    outer_w: f32,
+    num_w: f32,
+    p: DiffBodyParams,
+    now_ns: u64,
+) {
+    let lh = p.met.lh
+    let body_h = p.body_height
+    let total_w = outer_w + num_w
+    let num_x: f32 = if right { 0.0 } else { outer_w }
+    let btn_x: f32 = if right { num_w + 3.0 } else { outer_w - 19.0 }
+    let rows = if right { m.right_rows } else { m.left_rows }
+    let lines = if right { m.new_lines } else { m.old_lines }
+    let suppress_edges = m.one_side_empty()
+
+    let hunk_btns: Vec<(u64, f32)> = []
+    let fold_btns: Vec<(u64, f32)> = []
+    let refold_btns: Vec<(u64, f32)> = []
+
+    v.stack(key, ui.Box { w: .Fixed { pt: total_w }, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+        // 1. Reverted hunk fade ghost behind line numbers.
+        diff_paint_fade_band(mut v, t, m, right, p.fade, now_ns, scroll, lh, shift, total_w, body_h)
+
+        // 2. Visible gutter rows.
+        let start_i: u64 = if scroll > 2.0 { (scroll - 2.0).floor().to_u64() } else { 0 }
+        let extra_rows: u64 = if shift.active { (shift.end_row - shift.start_row) + 4 } else { 4 }
+        let end_i = std.num.min(rows.len(), start_i + (body_h / std.num.max(lh, 1.0)).ceil().to_u64() + extra_rows)
+        for ri in start_i..end_i {
+            if diff_row_hidden(ri, lh, shift) { continue }
+            let y = diff_row_y(ri, scroll, lh, shift)
+            if y + lh < -2.0 || y > body_h + 2.0 { continue }
+            match rows[ri] {
+                .Line { line, hunk } => {
+                    if hunk is .Some(hi) {
+                        let sh = diff_shade(t, m.hunks[hi].kind)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, total_w, lh), fill: sh.line })
+                    }
+                    let lno = if line < lines.len() { lines[line].line_no } else { line + 1 }
+                    let _ = v.paint_text("${lno}", ui.PaintText {
+                        at: ui.Rect.new(num_x, y, num_w - 6.0, lh),
+                        color: t.gutter_foreground,
+                        font: p.met.num_font,
+                    })
+                }
+                .Pad { hunk } => {
+                    if hunk < m.hunks.len() {
+                        let sh = diff_shade(t, m.hunks[hunk].kind)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, total_w, lh), fill: sh.line.scale_alpha(0.5) })
+                    }
+                }
+                .Fold { gap, .. } => {
+                    let hov = hovered_gap == .Some(gap)
+                    let fill = if hov { t.hover } else { t.hover.scale_alpha(0.6) }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, total_w, lh), fill })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y - 0.5, total_w, 1.0), fill })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + lh - 0.5, total_w, 1.0), fill })
+                    fold_btns.push((gap, y))
+                }
+            }
+        }
+
+        // 3. Gutter 1px hunk top/bottom edge lines (connecting seamlessly into center ribbon curves)
+        // plus strictly row-0-anchored `»` revert and `[✓]`/`[ ]`/`[-]` buttons (matching Winc).
+        if !suppress_edges {
+            for hi in 0..m.hunks.len() {
+                let sp = m.hunk_spans[hi]
+                let s0 = if right { sp.right_start } else { sp.left_start }
+                let s1 = if right { sp.right_end } else { sp.left_end }
+                let opp_cnt = if right { sp.left_end - sp.left_start } else { sp.right_end - sp.right_start }
+                let row_end = if m.aligned { s0 + std.num.max(s1 - s0, opp_cnt) } else { s1 }
+                let y0 = diff_row_y(s0, scroll, lh, shift)
+                let y1 = diff_row_y(row_end, scroll, lh, shift)
+                if y1 < -2.0 { continue }
+                if y0 > body_h + 2.0 { break }
+                let sh = diff_shade(t, m.hunks[hi].kind)
+                if row_end > s0 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 0.5, total_w, 1.0), fill: sh.edge })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y1 - 0.5, total_w, 1.0), fill: sh.edge })
+                    if p.pulse.hunk == hi {
+                        let pa = p.pulse.alpha(now_ns)
+                        if pa > 0.004 {
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, total_w, y1 - y0), fill: t.accent.with_alpha(pa) })
+                        }
+                    }
+                } else {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 0.5, total_w, 1.0), fill: sh.edge })
+                }
+                if (p.show_revert && !right) || (p.show_check && right) {
+                    let mid = y0 + lh * 0.5
+                    if mid >= 0.0 && mid <= body_h {
+                        let by = std.num.max(0.0, mid - 8.0)
+                        if by + 16.0 <= body_h + 2.0 { hunk_btns.push((hi, by)) }
+                    }
+                }
+            }
+        } else if (p.show_revert && !right) || (p.show_check && right) {
+            for hi in 0..m.hunks.len() {
+                let sp = m.hunk_spans[hi]
+                let s0 = if right { sp.right_start } else { sp.left_start }
+                let y0 = diff_row_y(s0, scroll, lh, shift)
+                if y0 >= 0.0 && y0 + 16.0 <= body_h {
+                    hunk_btns.push((hi, y0 + (lh - 16.0) * 0.5))
+                }
+            }
+        }
+
+        // 4. Refold chevrons for user-expanded unchanged gaps: inner edge of right gutter (left of
+        // right line numbers, matching Winc `view/diff.rs:753-765`, never colliding with `[✓]`).
+        if right && m.collapse {
+            for of in m.open_folds {
+                let ry = diff_row_y(of.right_row, scroll, lh, shift)
+                if ry >= 0.0 && ry + lh <= body_h { refold_btns.push((of.gap, ry)) }
+            }
+        }
+
+        // 5. Interactive fold `⇕` icons centered in the line-number column.
+        for fb in fold_btns {
+            let gap = fb.0
+            let fy = fb.1
+            if fy >= 0.0 && fy + lh <= body_h + 1.0 {
+                let ic_color = if hovered_gap == .Some(gap) { t.text_muted } else { t.text_dim }
+                v.col("gf_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: num_x, top: fy, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("b", ui.Box { w: .Fixed { pt: num_w }, h: .Fixed { pt: lh }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                        icon(mut v, "ic", Icon.UnfoldVertical, 11.0, ic_color)
+                    }
+                }
+            }
+        }
+        // 6. Interactive refold chevrons on inner right gutter edge (`left: 2.0`).
+        for rb in refold_btns {
+            let gap = rb.0
+            let ry = rb.1
+            v.col("rf_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 2.0, top: ry + (lh - 14.0) * 0.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: p.st.fold_hover }) { mut v =>
+                    v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                    icon(mut v, "ic", Icon.ChevronDown, 10.0, t.text_dim)
+                }
+            }
+        }
+        // 7. Interactive `»` revert and `[✓]`/`[ ]`/`[-]` hunk buttons.
+        for hb in hunk_btns {
+            let hi = hb.0
+            let by = hb.1
+            if by >= 0.0 && by + 16.0 <= body_h + 1.0 {
+                v.col("hb_${hi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(0.0, btn_x), top: by, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    if right {
+                        let pick: DiffHunkPick = if hi < m.picks.len() { m.picks[hi] } else if p.default_checked { .Apply } else { .Skip }
+                        diff_hunk_checkbox(mut v, "ck", pick, t, p.st, Msg.Git(.DiffToggleHunkCheck { src: p.src, hunk: hi }))
+                    } else {
+                        diff_hunk_revert_button(mut v, "rv", t, p.st, Msg.Git(.DiffRevertHunk { src: p.src, hunk: hi }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- unified / inline diff body renderer --------------------------------------------------------
+
+/// Draws Winc's Unified / Inline diff body (`[» | Old Num | New Num | ☑ | +/- | Highlighted Code]`).
+priv fn diff_draw_unified_body(app: App, mut v: ui.View<Msg>, key: str, m: DiffModel, p: DiffBodyParams) {
+    let t = app.theme
+    let lh = p.met.lh
+    let body_h = p.body_height
+    let now = app.now_ns
+    let visible = (body_h / std.num.max(lh, 1.0)).to_f64()
+    let shift = diff_fold_shift(m, p.fold_motion, true, true, lh, now)
+    let max_lines = std.num.max(m.old_lines.len(), m.new_lines.len())
+    let digits = diff_line_digits(max_lines)
+    let num_w = (digits.to_f32() * p.met.cw + 16.0).round()
+    let rev_w: f32 = if p.show_revert { 20.0 } else { 4.0 }
+    let chk_w: f32 = if p.show_check { 20.0 } else { 4.0 }
+    let sign_w: f32 = (p.met.cw * 1.6).round()
+    let gutter_w = rev_w + num_w + num_w + chk_w + sign_w
+    let sb_w: f32 = if p.show_scrollbar { DIFF_SCROLL_W } else { 0.0 }
+    let code_w = std.num.max(120.0, p.body_width - gutter_w - sb_w)
+    let sign_font = ui.Font { align: .Center, ..p.met.font }
+    let max_x = diff_max_scroll_x(m, p.met.cw, code_w)
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+        let start_i: u64 = if p.scroll_pos > 2.0 { (p.scroll_pos - 2.0).floor().to_u64() } else { 0 }
+        let extra_rows: u64 = if shift.active { (shift.end_row - shift.start_row) + 6 } else { 6 }
+        let end_i = std.num.min(m.unified_rows.len(), start_i + (body_h / std.num.max(lh, 1.0)).ceil().to_u64() + extra_rows)
+        let hunk_btns: Vec<(u64, f32)> = []
+        let fold_btns: Vec<(u64, f32)> = []
+        let refold_btns: Vec<(u64, f32)> = []
+
+        // ---- 1. Unified Gutter ----
+        v.stack("ug", ui.Box { w: .Fixed { pt: gutter_w }, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+            diff_paint_fade_band(mut v, t, m, true, p.fade, now, p.scroll_pos, lh, shift, gutter_w, body_h)
+            let rule_end = std.num.min(body_h, diff_row_y(m.unified_rows.len(), p.scroll_pos, lh, shift))
+            if rule_end > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gutter_w - 1.0, 0.0, 1.0, rule_end), fill: t.separator })
+            }
+            for ri in start_i..end_i {
+                if diff_row_hidden(ri, lh, shift) { continue }
+                let y = diff_row_y(ri, p.scroll_pos, lh, shift)
+                if y + lh < -2.0 || y > body_h + 2.0 { continue }
+                match m.unified_rows[ri] {
+                    .Same { old_line, new_line } => {
+                        let ono = if old_line < m.old_lines.len() { m.old_lines[old_line].line_no } else { old_line + 1 }
+                        let nno = if new_line < m.new_lines.len() { m.new_lines[new_line].line_no } else { new_line + 1 }
+                        let _ = v.paint_text("${ono}", ui.PaintText { at: ui.Rect.new(rev_w, y, num_w - 6.0, lh), color: t.gutter_foreground, font: p.met.num_font })
+                        let _ = v.paint_text("${nno}", ui.PaintText { at: ui.Rect.new(rev_w + num_w, y, num_w - 6.0, lh), color: t.gutter_foreground, font: p.met.num_font })
+                    }
+                    .Removed { old_line, .. } => {
+                        let sh = diff_shade(t, .Deleted)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, gutter_w, lh), fill: sh.line })
+                        let ono = if old_line < m.old_lines.len() { m.old_lines[old_line].line_no } else { old_line + 1 }
+                        let _ = v.paint_text("${ono}", ui.PaintText { at: ui.Rect.new(rev_w, y, num_w - 6.0, lh), color: t.gutter_foreground, font: p.met.num_font })
+                        let _ = v.paint_text("−", ui.PaintText { at: ui.Rect.new(rev_w + num_w * 2.0 + chk_w, y, sign_w, lh), color: t.git_deleted, font: sign_font })
+                    }
+                    .Added { new_line, .. } => {
+                        let sh = diff_shade(t, .Added)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, gutter_w, lh), fill: sh.line })
+                        let nno = if new_line < m.new_lines.len() { m.new_lines[new_line].line_no } else { new_line + 1 }
+                        let _ = v.paint_text("${nno}", ui.PaintText { at: ui.Rect.new(rev_w + num_w, y, num_w - 6.0, lh), color: t.gutter_foreground, font: p.met.num_font })
+                        let _ = v.paint_text("+", ui.PaintText { at: ui.Rect.new(rev_w + num_w * 2.0 + chk_w, y, sign_w, lh), color: t.git_added, font: sign_font })
+                    }
+                    .Fold { gap, .. } => {
+                        let fill = t.hover.scale_alpha(0.6)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, gutter_w, lh), fill })
+                        fold_btns.push((gap, y))
+                    }
+                }
+            }
+            for hi in 0..m.hunk_spans.len() {
+                let sp = m.hunk_spans[hi]
+                let y0 = diff_row_y(sp.unified_start, p.scroll_pos, lh, shift)
+                let y1 = diff_row_y(sp.unified_end, p.scroll_pos, lh, shift)
+                if y1 < -2.0 { continue }
+                if y0 > body_h + 2.0 { break }
+                let sh = diff_shade(t, m.hunks[hi].kind)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0 - 0.5, gutter_w, 1.0), fill: sh.edge })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y1 - 0.5, gutter_w, 1.0), fill: sh.edge })
+                if p.pulse.focus == .Some(hi) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, 3.0, std.num.max(lh, y1 - y0)), fill: t.accent })
+                }
+                let mid = y0 + lh * 0.5
+                if mid >= 0.0 && mid <= body_h {
+                    let by = std.num.max(0.0, mid - 8.0)
+                    if by + 16.0 <= body_h + 2.0 { hunk_btns.push((hi, by)) }
+                }
+            }
+            if m.collapse {
+                for of in m.open_folds {
+                    let ry = diff_row_y(of.unified_row, p.scroll_pos, lh, shift)
+                    if ry >= 0.0 && ry + lh <= body_h { refold_btns.push((of.gap, ry)) }
+                }
+            }
+            for fb in fold_btns {
+                let gap = fb.0
+                let fy = fb.1
+                if fy >= 0.0 && fy + lh <= body_h + 1.0 {
+                    v.col("uf_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rev_w, top: fy, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.row("b", ui.Box { w: .Fixed { pt: num_w * 2.0 }, h: .Fixed { pt: lh }, align: .Center, justify: .Center, style: p.st.fold_hover }) { mut v =>
+                            v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                            icon(mut v, "ic", Icon.UnfoldVertical, 11.0, t.text_dim)
+                        }
+                    }
+                }
+            }
+            for rb in refold_btns {
+                let gap = rb.0
+                let ry = rb.1
+                v.col("urf_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rev_w + num_w + 1.0, top: ry + (lh - 14.0) * 0.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("b", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: p.st.fold_hover }) { mut v =>
+                        v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                        icon(mut v, "ic", Icon.ChevronDown, 10.0, t.text_dim)
+                    }
+                }
+            }
+            for hb in hunk_btns {
+                let hi = hb.0
+                let by = hb.1
+                if p.show_revert {
+                    v.col("urv_${hi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 2.0, top: by, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        diff_hunk_revert_button(mut v, "rv", t, p.st, Msg.Git(.DiffRevertHunk { src: p.src, hunk: hi }))
+                    }
+                }
+                if p.show_check {
+                    let pick: DiffHunkPick = if hi < m.picks.len() { m.picks[hi] } else if p.default_checked { .Apply } else { .Skip }
+                    v.col("uck_${hi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rev_w + num_w * 2.0 + 2.0, top: by, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        diff_hunk_checkbox(mut v, "ck", pick, t, p.st, Msg.Git(.DiffToggleHunkCheck { src: p.src, hunk: hi }))
+                    }
+                }
+            }
+        }
+
+        // ---- 2. Unified Code Pane ----
+        let click_folds: Vec<(u64, f32)> = []
+        v.stack("uc", ui.Box { w: .Fill, h: .Fixed { pt: body_h }, style: p.st.clip }) { mut v =>
+            diff_paint_fade_band(mut v, t, m, true, p.fade, now, p.scroll_pos, lh, shift, code_w + 40.0, body_h)
+            for ri in start_i..end_i {
+                if diff_row_hidden(ri, lh, shift) { continue }
+                let y = diff_row_y(ri, p.scroll_pos, lh, shift)
+                if y + lh < -2.0 || y > body_h + 2.0 { continue }
+                match m.unified_rows[ri] {
+                    .Same { new_line, .. } => {
+                        if new_line < m.new_lines.len() {
+                            diff_paint_code_line(mut v, t, m.new_lines[new_line], y, code_w, p.scroll_x, ui.Color.clear(), false, true, p.met)
+                        }
+                    }
+                    .Removed { old_line, .. } => {
+                        let sh = diff_shade(t, .Deleted)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, code_w + 40.0, lh), fill: sh.line })
+                        if old_line < m.old_lines.len() {
+                            diff_paint_code_line(mut v, t, m.old_lines[old_line], y, code_w, p.scroll_x, sh.word, true, true, p.met)
+                        }
+                    }
+                    .Added { new_line, .. } => {
+                        let sh = diff_shade(t, .Added)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, code_w + 40.0, lh), fill: sh.line })
+                        if new_line < m.new_lines.len() {
+                            diff_paint_code_line(mut v, t, m.new_lines[new_line], y, code_w, p.scroll_x, sh.word, true, true, p.met)
+                        }
+                    }
+                    .Fold { gap, count, .. } => {
+                        diff_paint_fold_bar_text(mut v, t, count, y, code_w + 40.0, lh, false)
+                        click_folds.push((gap, y))
+                    }
+                }
+            }
+            for hi in 0..m.hunk_spans.len() {
+                let sp = m.hunk_spans[hi]
+                let y0 = diff_row_y(sp.unified_start, p.scroll_pos, lh, shift)
+                let y1 = diff_row_y(sp.unified_end, p.scroll_pos, lh, shift)
+                if y1 < -2.0 { continue }
+                if y0 > body_h + 2.0 { break }
+                if p.pulse.hunk == hi {
+                    let pa = p.pulse.alpha(now)
+                    if pa > 0.004 {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, code_w + 40.0, y1 - y0), fill: t.accent.with_alpha(pa) })
+                    }
+                }
+            }
+            for cf in click_folds {
+                let gap = cf.0
+                let fy = cf.1
+                if fy >= 0.0 && fy + lh <= body_h + 1.0 {
+                    v.col("ufb_${gap}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: fy, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.row("hit", ui.Box { w: .Fill, h: .Fixed { pt: lh }, style: p.st.fold_hover }) { mut v =>
+                            v.on_click(Msg.Git(.DiffToggleGap { src: p.src, gap }))
+                        }
+                    }
+                }
+            }
+            if p.show_scrollbar {
+                diff_draw_hscroll(mut v, "hs", t, p.view_id, code_w, body_h, p.scroll_x, max_x)
+            }
+        }
+
+        // ---- 3. Overview Ruler + Scrollbar ----
+        if p.show_scrollbar {
+            diff_draw_single_scrollbar(mut v, t, m, p.scroll_pos, visible, body_h, p.view_id)
+        }
+    }
+}
+
+// ---- shared coalesced two-lane overview ruler & draggable scrollbar (Winc DIFF_LANES) -----------
+
+/// Appends a pixel band `(y0, y1)` into sorted `bands`, merging overlapping/adjacent intervals so
+/// even thousands of hunks emit bounded `paint_rect` calls.
+priv fn diff_push_ruler_band(mut bands: Vec<(f32, f32)>, y0: f32, y1: f32) {
+    if y1 <= y0 { return }
+    let n = bands.len()
+    if n > 0 && y0 <= bands[n - 1].1 + 0.5 {
+        if y1 > bands[n - 1].1 { bands[n - 1] = (bands[n - 1].0, y1) }
+    } else {
+        bands.push((y0, y1))
+    }
+}
+
+/// Shared two-lane overview ruler + draggable thumb used by both Single-File and Combined Diff.
+priv fn diff_draw_overview_track(
+    mut v: ui.View<Msg>,
+    key: str,
+    t: Theme,
+    del_bands: [(f32, f32)],
+    add_bands: [(f32, f32)],
+    scroll_val: f64,
+    max_val: f64,
+    thumb_ratio: f32,
+    body_h: f32,
+    view_id: GitUiView,
+) {
+    let w = DIFF_SCROLL_W
+    let track_top: f32 = 6.0
+    let track_h = std.num.max(24.0, body_h - 12.0)
+    let del_mark = t.git_mark(t.git_deleted)
+    let add_mark = t.git_mark(t.git_added)
+    let sb_id = v.scope_id().child(key)
+    let hovered = v.is_hovered(sb_id)
+
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: body_h } }) { mut v =>
+        for b in del_bands {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, b.0, 4.0, b.1 - b.0), fill: del_mark, radius: 0.0 })
+        }
+        for b in add_bands {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(6.0, b.0, 4.0, b.1 - b.0), fill: add_mark, radius: 0.0 })
+        }
+        if max_val > 0.0 {
+            let thumb_w: f32 = if hovered { 9.0 } else { 6.0 }
+            let thumb_x = w - thumb_w - 1.5
+            let thumb_h = std.num.max(24.0, thumb_ratio * track_h)
+            let frac = std.num.max(0.0, std.num.min(1.0, (scroll_val / max_val).to_f32()))
+            let ty = track_top + (track_h - thumb_h) * frac
+            let fill = if hovered { t.scrollbar_active } else { t.scrollbar_thumb }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(thumb_x, ty, thumb_w, thumb_h), fill, radius: thumb_w * 0.5 })
+        }
+    }
+    if max_val > 0.0 {
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start | .Move => {
+                    let local_y = ev.y - ev.rect.y
+                    let r = std.num.max(0.0, std.num.min(1.0, (local_y - track_top) / std.num.max(track_h, 1.0)))
+                    .Some(Msg.Git(.DiffScrollTo { view: view_id, pos: r.to_f64() * max_val, animate: ev.kind == ui.DragKind.Start }))
+                }
+                _ => .None,
+            }
+        }
+    }
+}
+
+/// Two-lane overview ruler + draggable scrollbar for a single-file diff tab.
+priv fn diff_draw_single_scrollbar(
+    mut v: ui.View<Msg>,
+    t: Theme,
+    m: DiffModel,
+    scroll_pos: f64,
+    visible: f64,
+    body_h: f32,
+    view_id: GitUiView,
+) {
+    let track_top: f32 = 6.0
+    let track_h = std.num.max(24.0, body_h - 12.0)
+    let track_bot = track_top + track_h
+    let total = std.num.max(m.scroll_rows, 1.0)
+    let del_bands: Vec<(f32, f32)> = []
+    let add_bands: Vec<(f32, f32)> = []
+    if !m.one_side_empty() && m.hunks.len() > 0 {
+        for hi in 0..m.hunks.len() {
+            let (o0, o1, n0, n1) = m.hunk_halves(hi)
+            if o1 > o0 {
+                let y = track_top + (o0 / total).to_f32() * track_h
+                let h = std.num.max(6.0, ((o1 - o0) / total).to_f32() * track_h)
+                diff_push_ruler_band(mut del_bands, y, std.num.min(y + h, track_bot))
+            }
+            if n1 > n0 {
+                let y = track_top + (n0 / total).to_f32() * track_h
+                let h = std.num.max(6.0, ((n1 - n0) / total).to_f32() * track_h)
+                diff_push_ruler_band(mut add_bands, y, std.num.min(y + h, track_bot))
+            }
+        }
+    }
+    let max_s = m.max_scroll(visible)
+    let thumb_ratio = (visible / (total + visible * 0.4)).to_f32()
+    diff_draw_overview_track(mut v, "sb", t, del_bands.view_of(), add_bands.view_of(), scroll_pos, max_s, thumb_ratio, body_h, view_id)
+}
+
+/// Draws Winc's 45-degree diagonal hatched inter-section gap for Combined Project Diff (`draw_gap`).
+priv fn diff_draw_hatched_gap(mut v: ui.View<Msg>, key: str, t: Theme, w: f32, h: f32) {
+    if h <= 0.5 { return }
+    let sep = t.separator
+    let hatch_ink = sep.scale_alpha(0.8)
+    let gw = std.num.max(40.0, w)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, gw + 40.0, 1.0), fill: sep })
+        if h >= 3.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - 1.0, gw + 40.0, 1.0), fill: sep })
+            v.canvas_static("hatch", ui.Size { w: gw, h }) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: 1.0, ink: hatch_ink }
+                let span = gw + h
+                let step = std.num.max(DIFF_HATCH_STEP, span / 220.0)
+                let x: f32 = -h
+                while x < gw {
+                    c.line(ui.canvas.Pt.new(x, h), ui.canvas.Pt.new(x + h, 0.0), st)
+                    x += step
+                }
+            }
+        }
+    }
+}

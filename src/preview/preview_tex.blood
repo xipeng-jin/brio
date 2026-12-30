@@ -1,0 +1,693 @@
+namespace brio
+
+/// Nesting depth past which TeX groups are copied verbatim instead of interpreted.
+priv const PREVIEW_TEX_MAX_DEPTH: u64 = 48
+/// Longest optional `[...]` argument recognized, in bytes; a longer or unclosed one is text.
+/// Bounding the search keeps runs of unclosed brackets (`\sqrt[\sqrt[...`) linear.
+priv const PREVIEW_TEX_OPTIONAL_MAX: u64 = 512
+
+/// Converts common TeX math to readable Unicode: Greek letters, operators, relations and arrows
+/// (`\sum` -> `∑`, `\le` -> `≤`), Unicode super/subscripts where every character has one
+/// (`x^2` -> `x²`, `a_i` -> `aᵢ`, otherwise `x^(n+m)`), `\frac{a}{b}` -> `a/b` or `(a+1)/(b)`,
+/// `\sqrt{x}` -> `√x`, `\mathbb{R}` -> `ℝ`, accents, `\text{..}` and environments (`\\` becomes a
+/// newline). Unknown commands print their name. Never fails or traps on malformed input.
+pub fn preview_tex_to_text(tex: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(tex.len() + 8)
+    let at: u64 = 0
+    preview_tex_seq(tex, mut at, mut out, 0, false)
+    preview_tex_tidy(out.view_of())
+}
+
+/// Collapses space runs and trims each line.
+priv fn preview_tex_tidy(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let pending_space = false
+    let pending_lines: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c == ' ' {
+            pending_space = true
+        } else if c == '\n' {
+            pending_space = false
+            if out.len() > 0 { pending_lines += 1 }
+        } else {
+            if pending_lines > 0 {
+                for _ in 0..pending_lines { out.push_byte('\n') }
+            } else if pending_space && out.len() > 0 {
+                out.push_byte(' ')
+            }
+            pending_lines = 0
+            pending_space = false
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Interprets tokens until the end of `s` or, inside a group, its closing brace.
+priv fn preview_tex_seq(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64, group: bool) {
+    while at < s.len() {
+        if group && s[at] == '}' {
+            at += 1
+            return
+        }
+        preview_tex_token(s, mut at, mut out, depth)
+    }
+}
+
+/// Interprets one token at `at` (which must be in bounds).
+priv fn preview_tex_token(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) {
+    let c = s[at]
+    if c == '{' {
+        preview_tex_group(s, mut at, mut out, depth)
+    } else if c == '}' || c == '$' {
+        at += 1
+    } else if c == '\\' {
+        preview_tex_command(s, mut at, mut out, depth)
+    } else if c == '^' || c == '_' {
+        at += 1
+        let arg = std.bytes.Bytes.new()
+        preview_tex_arg(s, mut at, mut arg, depth + 1)
+        preview_tex_script(mut out, arg.view_of(), c == '^')
+    } else if c == '~' || c == '&' || c == '\n' || c == '\r' || c == '\t' {
+        out.push_byte(' ')
+        at += 1
+    } else if c == '\'' {
+        let k: u64 = 0
+        while at < s.len() && s[at] == '\'' {
+            k += 1
+            at += 1
+        }
+        out.push_str(if k == 1 { "′" } else if k == 2 { "″" } else { "‴" })
+    } else if c == '%' {
+        at = std.bytes.find_byte(s, at, s.len(), '\n')
+    } else {
+        preview_tex_copy_char(s, mut at, mut out)
+    }
+}
+
+/// Copies one UTF-8 scalar (or one stray byte) from `s[at..]`.
+priv fn preview_tex_copy_char(s: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    let len = std.text.scalar_len(s[at])
+    let take = if len == 0 { 1 } else { len }
+    let end = if at + take <= s.len() { at + take } else { s.len() }
+    out.push_bytes(s[at..end])
+    at = end
+}
+
+/// Offset of the brace closing the group whose content starts at `at`, or `s.len()`.
+priv fn preview_tex_group_end(s: [u8], at: u64) -> u64 {
+    let level: u64 = 1
+    let i = at
+    while i < s.len() {
+        let c = s[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' {
+            level += 1
+        } else if c == '}' {
+            level -= 1
+            if level == 0 { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Interprets the group opening at `at` (`s[at] == '{'`), copying it verbatim past the depth cap.
+priv fn preview_tex_group(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) {
+    at += 1
+    if depth >= PREVIEW_TEX_MAX_DEPTH {
+        let end = preview_tex_group_end(s, at)
+        out.push_bytes(s[at..end])
+        at = if end < s.len() { end + 1 } else { end }
+        return
+    }
+    preview_tex_seq(s, mut at, mut out, depth + 1, true)
+}
+
+/// Interprets one macro argument: a group or a single token, after optional spaces.
+priv fn preview_tex_arg(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) {
+    while at < s.len() && (s[at] == ' ' || s[at] == '\n' || s[at] == '\t' || s[at] == '\r') { at += 1 }
+    if at >= s.len() { return }
+    if s[at] == '{' {
+        preview_tex_group(s, mut at, mut out, depth)
+    } else if depth >= PREVIEW_TEX_MAX_DEPTH || s[at] == '}' {
+        if s[at] != '}' { preview_tex_copy_char(s, mut at, mut out) }
+    } else {
+        preview_tex_token(s, mut at, mut out, depth)
+    }
+}
+
+/// Renders one argument into a fresh buffer.
+priv fn preview_tex_arg_text(s: [u8], mut at: u64, depth: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    preview_tex_arg(s, mut at, mut out, depth + 1)
+    out
+}
+
+/// The raw text of a `{...}` group at `at` (after spaces), uninterpreted; empty when absent.
+priv fn preview_tex_raw_group(s: [u8], mut at: u64) -> [u8] {
+    let n = s.len()
+    let i = at
+    while i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t') { i += 1 }
+    if i >= n || s[i] != '{' { return s[0..0] }
+    let end = preview_tex_group_end(s, i + 1)
+    at = if end < n { end + 1 } else { end }
+    s[i + 1..end]
+}
+
+/// The raw text of an optional `[...]` argument at `at` (after spaces); empty when absent.
+priv fn preview_tex_raw_optional(s: [u8], mut at: u64) -> [u8] {
+    let n = s.len()
+    let i = at
+    while i < n && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    if i >= n || s[i] != '[' { return s[0..0] }
+    let level: u64 = 0
+    let j = i + 1
+    let stop = if n - j > PREVIEW_TEX_OPTIONAL_MAX { j + PREVIEW_TEX_OPTIONAL_MAX } else { n }
+    if std.bytes.find_byte(s, j, stop, ']') >= stop { return s[0..0] }
+    while j < stop {
+        let c = s[j]
+        if c == '{' {
+            level += 1
+        } else if c == '}' && level > 0 {
+            level -= 1
+        } else if c == ']' && level == 0 {
+            at = j + 1
+            return s[i + 1..j]
+        }
+        j += 1
+    }
+    s[0..0]
+}
+
+priv fn preview_is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Interprets a control sequence at `at` (`s[at] == '\\'`).
+priv fn preview_tex_command(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) {
+    at += 1
+    if at >= s.len() { return }
+    let c = s[at]
+    if !preview_is_alpha(c) {
+        at += 1
+        if c == '\\' {
+            out.push_byte('\n')
+        } else if c == ',' || c == ':' || c == ';' || c == ' ' || c == '>' {
+            out.push_byte(' ')
+        } else if c == '{' || c == '}' || c == '$' || c == '%' || c == '&' || c == '#' || c == '_' {
+            out.push_byte(c)
+        } else if c == '|' {
+            out.push_str("‖")
+        } else if preview_tex_accent_symbol(c) is .Some(mark) {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_accent(mut out, arg.view_of(), mark, false)
+        } else if c >= 0x80 {
+            at -= 1
+            preview_tex_copy_char(s, mut at, mut out)
+        } else if c != '!' && c != '(' && c != ')' && c != '[' && c != ']' {
+            out.push_byte(c)
+        }
+        return
+    }
+    let start = at
+    while at < s.len() && preview_is_alpha(s[at]) { at += 1 }
+    let name = std.text.from_utf8_lossy(s[start..at])
+    if at < s.len() && s[at] == '*' { at += 1 }
+    if preview_tex_symbol(name) is .Some(sym) {
+        out.push_str(sym)
+        return
+    }
+    preview_tex_macro(name, s, mut at, mut out, depth)
+}
+
+/// Combining mark for the text accents `\'`, `\"`, `` \` ``, `\^`, `\~`, `\=`, `\.`.
+priv fn preview_tex_accent_symbol(c: u8) -> Option<u32> {
+    match c {
+        '\'' => .Some(0x301),
+        '"' => .Some(0x308),
+        '`' => .Some(0x300),
+        '^' => .Some(0x302),
+        '~' => .Some(0x303),
+        '=' => .Some(0x304),
+        '.' => .Some(0x307),
+        _ => .None,
+    }
+}
+
+/// Puts combining `mark` after the last scalar of `arg` (after every scalar when `each`).
+priv fn preview_tex_accent(mut out: std.bytes.Bytes, arg: [u8], mark: u32, each: bool) {
+    if arg.is_empty() {
+        let _ = out.push_scalar(mark)
+        return
+    }
+    let i: u64 = 0
+    while i < arg.len() {
+        let len = std.text.scalar_len(arg[i])
+        let take = if len == 0 { 1 } else { len }
+        let end = if i + take <= arg.len() { i + take } else { arg.len() }
+        out.push_bytes(arg[i..end])
+        if each || end >= arg.len() {
+            if arg[i] != ' ' { let _ = out.push_scalar(mark) }
+        }
+        i = end
+    }
+}
+
+/// Interprets a named macro that is not a plain symbol.
+priv fn preview_tex_macro(name: str, s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) {
+    match name {
+        "frac" | "dfrac" | "tfrac" | "cfrac" => {
+            let a = preview_tex_arg_text(s, mut at, depth)
+            let b = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_fraction(mut out, a.view_of(), b.view_of())
+        }
+        "binom" | "dbinom" | "tbinom" | "choose" => {
+            let a = preview_tex_arg_text(s, mut at, depth)
+            let b = preview_tex_arg_text(s, mut at, depth)
+            out.push_str("C(")
+            out.push_bytes(a.view_of())
+            out.push_str(", ")
+            out.push_bytes(b.view_of())
+            out.push_byte(')')
+        }
+        "sqrt" => {
+            let index_raw = preview_tex_raw_optional(s, mut at)
+            let index = std.bytes.Bytes.new()
+            let k: u64 = 0
+            preview_tex_seq(index_raw, mut k, mut index, depth + 1, false)
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            let idx = index.view_of()
+            if idx.is_empty() || idx.eq(b"2") {
+                out.push_str("√")
+            } else if idx.eq(b"3") {
+                out.push_str("∛")
+            } else if idx.eq(b"4") {
+                out.push_str("∜")
+            } else {
+                preview_tex_script(mut out, idx, true)
+                out.push_str("√")
+            }
+            preview_tex_push_atom(mut out, arg.view_of())
+        }
+        "mathbb" | "Bbb" | "mathbbm" | "mathds" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_alphabet(mut out, arg.view_of(), 0)
+        }
+        "mathcal" | "mathscr" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_alphabet(mut out, arg.view_of(), 1)
+        }
+        "mathfrak" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_alphabet(mut out, arg.view_of(), 2)
+        }
+        "text" | "textrm" | "textnormal" | "textup" | "textit" | "textbf" | "texttt" | "textsf" | "emph"
+            | "mbox" | "hbox" | "operatorname" | "mathop" | "mathrm" | "mathit" | "mathbf" | "mathsf"
+            | "mathtt" | "mathnormal" | "boldsymbol" | "bm" | "pmb" | "mathbin" | "mathrel" | "mathord"
+            | "substack" | "cancel" | "bcancel" | "xcancel" | "ensuremath" | "underbrace" | "overbrace" => {
+            preview_tex_arg(s, mut at, mut out, depth + 1)
+        }
+        "left" | "right" | "middle" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr"
+            | "biggl" | "biggr" | "Biggl" | "Biggr" | "bigm" | "Bigm" => {
+            while at < s.len() && s[at] == ' ' { at += 1 }
+            if at < s.len() && s[at] == '.' { at += 1 }
+        }
+        "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits" | "nolimits"
+            | "nonumber" | "notag" | "nobreak" | "allowbreak" | "centering" | "hline" | "noindent" => {}
+        "label" | "phantom" | "hphantom" | "vphantom" | "hspace" | "vspace" | "color" => {
+            let _ = preview_tex_raw_group(s, mut at)
+        }
+        "textcolor" | "colorbox" => {
+            let _ = preview_tex_raw_group(s, mut at)
+            preview_tex_arg(s, mut at, mut out, depth + 1)
+        }
+        "tag" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            out.push_str(" (")
+            out.push_bytes(arg.view_of())
+            out.push_byte(')')
+        }
+        "boxed" | "fbox" | "framebox" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            out.push_byte('[')
+            out.push_bytes(arg.view_of())
+            out.push_byte(']')
+        }
+        "begin" => {
+            let env = preview_tex_raw_group(s, mut at)
+            preview_tex_env(mut out, env, true)
+            if env.eq(b"array") || env.eq(b"alignat") || env.eq(b"alignat*") || env.eq(b"tabular") {
+                let _ = preview_tex_raw_group(s, mut at)
+            }
+        }
+        "end" => {
+            let env = preview_tex_raw_group(s, mut at)
+            preview_tex_env(mut out, env, false)
+        }
+        "hat" | "widehat" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x302, false),
+        "bar" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x304, false),
+        "overline" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x305, true),
+        "underline" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x332, true),
+        "vec" | "overrightarrow" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x20D7, false),
+        "dot" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x307, false),
+        "ddot" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x308, false),
+        "tilde" | "widetilde" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x303, false),
+        "check" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x30C, false),
+        "acute" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x301, false),
+        "grave" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x300, false),
+        "breve" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x306, false),
+        "mathring" => preview_tex_accent_arg(s, mut at, mut out, depth, 0x30A, false),
+        "overset" | "stackrel" => {
+            let top = preview_tex_arg_text(s, mut at, depth)
+            let base = preview_tex_arg_text(s, mut at, depth)
+            out.push_bytes(base.view_of())
+            preview_tex_script(mut out, top.view_of(), true)
+        }
+        "underset" => {
+            let bottom = preview_tex_arg_text(s, mut at, depth)
+            let base = preview_tex_arg_text(s, mut at, depth)
+            out.push_bytes(base.view_of())
+            preview_tex_script(mut out, bottom.view_of(), false)
+        }
+        "xrightarrow" | "xleftarrow" => {
+            let _ = preview_tex_raw_optional(s, mut at)
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            out.push_str(if name == "xrightarrow" { "→" } else { "←" })
+            preview_tex_script(mut out, arg.view_of(), true)
+        }
+        "not" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            preview_tex_negate(mut out, arg.view_of())
+        }
+        "pmod" => {
+            let arg = preview_tex_arg_text(s, mut at, depth)
+            out.push_str(" (mod ")
+            out.push_bytes(arg.view_of())
+            out.push_byte(')')
+        }
+        "bmod" | "mod" => out.push_str(" mod "),
+        _ => out.push_str(name),
+    }
+}
+
+priv fn preview_tex_accent_arg(s: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64, mark: u32, each: bool) {
+    let arg = preview_tex_arg_text(s, mut at, depth)
+    preview_tex_accent(mut out, arg.view_of(), mark, each)
+}
+
+/// Delimiters drawn for matrix-like environments.
+priv fn preview_tex_env(mut out: std.bytes.Bytes, env: [u8], open: bool) {
+    let pair: (str, str) = if env.eq(b"pmatrix") || env.eq(b"pmatrix*") {
+        ("(", ")")
+    } else if env.eq(b"bmatrix") || env.eq(b"bmatrix*") {
+        ("[", "]")
+    } else if env.eq(b"Bmatrix") {
+        ("{", "}")
+    } else if env.eq(b"vmatrix") {
+        ("|", "|")
+    } else if env.eq(b"Vmatrix") {
+        ("‖", "‖")
+    } else if env.eq(b"cases") || env.eq(b"dcases") {
+        ("{ ", "")
+    } else {
+        ("", "")
+    }
+    out.push_str(if open { pair.0 } else { pair.1 })
+    out.push_byte(' ')
+}
+
+/// `\not` applied to a rendered relation.
+priv fn preview_tex_negate(mut out: std.bytes.Bytes, arg: [u8]) {
+    let s = std.text.from_utf8_lossy(arg).trim()
+    let neg = match s {
+        "=" => "≠",
+        "∈" => "∉",
+        "⊂" => "⊄",
+        "⊃" => "⊅",
+        "⊆" => "⊈",
+        "⊇" => "⊉",
+        "≡" => "≢",
+        "∃" => "∄",
+        "∼" => "≁",
+        "≈" => "≉",
+        "<" => "≮",
+        ">" => "≯",
+        "≤" => "≰",
+        "≥" => "≱",
+        "|" => "∤",
+        _ => "",
+    }
+    if !neg.is_empty() {
+        out.push_str(neg)
+    } else {
+        out.push_str(s)
+        let _ = out.push_scalar(0x338)
+    }
+}
+
+/// True when `s` reads as one unit without parentheses (no spaces or binary operators).
+priv fn preview_tex_simple(s: [u8]) -> bool {
+    if s.is_empty() { return false }
+    for b in s {
+        if b == ' ' || b == '+' || b == '-' || b == '=' || b == '/' || b == '*' || b == ',' || b == '<' || b == '>' || b == '\n' {
+            return false
+        }
+    }
+    let t = std.text.from_utf8_lossy(s)
+    !(t.contains("−") || t.contains("·") || t.contains("×") || t.contains("⋅") || t.contains("±"))
+}
+
+priv fn preview_tex_push_atom(mut out: std.bytes.Bytes, s: [u8]) {
+    if preview_tex_simple(s) {
+        out.push_bytes(s)
+    } else {
+        out.push_byte('(')
+        out.push_bytes(s)
+        out.push_byte(')')
+    }
+}
+
+priv fn preview_tex_fraction(mut out: std.bytes.Bytes, a: [u8], b: [u8]) {
+    let ta = std.text.from_utf8_lossy(a).trim()
+    let tb = std.text.from_utf8_lossy(b).trim()
+    let vulgar = match "$ta/$tb" {
+        "1/2" => "½",
+        "1/3" => "⅓",
+        "2/3" => "⅔",
+        "1/4" => "¼",
+        "3/4" => "¾",
+        "1/5" => "⅕",
+        "1/6" => "⅙",
+        "1/8" => "⅛",
+        _ => "",
+    }
+    if !vulgar.is_empty() {
+        out.push_str(vulgar)
+        return
+    }
+    preview_tex_push_atom(mut out, ta)
+    out.push_byte('/')
+    preview_tex_push_atom(mut out, tb)
+}
+
+/// Decodes the scalar at `s[i]`, returning it and its byte length (`U+FFFD`, 1 when malformed).
+priv fn preview_utf8_at(s: [u8], i: u64) -> (u32, u64) {
+    let b0 = s[i]
+    if b0 < 0x80 { return (b0.to_u32(), 1) }
+    let len = std.text.scalar_len(b0)
+    if len < 2 || i + len > s.len() { return (0xFFFD, 1) }
+    let cp: u32 = if len == 2 { (b0 & 0x1F).to_u32() } else if len == 3 { (b0 & 0x0F).to_u32() } else { (b0 & 0x07).to_u32() }
+    for k in 1..len {
+        let b = s[i + k]
+        if b & 0xC0 != 0x80 { return (0xFFFD, 1) }
+        cp = (cp << 6) | (b & 0x3F).to_u32()
+    }
+    (cp, len)
+}
+
+/// Writes `arg` as a superscript (`sup`) or subscript, in Unicode when every scalar has a form.
+priv fn preview_tex_script(mut out: std.bytes.Bytes, arg: [u8], sup: bool) {
+    let text = std.text.from_utf8_lossy(arg).trim()
+    if text.is_empty() { return }
+    let mapped = std.bytes.Bytes.with_capacity(text.len() * 3)
+    let count: u64 = 0
+    let all = true
+    let i: u64 = 0
+    let src: [u8] = text
+    while i < src.len() {
+        let (cp, len) = preview_utf8_at(src, i)
+        let m = if sup { preview_tex_sup(cp) } else { preview_tex_sub(cp) }
+        if m == 0 {
+            all = false
+            break
+        }
+        let _ = mapped.push_scalar(m)
+        count += 1
+        i += len
+    }
+    if all {
+        out.push_bytes(mapped.view_of())
+        return
+    }
+    out.push_byte(if sup { '^' } else { '_' })
+    if count == 0 && std.text.char_count(text) == 1 {
+        out.push_str(text)
+    } else {
+        out.push_byte('(')
+        out.push_str(text)
+        out.push_byte(')')
+    }
+}
+
+priv fn preview_tex_sup(cp: u32) -> u32 {
+    if cp >= '4' && cp <= '9' { return 0x2074 + (cp - '4') }
+    match cp {
+        '0' => 0x2070, '1' => 0xB9, '2' => 0xB2, '3' => 0xB3,
+        '+' => 0x207A, '-' => 0x207B, 0x2212 => 0x207B, '=' => 0x207C, '(' => 0x207D, ')' => 0x207E,
+        'a' => 0x1D43, 'b' => 0x1D47, 'c' => 0x1D9C, 'd' => 0x1D48, 'e' => 0x1D49, 'f' => 0x1DA0,
+        'g' => 0x1D4D, 'h' => 0x2B0, 'i' => 0x2071, 'j' => 0x2B2, 'k' => 0x1D4F, 'l' => 0x2E1,
+        'm' => 0x1D50, 'n' => 0x207F, 'o' => 0x1D52, 'p' => 0x1D56, 'r' => 0x2B3, 's' => 0x2E2,
+        't' => 0x1D57, 'u' => 0x1D58, 'v' => 0x1D5B, 'w' => 0x2B7, 'x' => 0x2E3, 'y' => 0x2B8,
+        'z' => 0x1DBB,
+        'A' => 0x1D2C, 'B' => 0x1D2E, 'D' => 0x1D30, 'E' => 0x1D31, 'G' => 0x1D33, 'H' => 0x1D34,
+        'I' => 0x1D35, 'J' => 0x1D36, 'K' => 0x1D37, 'L' => 0x1D38, 'M' => 0x1D39, 'N' => 0x1D3A,
+        'O' => 0x1D3C, 'P' => 0x1D3E, 'R' => 0x1D3F, 'T' => 0x1D40, 'U' => 0x1D41, 'V' => 0x2C7D,
+        'W' => 0x1D42,
+        0x3B1 => 0x1D45, 0x3B2 => 0x1D5D, 0x3B3 => 0x1D5E, 0x3B4 => 0x1D5F, 0x3B8 => 0x1DBF,
+        0x3C6 => 0x1D60, 0x3D5 => 0x1D60, 0x3C7 => 0x1D61,
+        0x2032 => 0x2032, 0x2033 => 0x2033, 0x2218 => 0xB0, 0xB0 => 0xB0, '*' => '*', 0x2217 => '*',
+        _ => 0,
+    }
+}
+
+priv fn preview_tex_sub(cp: u32) -> u32 {
+    if cp >= '0' && cp <= '9' { return 0x2080 + (cp - '0') }
+    match cp {
+        '+' => 0x208A, '-' => 0x208B, 0x2212 => 0x208B, '=' => 0x208C, '(' => 0x208D, ')' => 0x208E,
+        'a' => 0x2090, 'e' => 0x2091, 'h' => 0x2095, 'i' => 0x1D62, 'j' => 0x2C7C, 'k' => 0x2096,
+        'l' => 0x2097, 'm' => 0x2098, 'n' => 0x2099, 'o' => 0x2092, 'p' => 0x209A, 'r' => 0x1D63,
+        's' => 0x209B, 't' => 0x209C, 'u' => 0x1D64, 'v' => 0x1D65, 'x' => 0x2093,
+        0x3B2 => 0x1D66, 0x3B3 => 0x1D67, 0x3C1 => 0x1D68, 0x3C6 => 0x1D69, 0x3D5 => 0x1D69, 0x3C7 => 0x1D6A,
+        _ => 0,
+    }
+}
+
+/// Maps ASCII letters (and digits for double-struck) to a math alphabet:
+/// 0 = double-struck, 1 = script, 2 = fraktur.
+priv fn preview_tex_alphabet(mut out: std.bytes.Bytes, arg: [u8], alphabet: u8) {
+    for b in arg {
+        let cp = b.to_u32()
+        let m: u32 = if b >= 'A' && b <= 'Z' {
+            preview_tex_alpha_upper(cp, alphabet)
+        } else if b >= 'a' && b <= 'z' {
+            let base: u32 = if alphabet == 0 { 0x1D552 } else if alphabet == 1 { 0x1D4B6 } else { 0x1D51E }
+            let special: u32 = if alphabet == 1 { match b { 'e' => 0x212F, 'g' => 0x210A, 'o' => 0x2134, _ => 0 } } else { 0 }
+            if special != 0 { special } else { base + (cp - 'a') }
+        } else if b >= '0' && b <= '9' && alphabet == 0 {
+            0x1D7D8 + (cp - '0')
+        } else {
+            0
+        }
+        if m != 0 {
+            let _ = out.push_scalar(m)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn preview_tex_alpha_upper(cp: u32, alphabet: u8) -> u32 {
+    let special: u32 = if alphabet == 0 {
+        match cp { 'C' => 0x2102, 'H' => 0x210D, 'N' => 0x2115, 'P' => 0x2119, 'Q' => 0x211A, 'R' => 0x211D, 'Z' => 0x2124, _ => 0 }
+    } else if alphabet == 1 {
+        match cp { 'B' => 0x212C, 'E' => 0x2130, 'F' => 0x2131, 'H' => 0x210B, 'I' => 0x2110, 'L' => 0x2112, 'M' => 0x2133, 'R' => 0x211B, _ => 0 }
+    } else {
+        match cp { 'C' => 0x212D, 'H' => 0x210C, 'I' => 0x2111, 'R' => 0x211C, 'Z' => 0x2128, _ => 0 }
+    }
+    if special != 0 { return special }
+    let base: u32 = if alphabet == 0 { 0x1D538 } else if alphabet == 1 { 0x1D49C } else { 0x1D504 }
+    base + (cp - 'A')
+}
+
+/// The Unicode text for a TeX symbol command (math and text mode), if it is one.
+priv fn preview_tex_symbol(name: str) -> Option<str> {
+    let sym = match name {
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" => "ϵ",
+        "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η", "theta" => "θ", "vartheta" => "ϑ",
+        "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ",
+        "omicron" => "ο", "pi" => "π", "varpi" => "ϖ", "rho" => "ρ", "varrho" => "ϱ",
+        "sigma" => "σ", "varsigma" => "ς", "tau" => "τ", "upsilon" => "υ", "phi" => "ϕ",
+        "varphi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π",
+        "Sigma" => "Σ", "Upsilon" => "Υ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω",
+        "sum" => "∑", "prod" => "∏", "coprod" => "∐", "int" => "∫", "iint" => "∬", "iiint" => "∭",
+        "oint" => "∮", "infty" => "∞", "partial" => "∂", "nabla" => "∇", "pm" => "±", "mp" => "∓",
+        "times" => "×", "div" => "÷", "cdot" => "⋅", "ast" => "∗", "star" => "⋆", "circ" => "∘",
+        "bullet" => "•", "le" => "≤", "leq" => "≤", "ge" => "≥", "geq" => "≥", "ne" => "≠",
+        "neq" => "≠", "approx" => "≈", "sim" => "∼", "simeq" => "≃", "cong" => "≅", "equiv" => "≡",
+        "propto" => "∝", "ll" => "≪", "gg" => "≫", "prec" => "≺", "succ" => "≻", "preceq" => "⪯",
+        "succeq" => "⪰", "in" => "∈", "notin" => "∉", "ni" => "∋", "subset" => "⊂",
+        "supset" => "⊃", "subseteq" => "⊆", "supseteq" => "⊇", "subsetneq" => "⊊",
+        "supsetneq" => "⊋", "cup" => "∪", "cap" => "∩", "setminus" => "∖", "emptyset" => "∅",
+        "varnothing" => "∅", "forall" => "∀", "exists" => "∃", "nexists" => "∄", "neg" => "¬",
+        "lnot" => "¬", "land" => "∧", "wedge" => "∧", "lor" => "∨", "vee" => "∨", "oplus" => "⊕",
+        "ominus" => "⊖", "otimes" => "⊗", "odot" => "⊙", "oslash" => "⊘", "perp" => "⊥",
+        "parallel" => "∥", "mid" => "∣", "nmid" => "∤", "angle" => "∠", "triangle" => "△",
+        "prime" => "′", "to" => "→", "rightarrow" => "→", "leftarrow" => "←", "gets" => "←",
+        "leftrightarrow" => "↔", "Rightarrow" => "⇒", "Leftarrow" => "⇐", "Leftrightarrow" => "⇔",
+        "implies" => "⟹", "impliedby" => "⟸", "iff" => "⟺", "mapsto" => "↦",
+        "longrightarrow" => "⟶", "longleftarrow" => "⟵", "longleftrightarrow" => "⟷",
+        "Longrightarrow" => "⟹", "Longleftarrow" => "⟸", "longmapsto" => "⟼", "uparrow" => "↑",
+        "downarrow" => "↓", "updownarrow" => "↕", "Uparrow" => "⇑", "Downarrow" => "⇓",
+        "hookrightarrow" => "↪", "hookleftarrow" => "↩", "nearrow" => "↗", "searrow" => "↘",
+        "rightharpoonup" => "⇀", "rightleftharpoons" => "⇌", "langle" => "⟨", "rangle" => "⟩",
+        "lceil" => "⌈", "rceil" => "⌉", "lfloor" => "⌊", "rfloor" => "⌋", "lvert" => "|",
+        "rvert" => "|", "vert" => "|", "Vert" => "‖", "lVert" => "‖", "rVert" => "‖",
+        "backslash" => "\\", "hbar" => "ℏ", "ell" => "ℓ", "Re" => "ℜ", "Im" => "ℑ", "aleph" => "ℵ",
+        "wp" => "℘", "top" => "⊤", "bot" => "⊥", "vdash" => "⊢", "dashv" => "⊣", "models" => "⊨",
+        "dagger" => "†", "ddagger" => "‡", "dag" => "†", "ddag" => "‡", "sqcup" => "⊔",
+        "sqcap" => "⊓", "bigcup" => "⋃", "bigcap" => "⋂", "bigoplus" => "⨁", "bigotimes" => "⨂",
+        "bigvee" => "⋁", "bigwedge" => "⋀", "bigsqcup" => "⨆", "colon" => ":", "cdotp" => "·",
+        "ldots" => "…", "dots" => "…", "dotsc" => "…", "dotsb" => "⋯", "cdots" => "⋯",
+        "vdots" => "⋮", "ddots" => "⋱", "therefore" => "∴", "because" => "∵", "square" => "□",
+        "Box" => "□", "blacksquare" => "■", "checkmark" => "✓", "degree" => "°", "lbrace" => "{",
+        "rbrace" => "}", "lbrack" => "[", "rbrack" => "]", "quad" => " ", "qquad" => "  ",
+        "enspace" => " ", "thinspace" => " ", "sharp" => "♯", "flat" => "♭", "natural" => "♮",
+        "clubsuit" => "♣", "diamondsuit" => "♢", "heartsuit" => "♡", "spadesuit" => "♠",
+        "leqslant" => "⩽", "geqslant" => "⩾", "lesssim" => "≲", "gtrsim" => "≳", "doteq" => "≐",
+        "asymp" => "≍", "bowtie" => "⋈", "coloneqq" => "≔", "triangleq" => "≜", "smile" => "⌣",
+        "frown" => "⌢", "imath" => "ı", "jmath" => "ȷ", "Diamond" => "◇", "lozenge" => "◊",
+        "diamond" => "⋄", "wr" => "≀", "amalg" => "⨿", "uplus" => "⊎", "sqsubseteq" => "⊑",
+        "sqsupseteq" => "⊒", "lhd" => "⊲", "rhd" => "⊳", "unlhd" => "⊴", "unrhd" => "⊵",
+        "bigtriangleup" => "△", "bigtriangledown" => "▽", "nparallel" => "∦", "ncong" => "≇",
+        "complement" => "∁", "mho" => "℧", "eth" => "ð", "beth" => "ℶ", "gimel" => "ℷ",
+        "sin" => "sin", "cos" => "cos", "tan" => "tan", "cot" => "cot", "sec" => "sec",
+        "csc" => "csc", "arcsin" => "arcsin", "arccos" => "arccos", "arctan" => "arctan",
+        "sinh" => "sinh", "cosh" => "cosh", "tanh" => "tanh", "coth" => "coth", "log" => "log",
+        "ln" => "ln", "lg" => "lg", "exp" => "exp", "lim" => "lim", "liminf" => "lim inf",
+        "limsup" => "lim sup", "max" => "max", "min" => "min", "sup" => "sup", "inf" => "inf",
+        "det" => "det", "gcd" => "gcd", "deg" => "deg", "dim" => "dim", "ker" => "ker",
+        "arg" => "arg", "hom" => "hom", "Pr" => "Pr", "argmax" => "argmax", "argmin" => "argmin",
+        "LaTeX" => "LaTeX", "TeX" => "TeX", "LaTeXe" => "LaTeX2ε", "textendash" => "–",
+        "textemdash" => "—", "textbackslash" => "\\", "textasciitilde" => "~",
+        "textasciicircum" => "^", "textbullet" => "•", "textbar" => "|", "textless" => "<",
+        "textgreater" => ">", "textunderscore" => "_", "textquoteleft" => "‘",
+        "textquoteright" => "’", "textquotedblleft" => "“", "textquotedblright" => "”",
+        "textdegree" => "°", "textregistered" => "®", "texttrademark" => "™",
+        "textcopyright" => "©", "copyright" => "©", "euro" => "€", "pounds" => "£",
+        "textsection" => "§", "S" => "§", "P" => "¶", "ss" => "ß", "ae" => "æ", "AE" => "Æ",
+        "oe" => "œ", "OE" => "Œ", "o" => "ø", "O" => "Ø", "aa" => "å", "AA" => "Å", "l" => "ł",
+        "L" => "Ł", "i" => "ı", "j" => "ȷ", "guillemotleft" => "«", "guillemotright" => "»",
+        "textellipsis" => "…", "slash" => "/", "lq" => "‘", "rq" => "’",
+        _ => "",
+    }
+    if sym.is_empty() { .None } else { .Some(sym) }
+}

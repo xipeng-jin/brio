@@ -1,0 +1,179 @@
+/// `TermHost`: the terminal PTY sessions (linear `ui.terminal.LocalSession`s) the window loop owns
+/// outside `App`. It runs the `TermOp`s `term_ui` queues and polls every session without blocking,
+/// answering with `Msg.Term` messages (output, exits, spawn failures).
+///
+/// Teardown and the UI thread: reads, writes, resizes and exit checks never block. Ending a
+/// session does in two cases. `TermOp.Kill` (and `TermHost.close` on quit, per session) calls
+/// `kill_and_close`, which sends SIGKILL and then waits for the child up to `pty`'s 500 ms
+/// force-reap bound; a killed child normally dies at once, so the wait only shows for a process
+/// stuck in uninterruptible sleep. A session that reached EOF without being reaped within
+/// `TERM_UI_EXIT_POLLS` is killed the same way. A child already reaped by `try_wait` closes
+/// without waiting. `pkg/pty` and `ui.terminal.LocalSession` offer no non-blocking kill: removing
+/// the wait needs either a `LocalSession.signal` (send SIGKILL, keep polling `try_wait`, then
+/// `close`, which returns the cached status at once) or moving `kill_and_close` to a worker thread.
+namespace brio
+
+/// Bytes read from one session per poll (the rest waits for the next turn).
+priv const TERM_UI_READ_CAP: u64 = 262_144
+/// Polls after EOF to wait for the child's exit status before killing it.
+priv const TERM_UI_EXIT_POLLS: u64 = 60
+/// Polls spent draining output after the child exited while something else (a background job)
+/// keeps the terminal open; then the session is closed and the pane told it ended.
+priv const TERM_UI_DRAIN_POLLS: u64 = 30
+
+priv struct TermHostSession {
+    priv id: u64
+    priv local: ui.terminal.LocalSession
+    priv eof: bool = false
+    /// The child was reaped before the PTY reached EOF.
+    priv exited: bool = false
+    priv eof_polls: u64 = 0
+}
+
+/// Terminal sessions (linear PTY handles) owned by the window loop.
+pub struct TermHost {
+    priv sessions: Vec<TermHostSession> = []
+}
+
+pub fn TermHost.new() -> TermHost { TermHost {} }
+
+/// Kills and reaps every session (each bounded by the PTY's forced-close wait).
+pub fn TermHost.close(move th: TermHost) needs { pty.PtySys, std.os.Libc } {
+    let TermHost { sessions } = move th
+    for s in move sessions {
+        let TermHostSession { local, .. } = move s
+        let _ = local.kill_and_close()
+    }
+}
+
+priv fn term_ui_host_ix(th: TermHost, id: u64) -> Option<u64> {
+    for i in 0..th.sessions.len() {
+        if th.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// An exit status as one code: the exit code, `128 + signal`, or `-1` when unknown.
+pub fn term_ui_exit_code(st: pty.ExitStatus) -> i64 {
+    match st {
+        .Exited(c) => c.to_i64()
+        .Signaled(s) => 128 + s.to_i64()
+        .Unknown => -1
+    }
+}
+
+/// Performs queued operations; returns messages to deliver.
+pub fn TermHost.apply(mut th: TermHost, move ops: Vec<TermOp>) -> Vec<Msg> needs { pty.PtySys, std.os.Libc } {
+    let out: Vec<Msg> = []
+    for op in move ops {
+        match move op {
+            .Spawn { id, program, args, cwd, env, rows, cols } => {
+                if term_ui_host_ix(th, id) is .Some(_) { continue }
+                let size = vt.GridSize.new(if rows == 0 { 1 } else { rows }, if cols == 0 { 1 } else { cols })
+                let local = ui.terminal.LocalSession.spawn_with_env(program, args.view_of(), cwd, size, env.view_of()) catch {
+                    std.sys.IoError { kind, .. } => {
+                        out.push(Msg.Term(TermMsg.SpawnFailed { id, message: "cannot start ${program}: ${kind}" }))
+                        continue
+                    }
+                }
+                th.sessions.push(TermHostSession { id, local })
+            }
+            .Write { id, bytes } => {
+                let .Some(i) = term_ui_host_ix(th, id) else { continue }
+                if th.sessions[i].eof { continue }
+                let _ = th.sessions[i].local.send(bytes.view_of()) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                    std.sys.IoError { .. } => {
+                        th.sessions[i].local.clear_tx()
+                        0u64
+                    },
+                }
+            }
+            .Resize { id, rows, cols, pixels } => {
+                let .Some(i) = term_ui_host_ix(th, id) else { continue }
+                if th.sessions[i].eof || rows == 0 || cols == 0 { continue }
+                // A failed resize keeps the old PTY size; the next layout change retries.
+                let _ = try {
+                    th.sessions[i].local.resize(vt.GridSize.new(rows, cols), pixels)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            .Kill { id } => {
+                let .Some(i) = term_ui_host_ix(th, id) else { continue }
+                match th.sessions.try_remove(i) {
+                    .Some(s) => {
+                        let TermHostSession { local, .. } = move s
+                        let _ = local.kill_and_close()
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads available output (capped per session), flushes pending input, and reports exits.
+/// Never blocks.
+pub fn TermHost.poll(mut th: TermHost) -> Vec<Msg> needs { pty.PtySys, std.os.Libc } {
+    let out: Vec<Msg> = []
+    let i: u64 = 0
+    while i < th.sessions.len() {
+        let id = th.sessions[i].id
+        if !th.sessions[i].eof && th.sessions[i].local.has_pending_tx() {
+            let _ = th.sessions[i].local.flush_tx() catch {
+                std.sys.IoError { .. } => {
+                    th.sessions[i].local.clear_tx()
+                    0u64
+                },
+            }
+        }
+        let rx = std.bytes.Bytes.new()
+        while !th.sessions[i].eof && rx.len() < TERM_UI_READ_CAP {
+            let status = th.sessions[i].local.poll_read(mut rx) catch {
+                std.sys.IoError { .. } => ui.terminal.PollRead.Eof,
+            }
+            match status {
+                .Ready(_) => ()
+                .Pending => break
+                .Eof => {
+                    th.sessions[i].eof = true
+                    th.sessions[i].local.clear_tx()
+                }
+            }
+        }
+        if rx.len() > 0 { out.push(Msg.Term(TermMsg.Output { id, bytes: rx })) }
+        // A shell that exits while a background job still holds the PTY never reaches EOF, so
+        // watch the child itself too (a non-blocking `waitpid`, which also reaps it).
+        if !th.sessions[i].eof && !th.sessions[i].exited && th.sessions[i].local.try_wait() is .Some(_) {
+            th.sessions[i].exited = true
+        }
+        if th.sessions[i].eof || th.sessions[i].exited {
+            th.sessions[i].eof_polls += 1
+            let waited = th.sessions[i].local.try_wait()
+            let finished = if th.sessions[i].eof {
+                waited is .Some(_) || th.sessions[i].eof_polls > TERM_UI_EXIT_POLLS
+            } else {
+                th.sessions[i].eof_polls > TERM_UI_DRAIN_POLLS
+            }
+            if finished {
+                match th.sessions.try_remove(i) {
+                    .Some(s) => {
+                        let TermHostSession { local, .. } = move s
+                        let st = if waited is .Some(_) { local.close() } else { local.kill_and_close() }
+                        out.push(Msg.Term(TermMsg.Exited { id, code: term_ui_exit_code(st) }))
+                    }
+                    .None => ()
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// True while any session is alive.
+pub fn TermHost.busy(th: TermHost) -> bool { th.sessions.len() > 0 }

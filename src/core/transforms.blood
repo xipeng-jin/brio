@@ -1,0 +1,815 @@
+/// Pure text transforms, TextMate-style snippet expansion and tabstop navigation, file bookmarks,
+/// and the hot-exit backup codec (`brio-backup 1`). Zero UI dependencies.
+namespace brio
+
+priv const HOT_EXIT_PREFIX: str = "brio-backup 1 "
+
+// ----- Case transforms -----
+
+/// Target casing for [[transform_case]].
+@derive(Copy, Eq, Show)
+pub enum CaseKind {
+    Upper
+    Lower
+    Title
+    Toggle
+    Camel
+    Snake
+    Kebab
+}
+
+priv fn transform_is_word_char(c: std.text.Char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c >= 128 && c != 0xA0)
+}
+
+priv fn transform_is_upper_char(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c
+}
+
+priv fn transform_is_lower_char(c: std.text.Char) -> bool {
+    std.text.upper_char(c) != c
+}
+
+priv fn transform_is_digit_char(c: std.text.Char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn transform_title(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    let at_start: bool = true
+    for c in text.chars() {
+        if transform_is_word_char(c) {
+            if at_start {
+                out.push_char(std.text.upper_char(c))
+            } else {
+                out.push_char(std.text.lower_char(c))
+            }
+            at_start = false
+        } else {
+            out.push_char(c)
+            at_start = true
+        }
+    }
+    out.finish()
+}
+
+priv fn transform_toggle(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    for c in text.chars() {
+        let lo = std.text.lower_char(c)
+        let hi = std.text.upper_char(c)
+        if c != lo {
+            out.push_char(lo)
+        } else if c != hi {
+            out.push_char(hi)
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.finish()
+}
+
+/// Splits one line into alphanumeric words, breaking on punctuation/whitespace and camelCase
+/// boundaries (`fooBar` -> `["foo", "Bar"]`, `HTTPServer` -> `["HTTP", "Server"]`).
+priv fn transform_split_words(line: str) -> Vec<Vec<std.text.Char>> {
+    let chars: Vec<std.text.Char> = []
+    for c in line.chars() {
+        chars.push(c)
+    }
+    let words: Vec<Vec<std.text.Char>> = []
+    let cur: Vec<std.text.Char> = []
+    let n = chars.len()
+    for i in 0..n {
+        let c = chars[i]
+        if !transform_is_word_char(c) {
+            if !cur.is_empty() {
+                words.push(move cur)
+                cur = []
+            }
+            continue
+        }
+        if !cur.is_empty() {
+            let prev = cur[cur.len() - 1]
+            let prev_lo_or_num = transform_is_lower_char(prev) || transform_is_digit_char(prev)
+            let cur_up = transform_is_upper_char(c)
+            let next_lo = i + 1 < n && transform_is_lower_char(chars[i + 1])
+            let acronym_break = transform_is_upper_char(prev) && cur_up && next_lo
+            if (prev_lo_or_num && cur_up) || acronym_break {
+                words.push(move cur)
+                cur = []
+            }
+        }
+        cur.push(c)
+    }
+    if !cur.is_empty() {
+        words.push(move cur)
+    }
+    words
+}
+
+priv fn transform_words_line(line: str, kind: CaseKind) -> str {
+    let words = transform_split_words(line)
+    if words.is_empty() {
+        return ""
+    }
+    let out = std.text.Builder.with_capacity(line.len() + words.len())
+    for wi in 0..words.len() {
+        if wi > 0 {
+            if kind == .Snake {
+                out.push_byte('_')
+            } else if kind == .Kebab {
+                out.push_byte('-')
+            }
+        }
+        let w = words[wi]
+        for ci in 0..w.len() {
+            if kind == .Camel && wi > 0 && ci == 0 {
+                out.push_char(std.text.upper_char(w[ci]))
+            } else {
+                out.push_char(std.text.lower_char(w[ci]))
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn transform_by_line(text: str, kind: CaseKind) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let eol = transform_detect_eol(text)
+    let trailing = text.ends_with("\n")
+    let raw_lines = text.lines()
+    let out: Vec<str> = Vec.with_capacity(raw_lines.len())
+    for line in raw_lines {
+        out.push(transform_words_line(line, kind))
+    }
+    transform_join_with_eol(out, eol, trailing)
+}
+
+/// Converts `text` to the requested [[CaseKind]].
+pub fn transform_case(text: str, kind: CaseKind) -> str {
+    match kind {
+        .Upper => std.text.upper(text),
+        .Lower => std.text.lower(text),
+        .Title => transform_title(text),
+        .Toggle => transform_toggle(text),
+        .Camel | .Snake | .Kebab => transform_by_line(text, kind),
+    }
+}
+
+// ----- Line transforms -----
+
+priv fn transform_detect_eol(text: str) -> str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+priv fn transform_join_with_eol(lines: Vec<str>, eol: str, trailing_nl: bool) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(lines, eol)
+    if trailing_nl {
+        joined.push(eol)
+    }
+    joined
+}
+
+priv fn transform_cmp_lines(a: str, b: str, descending: bool) -> Ordering {
+    let ord = std.text.cmp(a, b)
+    if descending {
+        match ord {
+            Ordering.Less => Ordering.Greater,
+            Ordering.Greater => Ordering.Less,
+            Ordering.Equal => Ordering.Equal,
+        }
+    } else {
+        ord
+    }
+}
+
+/// Sorts the lines of `text`, preserving its detected EOL style and trailing newline.
+pub fn transform_sort_lines(text: str, descending: bool) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let eol = transform_detect_eol(text)
+    let trailing = text.ends_with("\n")
+    let lines = text.lines()
+    lines.sort_by { a, b => transform_cmp_lines(a, b, descending) }
+    transform_join_with_eol(lines, eol, trailing)
+}
+
+/// Removes duplicate lines from `text`, preserving first-occurrence order.
+pub fn transform_dedupe_lines(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let eol = transform_detect_eol(text)
+    let trailing = text.ends_with("\n")
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if seen.insert(line.clone()) {
+            out.push(line.clone())
+        }
+    }
+    transform_join_with_eol(out, eol, trailing)
+}
+
+/// Removes lines that are empty or contain only ASCII whitespace.
+pub fn transform_remove_blank_lines(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let eol = transform_detect_eol(text)
+    let trailing = text.ends_with("\n")
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            out.push(line.clone())
+        }
+    }
+    transform_join_with_eol(out, eol, trailing)
+}
+
+priv fn transform_trim_end_ws(line: str) -> str {
+    let end = line.len()
+    while end > 0 {
+        let b = line.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    line[0..end].clone()
+}
+
+/// Trims trailing spaces and tabs from every line while keeping leading indentation intact.
+pub fn transform_trim_trailing_ws(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let eol = transform_detect_eol(text)
+    let trailing = text.ends_with("\n")
+    let out: Vec<str> = []
+    for line in text.lines() {
+        out.push(transform_trim_end_ws(line))
+    }
+    transform_join_with_eol(out, eol, trailing)
+}
+
+// ----- Developer transforms -----
+
+/// Formats RFC 8259 JSON with 2-space indentation.
+pub fn transform_json_pretty(text: str) -> str fails { std.json.Bad } {
+    std.json.format_pretty(text)?
+}
+
+/// Validates RFC 8259 JSON and strips all insignificant whitespace outside string literals.
+pub fn transform_json_minify(text: str) -> str fails { std.json.Bad } {
+    let _ = std.json.format_pretty(text)?
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let in_str: bool = false
+    let escaped: bool = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if in_str {
+            out.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else {
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                continue
+            }
+            if c == '"' {
+                in_str = true
+            }
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn transform_push_u4(mut out: std.text.Builder, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, std.enc.Case.Upper)
+}
+
+/// Escapes every non-ASCII Unicode scalar as `\uXXXX` (or a UTF-16 surrogate pair for `> U+FFFF`).
+pub fn transform_escape_unicode(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xFFFFu32 {
+            transform_push_u4(mut out, cp)
+        } else {
+            let u = cp - 0x10000u32
+            let hi = 0xD800u32 + (u >> 10u32)
+            let lo = 0xDC00u32 + (u & 0x3FFu32)
+            transform_push_u4(mut out, hi)
+            transform_push_u4(mut out, lo)
+        }
+    }
+    out.finish()
+}
+
+priv fn transform_hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn transform_parse_u4(b: [u8], at: u64) -> Option<u32> {
+    if at + 6 > b.len() || b[at] != '\\' || b[at + 1] != 'u' {
+        return .None
+    }
+    let .Some(h0) = transform_hex_nibble(b[at + 2]) else { return .None }
+    let .Some(h1) = transform_hex_nibble(b[at + 3]) else { return .None }
+    let .Some(h2) = transform_hex_nibble(b[at + 4]) else { return .None }
+    let .Some(h3) = transform_hex_nibble(b[at + 5]) else { return .None }
+    .Some((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3)
+}
+
+/// Unescapes `\uXXXX` sequences (including UTF-16 surrogate pairs) back into UTF-8.
+/// Malformed escapes and unpaired surrogates are preserved literally.
+pub fn transform_unescape_unicode(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && transform_parse_u4(b, i) is .Some(u1) {
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                if transform_parse_u4(b, i + 6) is .Some(u2) && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                    let _ = out.push_scalar(cp)
+                    i += 12
+                    continue
+                }
+                // Unpaired high surrogate: keep literal.
+                out.push_str(text[i..i + 6])
+                i += 6
+                continue
+            } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                // Unpaired low surrogate: keep literal.
+                out.push_str(text[i..i + 6])
+                i += 6
+                continue
+            } else {
+                let _ = out.push_scalar(u1)
+                i += 6
+                continue
+            }
+        }
+        let d = std.text.decode_char(text, i)
+        out.push_char(d.c)
+        i += if d.len > 0 { d.len } else { 1 }
+    }
+    out.finish()
+}
+
+// ----- Snippets -----
+
+/// One expanded tabstop range `[start, end)` in UTF-8 bytes relative to the snippet insertion point.
+@derive(Copy, Eq, Show)
+pub struct SnippetStop {
+    pub index: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Result of [[snippet_expand]]: the rendered text and its tabstops ordered `1, 2, ..., 0`.
+@derive(Eq, Show)
+pub struct SnippetExpanded {
+    pub text: str
+    pub stops: Vec<SnippetStop>
+}
+
+/// Environment context for [[snippet_expand]] (continuation indent, `$TM_FILENAME`, `$CLIPBOARD`).
+pub struct SnippetContext {
+    pub indent: str = ""
+    pub file_name: str = ""
+    pub clipboard: str = ""
+}
+
+priv fn snippet_push_indented(mut out: std.text.Builder, text: str, indent: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let nl = std.text.find_byte_in(text, i, text.len(), '\n')
+        if nl < text.len() {
+            out.push_str(text[i..nl + 1])
+            if !indent.is_empty() {
+                out.push_str(indent)
+            }
+            i = nl + 1
+        } else {
+            out.push_str(text[i..text.len()])
+            break
+        }
+    }
+}
+
+priv fn snippet_is_ident_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn snippet_var_value(name: str, ctx: SnippetContext) -> Option<str> {
+    if name == "TM_FILENAME" { return .Some(ctx.file_name.clone()) }
+    if name == "CLIPBOARD" { return .Some(ctx.clipboard.clone()) }
+    .None
+}
+
+priv fn snippet_parse_digits(b: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    let val: u64 = 0
+    while at < b.len() && std.text.is_ascii_digit(b[at]) {
+        val = val * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(val) }
+}
+
+priv fn snippet_parse_ident(s: str, mut at: u64) -> str {
+    let b: [u8] = s
+    let start = at
+    while at < b.len() && snippet_is_ident_char(b[at]) {
+        at += 1
+    }
+    s[start..at].clone()
+}
+
+priv fn snippet_expand_into(
+    s: str,
+    mut at: u64,
+    stop_on_brace: bool,
+    ctx: SnippetContext,
+    mut out: std.text.Builder,
+    mut stops: Vec<SnippetStop>,
+) {
+    let b: [u8] = s
+    while at < b.len() {
+        let c = b[at]
+        if stop_on_brace && c == '}' {
+            at += 1
+            return
+        }
+        if c == '\\' && at + 1 < b.len() {
+            let nxt = b[at + 1]
+            if nxt == '$' || nxt == '}' || nxt == '\\' {
+                out.push_byte(nxt)
+                at += 2
+                continue
+            }
+        }
+        if c == '\n' {
+            out.push_byte('\n')
+            if !ctx.indent.is_empty() {
+                out.push_str(ctx.indent)
+            }
+            at += 1
+            continue
+        }
+        if c == '$' && at + 1 < b.len() {
+            let nxt = b[at + 1]
+            if std.text.is_ascii_digit(nxt) {
+                let p = at + 1
+                if snippet_parse_digits(b, mut p) is .Some(idx) {
+                    let pos = out.len()
+                    stops.push(SnippetStop { index: idx, start: pos, end: pos })
+                    at = p
+                    continue
+                }
+            } else if nxt == '{' {
+                let p = at + 2
+                if p < b.len() && std.text.is_ascii_digit(b[p]) {
+                    if snippet_parse_digits(b, mut p) is .Some(idx) {
+                        if p < b.len() && b[p] == '}' {
+                            let pos = out.len()
+                            stops.push(SnippetStop { index: idx, start: pos, end: pos })
+                            at = p + 1
+                            continue
+                        } else if p < b.len() && b[p] == ':' {
+                            p += 1
+                            let start_off = out.len()
+                            snippet_expand_into(s, mut p, true, ctx, mut out, mut stops)
+                            let end_off = out.len()
+                            stops.push(SnippetStop { index: idx, start: start_off, end: end_off })
+                            at = p
+                            continue
+                        } else if p < b.len() && b[p] == '|' {
+                            p += 1
+                            let first_opt = std.text.Builder.new()
+                            let in_first: bool = true
+                            while p < b.len() {
+                                if b[p] == '\\' && p + 1 < b.len() {
+                                    let d = std.text.decode_char(s, p + 1)
+                                    if in_first { first_opt.push_char(d.c) }
+                                    p += 1 + (if d.len > 0 { d.len } else { 1 })
+                                    continue
+                                }
+                                if b[p] == '|' {
+                                    p += 1
+                                    if p < b.len() && b[p] == '}' { p += 1 }
+                                    break
+                                }
+                                if b[p] == ',' {
+                                    in_first = false
+                                    p += 1
+                                    continue
+                                }
+                                if in_first {
+                                    let d = std.text.decode_char(s, p)
+                                    first_opt.push_char(d.c)
+                                    p += if d.len > 0 { d.len } else { 1 }
+                                } else {
+                                    p += 1
+                                }
+                            }
+                            let start_off = out.len()
+                            snippet_push_indented(mut out, first_opt.finish(), ctx.indent)
+                            let end_off = out.len()
+                            stops.push(SnippetStop { index: idx, start: start_off, end: end_off })
+                            at = p
+                            continue
+                        }
+                    }
+                } else if p < b.len() && snippet_is_ident_char(b[p]) {
+                    let vname = snippet_parse_ident(s, mut p)
+                    if p < b.len() && b[p] == '}' {
+                        if snippet_var_value(vname, ctx) is .Some(val) {
+                            snippet_push_indented(mut out, val, ctx.indent)
+                        }
+                        at = p + 1
+                        continue
+                    } else if p < b.len() && b[p] == ':' {
+                        p += 1
+                        let fallback = std.text.Builder.new()
+                        let dummy_stops: Vec<SnippetStop> = []
+                        let fb_ctx = SnippetContext { indent: "", file_name: ctx.file_name.clone(), clipboard: ctx.clipboard.clone() }
+                        snippet_expand_into(s, mut p, true, fb_ctx, mut fallback, mut dummy_stops)
+                        let val = match snippet_var_value(vname, ctx) {
+                            .Some(v) if !v.is_empty() => v,
+                            _ => fallback.finish(),
+                        }
+                        snippet_push_indented(mut out, val, ctx.indent)
+                        at = p
+                        continue
+                    }
+                }
+            } else if snippet_is_ident_char(nxt) {
+                let p = at + 1
+                let vname = snippet_parse_ident(s, mut p)
+                if snippet_var_value(vname, ctx) is .Some(val) {
+                    snippet_push_indented(mut out, val, ctx.indent)
+                    at = p
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(s, at)
+        out.push_char(d.c)
+        at += if d.len > 0 { d.len } else { 1 }
+    }
+}
+
+priv fn snippet_stop_order(a: SnippetStop, b: SnippetStop) -> Ordering {
+    if a.index != b.index {
+        if a.index == 0 { return Ordering.Greater }
+        if b.index == 0 { return Ordering.Less }
+        return a.index.cmp(b.index)
+    }
+    a.start.cmp(b.start)
+}
+
+/// Expands a TextMate/VS Code snippet template, indenting continuation lines with `ctx.indent`.
+/// Supports `$0`..`$N`, `${1:default}`, `${1|opt1,opt2|}`, `$TM_FILENAME`, `$CLIPBOARD`, `\$`, `\}`, `\\`.
+pub fn snippet_expand(template: str, ctx: SnippetContext) -> SnippetExpanded {
+    let out = std.text.Builder.with_capacity(template.len())
+    let stops: Vec<SnippetStop> = []
+    let at: u64 = 0
+    snippet_expand_into(template, mut at, false, ctx, mut out, mut stops)
+    stops.sort_by { a, b => snippet_stop_order(a, b) }
+    SnippetExpanded { text: out.finish(), stops }
+}
+
+/// Tracks active tabstop navigation inside an inserted snippet starting at `base_offset`.
+@derive(Eq, Show)
+pub struct SnippetSession {
+    pub base_offset: u64
+    pub stops: Vec<SnippetStop>
+    pub active: u64
+}
+
+/// Starts a snippet session positioned at the first tabstop (`active = 0`).
+pub fn SnippetSession.new(base_offset: u64, move stops: Vec<SnippetStop>) -> SnippetSession {
+    SnippetSession { base_offset, stops, active: 0 }
+}
+
+priv fn snippet_shift(base: u64, st: SnippetStop) -> SnippetStop {
+    SnippetStop { index: st.index, start: base + st.start, end: base + st.end }
+}
+
+/// The currently active tabstop shifted by `base_offset`, or `.None` if the session is finished.
+pub fn SnippetSession.current_stop(s: SnippetSession) -> Option<SnippetStop> {
+    if s.active < s.stops.len() {
+        .Some(snippet_shift(s.base_offset, s.stops[s.active]))
+    } else {
+        .None
+    }
+}
+
+/// Advances to the next tabstop and returns its document-relative range, or `.None` past the end.
+pub fn SnippetSession.next_stop(mut s: SnippetSession) -> Option<SnippetStop> {
+    if s.stops.is_empty() || s.active + 1 >= s.stops.len() {
+        s.active = s.stops.len()
+        return .None
+    }
+    s.active += 1
+    .Some(snippet_shift(s.base_offset, s.stops[s.active]))
+}
+
+/// Moves back to the previous tabstop and returns its document-relative range, or `.None` at index 0.
+pub fn SnippetSession.prev_stop(mut s: SnippetSession) -> Option<SnippetStop> {
+    if s.stops.is_empty() || s.active == 0 {
+        return .None
+    }
+    s.active -= 1
+    .Some(snippet_shift(s.base_offset, s.stops[s.active]))
+}
+
+// ----- Bookmarks -----
+
+/// One bookmarked line in a file (`line` is 0-based).
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub path: str
+    pub line: u64
+    pub label: str = ""
+}
+
+/// In-memory collection of file bookmarks with per-file cyclic navigation.
+@derive(Eq, Show)
+pub struct BookmarkStore {
+    pub items: Vec<Bookmark>
+}
+
+priv fn bookmark_order(a: Bookmark, b: Bookmark) -> Ordering {
+    let c = std.text.cmp(a.path, b.path)
+    if c != Ordering.Equal { return c }
+    a.line.cmp(b.line)
+}
+
+/// Toggles a bookmark at `(path, line)`: adds it and returns `true`, or removes it and returns `false`.
+pub fn BookmarkStore.toggle(mut s: BookmarkStore, path: str, line: u64, label: str) -> bool {
+    for i in 0..s.items.len() {
+        if s.items[i].path == path && s.items[i].line == line {
+            let kept: Vec<Bookmark> = Vec.with_capacity(s.items.len() - 1)
+            for j in 0..s.items.len() {
+                if j != i {
+                    kept.push(s.items[j].clone())
+                }
+            }
+            s.items = kept
+            return false
+        }
+    }
+    s.items.push(Bookmark { path: path.clone(), line, label: label.clone() })
+    s.items.sort_by { a, b => bookmark_order(a, b) }
+    true
+}
+
+/// Whether `(path, line)` is bookmarked.
+pub fn BookmarkStore.has(s: BookmarkStore, path: str, line: u64) -> bool {
+    for item in s.items {
+        if item.path == path && item.line == line {
+            return true
+        }
+    }
+    false
+}
+
+/// Next bookmarked line in `path` after `after_line`, wrapping to the first bookmark in `path`.
+/// Returns `.None` if `path` has no bookmarks.
+pub fn BookmarkStore.next_in(s: BookmarkStore, path: str, after_line: u64) -> Option<u64> {
+    let lines = s.lines_in(path)
+    if lines.is_empty() {
+        return .None
+    }
+    for ln in lines {
+        if ln > after_line {
+            return .Some(ln)
+        }
+    }
+    .Some(lines[0])
+}
+
+/// Previous bookmarked line in `path` before `before_line`, wrapping to the last bookmark in `path`.
+/// Returns `.None` if `path` has no bookmarks.
+pub fn BookmarkStore.prev_in(s: BookmarkStore, path: str, before_line: u64) -> Option<u64> {
+    let lines = s.lines_in(path)
+    if lines.is_empty() {
+        return .None
+    }
+    let best: Option<u64> = .None
+    for ln in lines {
+        if ln < before_line {
+            best = .Some(ln)
+        } else {
+            break
+        }
+    }
+    match best {
+        .Some(ln) => .Some(ln),
+        .None => .Some(lines[lines.len() - 1]),
+    }
+}
+
+/// Removes all bookmarks across all files.
+pub fn BookmarkStore.clear_all(mut s: BookmarkStore) {
+    s.items.clear()
+}
+
+/// Sorted ascending list of bookmarked lines in `path`.
+pub fn BookmarkStore.lines_in(s: BookmarkStore, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for item in s.items {
+        if item.path == path {
+            out.push(item.line)
+        }
+    }
+    out.sort()
+    out
+}
+
+// ----- Hot-Exit Backup Codec -----
+
+/// Unsaved buffer snapshot persisted as `brio-backup 1 <JSON header>\n<UTF-8 content>`.
+@derive(Eq, Show)
+pub struct HotExitEntry {
+    pub path: str = ""
+    pub title: str = ""
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub eol: str = "lf"
+    pub content: str = ""
+}
+
+@derive(std.Json)
+priv struct HotExitHeader {
+    priv path: str = ""
+    priv title: str = ""
+    priv line: u64 = 0
+    priv col: u64 = 0
+    priv eol: str = "lf"
+}
+
+/// Encodes `entry` into the `brio-backup 1 <JSON header>\n<UTF-8 content>` wire format.
+pub fn hot_exit_encode(entry: HotExitEntry) -> str {
+    let hdr = HotExitHeader {
+        path: entry.path.clone(),
+        title: entry.title.clone(),
+        line: entry.line,
+        col: entry.col,
+        eol: entry.eol.clone(),
+    }
+    let json = std.json.encode(hdr)
+    let out = std.text.Builder.with_capacity(HOT_EXIT_PREFIX.len() + json.len() + 1 + entry.content.len())
+    out.push_str(HOT_EXIT_PREFIX)
+    out.push_str(json)
+    out.push_byte('\n')
+    out.push_str(entry.content)
+    out.finish()
+}
+
+/// Decodes a `brio-backup 1` payload back into a [[HotExitEntry]], or `.None` if malformed.
+pub fn hot_exit_decode(raw: str) -> Option<HotExitEntry> {
+    if !raw.starts_with(HOT_EXIT_PREFIX) {
+        return .None
+    }
+    let start = HOT_EXIT_PREFIX.len()
+    let nl = std.text.find_byte_in(raw, start, raw.len(), '\n')
+    if nl >= raw.len() {
+        return .None
+    }
+    let hdr_str = raw[start..nl].clone()
+    let hdr = std.json.decode<HotExitHeader>(hdr_str) catch { std.json.Bad { .. } => return .None }
+    let content = raw[nl + 1..raw.len()].clone()
+    .Some(HotExitEntry {
+        path: hdr.path,
+        title: hdr.title,
+        line: hdr.line,
+        col: hdr.col,
+        eol: hdr.eol,
+        content,
+    })
+}

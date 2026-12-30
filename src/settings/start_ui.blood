@@ -1,0 +1,98 @@
+/// The first-launch setup on the start page: appearance, theme, language and module switches.
+/// Every control writes the user settings immediately (it reuses the settings page's rows and
+/// `SettingsMsg`), so "Get Started" and "Skip" only record that the setup ran.
+namespace brio
+
+@derive(Copy, Eq)
+pub enum StartMsg {
+    /// "Get Started": finishes the setup.
+    Done
+    /// "Skip": finishes the setup without the welcome notification.
+    Skip
+}
+
+/// The rows of the setup's look group, in order.
+pub const START_LOOK_ROWS: [SettingsKey; 3] = [.Appearance, .Theme, .Locale]
+
+/// The rows of the setup's modules group, in order.
+pub const START_MODULE_ROWS: [SettingsKey; 4] = [.ModuleGit, .ModuleTerminal, .ModuleLsp, .ModulePlugins]
+
+/// Width of the setup column.
+priv const START_W: f32 = 440.0
+/// Rough height of the setup column (centers it in a tall card; a short card scrolls).
+priv const START_H: f32 = 640.0
+
+/// True when the setup has not been completed yet.
+pub fn start_ui_needed(app: App) -> bool { !app.state.setup_done }
+
+pub fn start_ui_on(mut app: App, move m: StartMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    let welcome = m == StartMsg.Done
+    app.state.setup_done = true
+    app.menu = .None
+    let saved = try state_save(app.state)
+    if saved is .Err(e) {
+        app.notify(.Error, "Cannot save the setup: ${e.kind}")
+        return
+    }
+    if welcome { app.notify(.Done, "All set. Change any of this in Settings (${Command.OpenSettingsUi.chord()}).") }
+    let _ = cmds
+}
+
+/// Draws the setup in the empty editor card (instead of the welcome page) while needed.
+pub fn start_ui_draw(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let look = settings_look(mut v, t)
+    let card_h = v.vp().h - CHROME_GAP - CHROME_STATUS_H - (if app.panel_open { app.panel_h + CHROME_GAP } else { 0.0 })
+    let top = std.num.max(24.0, (card_h - START_H) / 2.0)
+    v.scroll("setup", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 16.0, top, right: 16.0, bottom: 32.0 } }) { mut v =>
+            v.col("col", ui.Box { w: .Fixed { pt: START_W }, gap: 0.0 }) { mut v =>
+                let step: u64 = 0
+                start_ui_item(mut v, "title", step) { mut v =>
+                    v.row("title", ui.Box { w: .Fill, gap: 14.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                        chrome_logo(mut v, "logo", 44.0)
+                        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            chrome_label(mut v, "name", "Welcome to brio", t.editor_foreground, 26.0, FACE_UI_MEDIUM)
+                            chrome_label(mut v, "ver", "Version ${BRIO_VERSION_NUMBER}", t.text_dim, UI_SMALL_PT, FACE_UI)
+                        }
+                    }
+                }
+                start_ui_item(mut v, "intro", step + 1) { mut v =>
+                    let intro = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_PT, FACE_UI) })
+                    v.row("intro", ui.Box { w: .Fill, pad: ui.Insets { left: 4.0, top: 4.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+                        v.text("t", "Choose how brio looks and what it turns on. Everything here can be changed later in Settings.", intro)
+                    }
+                }
+                start_ui_item(mut v, "look", step + 2) { mut v =>
+                    start_ui_group(app, mut v, look, "Look", START_LOOK_ROWS)
+                }
+                v.spacer("g1", .Fill, .Fixed { pt: 16.0 })
+                start_ui_item(mut v, "modules", step + 3) { mut v =>
+                    start_ui_group(app, mut v, look, "Modules", START_MODULE_ROWS)
+                }
+                start_ui_item(mut v, "buttons", step + 4) { mut v =>
+                    v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.space()
+                        chrome_button_kind(mut v, "skip", "Skip", t, .Ghost, Msg.Start(.Skip))
+                        chrome_button_kind(mut v, "done", "Get Started", t, .Primary, Msg.Start(.Done))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A setup block that fades in rising from below; later blocks travel farther, so they settle
+/// one after another.
+priv fn start_ui_item(mut v: ui.View<Msg>, key: str, step: u64, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { fade_enter: true, enter_dy: 8.0 + 5.0 * step.to_f32() })
+    v.col(key, ui.Box { w: .Fill, style: st }) { mut v => body(mut v) }
+}
+
+priv fn start_ui_group(app: App, mut v: ui.View<Msg>, look: SettingsLook, title: str, keys: [SettingsKey]) {
+    let rows: Vec<u64> = []
+    for k in keys {
+        if settings_row_of(k) is .Some(r) { rows.push(r) }
+    }
+    settings_draw_group(app, mut v, look, 0, title, rows.view_of())
+}

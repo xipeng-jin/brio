@@ -1,0 +1,138 @@
+/// Drawing the terminal panel body (under `draw_panel`'s header, which holds the New, Split,
+/// theme and Close buttons): a strip of group tabs (status dot, title, the program's own title on
+/// the active tab, close on hover) with the Python environment and a More menu on the right, then
+/// the visible group's panes side by side, separated by 1 pt rules, the focused pane of a split
+/// marked by a 1 pt accent line. Heights add up to `TERM_UI_CHROME_H`.
+namespace brio
+
+/// Height of a group tab pill inside the strip.
+priv const TERM_UI_TAB_H: f32 = 22.0
+/// Widest group tab (longer titles are clipped).
+priv const TERM_UI_TAB_MAX_W: f32 = 320.0
+
+/// The terminal panel content.
+pub fn term_ui_draw(app: App, mut v: ui.View<Msg>) {
+    v.col("term", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if app.term.groups.len() == 0 {
+            term_ui_draw_empty(app, mut v)
+        } else {
+            term_ui_draw_strip(app, mut v)
+            term_ui_draw_group(app, mut v)
+        }
+    }
+}
+
+priv fn term_ui_draw_strip(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let tu = app.term
+    let strip = v.style(ui.Style { clip_children: true })
+    v.row("term_tabs", ui.Box { w: .Fill, h: .Fixed { pt: TERM_UI_STRIP_H }, align: .Center, gap: 2.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: strip }) { mut v =>
+        let pad = ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 0.0 }
+        let st_active = v.style(ui.Style { radius: 8.0, bg: .Some(t.selected_inactive), hover_bg: .Some(t.selected_inactive), pressed_bg: .Some(t.selected_inactive), clip_children: true, pad })
+        let st_idle = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), clip_children: true, pad })
+        let lbl_active = v.style(ui.Style { color: .Some(t.editor_foreground), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+        let lbl_idle = v.style(ui.Style { color: .Some(t.text_muted), hover_color: .Some(t.editor_foreground), inherit_hover: true, font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+        let detail = v.style(ui.Style { color: .Some(t.text_dim), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+        let dot_running = v.style(ui.Style { corners: .Circle, bg: .Some(t.accent) })
+        let dot_done = v.style(ui.Style { corners: .Circle, bg: .Some(t.git_added) })
+        let dot_failed = v.style(ui.Style { corners: .Circle, bg: .Some(t.error) })
+        let show = v.style(ui.Style { opacity: 1.0 })
+        let on_hover = v.style(ui.Style { inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0) })
+        let close_st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(t.switch_off), pressed_bg: .Some(t.switch_off) })
+        for gi in 0..tu.groups.len() {
+            let g = tu.groups[gi]
+            let active = gi == tu.active
+            let gid = g.id
+            let dot = match term_ui_group_status(g) {
+                .Running => dot_running
+                .Done => dot_done
+                .Failed => dot_failed
+            }
+            v.row_ix(gid, ui.Box { w: .Hug, max_w: TERM_UI_TAB_MAX_W, h: .Fixed { pt: TERM_UI_TAB_H }, gap: 6.0, align: .Center, style: if active { st_active } else { st_idle } }) { mut v =>
+                v.on_click(Msg.Term(TermMsg.SelectGroup(gid)))
+                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                v.text("title", term_ui_group_title(g), if active { lbl_active } else { lbl_idle })
+                if active {
+                    let d = term_ui_group_detail(g)
+                    if !d.is_empty() { v.text("detail", d, detail) }
+                }
+                v.row("x", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                    v.on_click(Msg.Term(TermMsg.CloseGroup(gid)))
+                    icon_styled(mut v, "i", Icon.Close, 10.0, t.text_muted, if active { show } else { on_hover })
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                match e.kind {
+                    .Down { button: .Right, .. } => .Send(Msg.Term(TermMsg.Menu { gid, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                    .Down { button: .Middle, .. } => .Send(Msg.Term(TermMsg.CloseGroup(gid))),
+                    _ => .Pass,
+                }
+            }
+        }
+        v.space()
+        if app.python is .Some(pe) {
+            v.row("pyenv", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                icon(mut v, "i", Icon.Cube, 12.0, t.text_dim)
+                chrome_caption(mut v, "l", pe.name, t.text_dim)
+            }
+        }
+        term_ui_draw_more(app, mut v)
+    }
+}
+
+/// The strip's More button: opens the terminal menu right-aligned at its top edge, so the menu
+/// (clamped and flipped by `wb_draw_menu`) opens above the button in a bottom panel.
+priv fn term_ui_draw_more(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let gid = if app.term.active < app.term.groups.len() { app.term.groups[app.term.active].id } else { 0 }
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive) })
+    let dim = v.style(ui.Style { inherit_hover: true, opacity: 0.72, hover_opacity: .Some(1.0) })
+    v.row("more", ui.Box { w: .Fixed { pt: TERM_UI_TAB_H }, h: .Fixed { pt: TERM_UI_TAB_H }, align: .Center, justify: .Center, style: st }) { mut v =>
+        icon_styled(mut v, "i", Icon.More, 13.0, t.editor_foreground, dim)
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(Msg.Term(TermMsg.Menu { gid, x: e.rect.x + e.rect.w, y: e.rect.y - 2.0 })),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn term_ui_draw_empty(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    v.col("term_empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, "ic", Icon.Terminal, 28.0, t.text_dim)
+        chrome_text(mut v, "msg", "No open terminals", t.text_muted)
+        v.row("acts", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            chrome_button_kind(mut v, "new", "New Terminal", t, .Normal, Msg.Run(.NewTerminal))
+            chrome_keycap(mut v, "k", Command.NewTerminal.chord(), t)
+        }
+    }
+}
+
+priv fn term_ui_draw_group(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let tu = app.term
+    let gi = if tu.active < tu.groups.len() { tu.active } else { 0 }
+    let g = tu.groups[gi]
+    let n = g.panes.len()
+    let (pw, _) = term_ui_pane_size(app.editor_column_w(), app.panel_h, n)
+    let platform = ui.terminal.HostPlatform.current()
+    let sep = v.style(ui.Style { bg: .Some(t.border) })
+    let line_on = v.style(ui.Style { bg: .Some(t.accent) })
+    let line_off = v.style(ui.Style {})
+    v.row("tg${g.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for k in 0..n {
+            let p = g.panes[k]
+            if k > 0 { v.rect("sep${p.id}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep }) }
+            let w: ui.Sizing = if k + 1 == n { .Fill } else { .Fixed { pt: pw } }
+            v.col("tc${p.id}", ui.Box { w, h: .Fill }) { mut v =>
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: TERM_UI_FOCUS_LINE_H }, style: if k == g.focus && n > 1 { line_on } else { line_off } })
+                v.stack("tp${p.id}", ui.Box { w: .Fill, h: .Fill }) { mut v => ui.terminal.view_pane(p.state, mut v) }
+                let pid = p.id
+                let pressed = p.pressed
+                v.on_input { move ev => term_ui_reply(pid, pressed, platform, move ev) }
+            }
+        }
+    }
+}

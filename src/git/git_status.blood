@@ -1,0 +1,260 @@
+/// `git status --porcelain=v2` model: branch tracking plus per-file index and worktree states.
+namespace brio
+
+/// One side's change letter in git's status and diff vocabulary.
+@derive(Copy, Eq, Show)
+pub enum GitChange {
+    Unmodified
+    Modified
+    TypeChanged
+    Added
+    Deleted
+    Renamed
+    Copied
+    /// A conflicted side (`U`).
+    Unmerged
+    Untracked
+}
+
+/// The change for one porcelain/name-status letter (`M`, `A`, `D`, `R`, `C`, `T`, `U`, `?`);
+/// anything else (`.`) is `Unmodified`.
+pub fn GitChange.from_code(c: u8) -> GitChange {
+    match c {
+        'M' => .Modified,
+        'T' => .TypeChanged,
+        'A' => .Added,
+        'D' => .Deleted,
+        'R' => .Renamed,
+        'C' => .Copied,
+        'U' => .Unmerged,
+        '?' => .Untracked,
+        _ => .Unmodified,
+    }
+}
+
+/// The single letter git prints for `c` (`.` for `Unmodified`).
+pub fn GitChange.code(c: GitChange) -> str {
+    match c {
+        .Unmodified => ".",
+        .Modified => "M",
+        .TypeChanged => "T",
+        .Added => "A",
+        .Deleted => "D",
+        .Renamed => "R",
+        .Copied => "C",
+        .Unmerged => "U",
+        .Untracked => "?",
+    }
+}
+
+/// One changed path. `orig_path` is the rename/copy source; `conflicted` entries carry the raw
+/// conflict letters (`UU`, `AA`, `DU`, ...) in `index_state`/`worktree_state`
+/// ([[brio.GitFileStatus.conflict_label]] names them). `submodule` marks a submodule entry;
+/// `sub_commit` says its checked-out commit moved, `sub_modified` that it has tracked changes,
+/// and `sub_untracked` that it has untracked files.
+@derive(Eq, Show)
+pub struct GitFileStatus {
+    pub path: str
+    pub orig_path: Option<str> = .None
+    pub index_state: GitChange = .Unmodified
+    pub worktree_state: GitChange = .Unmodified
+    pub conflicted: bool = false
+    pub untracked: bool = false
+    pub submodule: bool = false
+    pub sub_commit: bool = false
+    pub sub_modified: bool = false
+    pub sub_untracked: bool = false
+}
+
+/// What a conflicted entry's two letters mean (`both modified`, `deleted by them`, ...); `""`
+/// for an entry that is not conflicted.
+pub fn GitFileStatus.conflict_label(f: GitFileStatus) -> str {
+    if !f.conflicted {
+        return ""
+    }
+    let x: str = f.index_state.code()
+    let y: str = f.worktree_state.code()
+    let xy: str = "$x$y"
+    match xy {
+        "DD" => "both deleted",
+        "AU" => "added by us",
+        "UD" => "deleted by them",
+        "UA" => "added by them",
+        "DU" => "deleted by us",
+        "AA" => "both added",
+        _ => "both modified",
+    }
+}
+
+/// A repository's status. `branch` is `.None` when detached; `oid` is `.None` on an unborn branch.
+/// `upstream_gone` means an upstream is configured but its remote branch no longer exists (git
+/// then reports no ahead/behind counts).
+@derive(Eq, Show)
+pub struct GitStatus {
+    pub branch: Option<str> = .None
+    pub oid: Option<str> = .None
+    pub upstream: Option<str> = .None
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub detached: bool = false
+    pub upstream_gone: bool = false
+    pub entries: Vec<GitFileStatus> = Vec.new()
+}
+
+/// Whether the current branch has no commit yet.
+pub fn GitStatus.unborn(s: GitStatus) -> bool {
+    s.oid.is_none()
+}
+
+/// Whether `HEAD` has commits the upstream lacks (or there is no upstream to have them), so
+/// rewriting it (undo, amend) loses nothing anyone pulled.
+pub fn GitStatus.head_unpushed(s: GitStatus) -> bool {
+    !s.unborn() && (s.upstream.is_none() || s.upstream_gone || s.ahead > 0)
+}
+
+/// The paths to commit for the ticked `checked` paths: each ticked rename or copy also brings its
+/// source path, so `git commit --only` records the move rather than only the new file.
+pub fn git_commit_paths(s: GitStatus, checked: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in checked {
+        if !out.contains(p) {
+            out.push(p.clone())
+        }
+        for e in s.entries {
+            if e.path == p && e.index_state == GitChange.Renamed {
+                if e.orig_path is .Some(o) && !out.contains(o) {
+                    out.push(o.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The source-control panel sections. A file staged and then edited again is in both `Staged`
+/// and `Changes`.
+@derive(Copy, Eq, Show)
+pub enum GitStatusGroup {
+    Conflicts
+    Staged
+    Changes
+    Untracked
+}
+
+/// Whether `f` belongs in section `g`.
+pub fn GitFileStatus.in_group(f: GitFileStatus, g: GitStatusGroup) -> bool {
+    match g {
+        .Conflicts => f.conflicted,
+        .Staged => !f.conflicted && !f.untracked && f.index_state != GitChange.Unmodified,
+        .Changes => !f.conflicted && !f.untracked && f.worktree_state != GitChange.Unmodified,
+        .Untracked => f.untracked,
+    }
+}
+
+/// Indices into `s.entries` for section `g`, in status order.
+pub fn GitStatus.group(s: GitStatus, g: GitStatusGroup) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.entries.len() {
+        if s.entries[i].in_group(g) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The byte offset just past the `n`th space in `rec`, or `rec.len()` when it has fewer.
+priv fn git_after_fields(rec: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < rec.len() && seen < n {
+        if rec.byte(at) == ' ' {
+            seen += 1
+        }
+        at += 1
+    }
+    at
+}
+
+priv fn git_status_header(mut st: GitStatus, rec: str) {
+    if rec.starts_with("# branch.oid ") {
+        let oid: str = rec[13..rec.len()].clone()
+        st.oid = if oid == "(initial)" { .None } else { .Some(oid) }
+    } else if rec.starts_with("# branch.head ") {
+        let head: str = rec[14..rec.len()].clone()
+        if head == "(detached)" {
+            st.detached = true
+            st.branch = .None
+        } else {
+            st.branch = .Some(head)
+        }
+    } else if rec.starts_with("# branch.upstream ") {
+        st.upstream = .Some(rec[18..rec.len()].clone())
+        st.upstream_gone = true
+    } else if rec.starts_with("# branch.ab ") {
+        st.upstream_gone = false
+        let tail: str = rec[12..rec.len()].clone()
+        let parts: Vec<str> = tail.split(" ")
+        for part in parts {
+            if part.starts_with("+") {
+                st.ahead = std.text.parse_u64(part[1..part.len()]) ?? 0
+            } else if part.starts_with("-") {
+                st.behind = std.text.parse_u64(part[1..part.len()]) ?? 0
+            }
+        }
+    }
+}
+
+/// Parses `git status --porcelain=v2 --branch -z` output. Unknown or truncated records are
+/// skipped; ignored (`!`) entries are dropped.
+pub fn git_parse_status(text: str) -> GitStatus {
+    let st = GitStatus {}
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.text.find_byte_in(text, at, n, 0)
+        let rec: str = text[at..end].clone()
+        at = end + 1
+        if rec.len() < 2 {
+            continue
+        }
+        let tag: u8 = rec.byte(0)
+        if tag == '#' {
+            git_status_header(mut st, rec)
+        } else if tag == '?' {
+            st.entries.push(GitFileStatus { path: rec[2..rec.len()].clone(), worktree_state: .Untracked, untracked: true })
+        } else if (tag == '1' || tag == '2' || tag == 'u') && rec.len() > 4 {
+            let x: GitChange = GitChange.from_code(rec.byte(2))
+            let y: GitChange = GitChange.from_code(rec.byte(3))
+            let skip: u64 = if tag == '1' { 8 } else if tag == '2' { 9 } else { 10 }
+            let p: u64 = git_after_fields(rec, skip)
+            let entry = GitFileStatus { path: rec[p..rec.len()].clone(), index_state: x, worktree_state: y, conflicted: tag == 'u' }
+            // Field 3 is `N...` for files and `S<c><m><u>` for submodules.
+            if rec.len() > 8 && rec.byte(5) == 'S' {
+                entry.submodule = true
+                entry.sub_commit = rec.byte(6) == 'C'
+                entry.sub_modified = rec.byte(7) == 'M'
+                entry.sub_untracked = rec.byte(8) == 'U'
+            }
+            if tag == '2' {
+                if at >= n {
+                    continue
+                }
+                let end2: u64 = std.text.find_byte_in(text, at, n, 0)
+                entry.orig_path = .Some(text[at..end2].clone())
+                at = end2 + 1
+            }
+            st.entries.push(entry)
+        }
+    }
+    st
+}
+
+/// The `git status` arguments [[brio.git_parse_status]] reads.
+priv fn git_status_args() -> Vec<str> {
+    ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]
+}
+
+/// The status of `repo`, including every untracked file.
+pub fn git_status(repo: GitRepo) -> GitStatus needs { std.sys.Process } fails { GitError } {
+    git_parse_status(git_run(repo, git_status_args())?)
+}

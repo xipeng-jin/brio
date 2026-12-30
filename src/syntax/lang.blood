@@ -1,0 +1,2787 @@
+/// Language registry: what a file is (`LangTable.detect`), how its words, comments and strings
+/// look (`LangSpec`), and which formatter and language server serve it. Plugins add or override
+/// languages with `LangTable.add_json`.
+namespace brio
+
+/// An index into one `LangTable`; `LangId.plain()` (raw `0`) is always plain text.
+@derive(Copy, Eq, Hash, Show)
+pub struct LangId {
+    priv raw: u32
+}
+
+pub fn LangId.raw(id: LangId) -> u32 { id.raw }
+
+/// The id at `raw`; a raw value the table does not hold reads as plain text.
+pub fn LangId.from_raw(raw: u32) -> LangId { LangId { raw } }
+
+pub fn LangId.plain() -> LangId { LangId { raw: 0 } }
+
+/// Which line highlighter a language uses when it has no `pkg_syntax` lexer.
+@derive(Copy, Eq, Show)
+pub enum LangMode {
+    /// The table-driven lexer: comments, strings, numbers and the `LangSpec` word lists.
+    Code,
+    Markdown,
+    /// HTML/XML tags, attributes, entities and comments, with embedded `<script>`/`<style>`.
+    Markup,
+    Css,
+    Latex,
+    /// INI-style `[section]` headers and `key = value` lines.
+    Ini,
+    Make,
+    Plain,
+}
+
+/// Which line-pattern family `LangTable.symbols` uses for a language's outline.
+@derive(Copy, Eq, Show)
+pub enum LangOutline {
+    Blood,
+    Rust,
+    Go,
+    Python,
+    CFamily,
+    /// JavaScript, TypeScript and PHP: `function`, `class`, `interface`, `const x = () =>`.
+    Script,
+    /// Java, Kotlin, Swift, C# and Scala: classes and `fun`/`func`/typed methods.
+    Classes,
+    Ruby,
+    Lua,
+    Zig,
+    Shell,
+    Make,
+    Markdown,
+    /// INI/TOML `[section]` headers and top-level keys.
+    Sections,
+    Yaml,
+    Json,
+    Latex,
+    Sql,
+    /// `<keyword> <name>` for common definition keywords (`function`, `class`, `def`, ...).
+    Generic,
+    Plain,
+}
+
+/// One delimited region: a block comment or a string form.
+pub struct LangDelim {
+    pub open: str
+    pub close: str
+    /// A backslash escapes the next byte (so `\"` does not close a `"` string).
+    pub escapes: bool = false
+    /// The region may continue past the end of a line (block comments, raw strings).
+    pub multiline: bool = false
+}
+
+/// A normal one-line string with backslash escapes, such as `"..."` or `'r'`.
+pub fn LangDelim.quote(open: str, close: str) -> LangDelim {
+    LangDelim { open: open.clone(), close: close.clone(), escapes: true, multiline: false }
+}
+
+/// A verbatim region that may span lines: block comments, Go backtick strings, `r#"..."#`.
+pub fn LangDelim.raw(open: str, close: str) -> LangDelim {
+    LangDelim { open: open.clone(), close: close.clone(), escapes: false, multiline: true }
+}
+
+/// An escaped string that may span lines, such as JS template literals or `"""..."""`.
+pub fn LangDelim.multiline(open: str, close: str) -> LangDelim {
+    LangDelim { open: open.clone(), close: close.clone(), escapes: true, multiline: true }
+}
+
+/// An external program run with `args`; `${file}` in an argument stands for the file's path.
+/// Formatters read the document on stdin and write the result to stdout.
+pub struct LangTool {
+    pub program: str
+    pub args: Vec<str> = []
+}
+
+pub fn LangTool.new(program: str, args: [str]) -> LangTool {
+    LangTool { program: program.clone(), args: lang_words(args) }
+}
+
+/// Everything the editor knows about one language.
+pub struct LangSpec {
+    /// Lowercase identifier, also the LSP `languageId` (`rust`, `go`, `typescriptreact`).
+    pub id: str
+    /// Display name (`Rust`, `Go`, `TSX`).
+    pub name: str
+    /// File extensions without the dot, matched case-insensitively (`rs`, `d.ts`).
+    pub extensions: Vec<str> = []
+    /// Exact base names (`Makefile`, `go.mod`); a dot-free name also matches `Name.anything`.
+    pub filenames: Vec<str> = []
+    /// Interpreter names from a `#!` first line (`python3`, `bash`); trailing version digits are ignored.
+    pub shebangs: Vec<str> = []
+    /// First-line prefixes that identify the language (`<?xml`, `<!DOCTYPE html`).
+    pub first_lines: Vec<str> = []
+    pub line_comments: Vec<str> = []
+    pub block_comments: Vec<LangDelim> = []
+    pub strings: Vec<LangDelim> = []
+    pub keywords: Vec<str> = []
+    pub types: Vec<str> = []
+    /// Builtin functions, toned as functions.
+    pub builtins: Vec<str> = []
+    /// Builtin constants (`true`, `nil`, `iota`), toned as constants.
+    pub constants: Vec<str> = []
+    /// Keywords match ignoring ASCII case (SQL, Dockerfile).
+    pub case_insensitive: bool = false
+    /// An identifier followed by `(` is a function call.
+    pub call_is_function: bool = true
+    /// A capitalized identifier with a lowercase letter is a type; an all-caps one is a constant.
+    pub capitalized_types: bool = false
+    /// Types follow names (`x int`, `r *Repo`, `func f() T`, `[]T`, `pkg.Type`), as in Go: a word
+    /// in such a position is toned as a type.
+    pub postfix_types: bool = false
+    /// Extra bytes allowed inside identifiers (`-` for CSS, `?!` for Ruby).
+    pub ident_extra: str = ""
+    /// Bytes that start a variable token (`$` for PHP, shells and Makefiles).
+    pub sigils: str = ""
+    pub mode: LangMode = .Code
+    pub outline: LangOutline = .Generic
+    /// The `pkg/syntax` lexer name (`syntax.start`) when one exists; empty uses `mode`.
+    pub pkg_syntax: str = ""
+    pub formatter: Option<LangTool> = .None
+    pub language_server: Option<LangTool> = .None
+}
+
+/// Why `LangTable.add_json` refused a language.
+@derive(Copy, Eq, Show)
+pub enum LangError {
+    /// The object has no non-empty `"id"`.
+    MissingId,
+}
+
+/// The registered languages; index `0` is always plain text.
+pub struct LangTable {
+    priv rows: Vec<LangRow>
+}
+
+/// One language plus the word index the highlighter searches.
+priv struct LangRow {
+    priv spec: LangSpec
+    priv words: Vec<LangWord>
+    /// Bit `b` set when some comment or string opener starts with ASCII byte `b` (`b < 64` / `b >= 64`).
+    priv opener_lo: u64
+    priv opener_hi: u64
+    /// The `pkg/syntax` Rust lexer's spans need `highlight_rust_fixups`.
+    priv rust_fixups: bool
+}
+
+priv struct LangWord {
+    priv text: str
+    priv tone: syntax.Tone
+    /// Lower ranks win when one word sits in two lists (keyword < type < builtin < constant).
+    priv rank: u8
+}
+
+/// The built-in languages: Blood, Rust and Go first, then the common rest.
+pub fn LangTable.builtin() -> LangTable {
+    let t = LangTable { rows: [] }
+    let _ = t.add(lang_spec_plain())
+    let _ = t.add(lang_spec_blood())
+    let _ = t.add(lang_spec_rust())
+    let _ = t.add(lang_spec_go())
+    let _ = t.add(lang_spec_go_mod())
+    lang_builtin_systems(mut t)
+    lang_builtin_web(mut t)
+    lang_builtin_data(mut t)
+    lang_builtin_scripts(mut t)
+    lang_builtin_systems_extra(mut t)
+    lang_builtin_jvm_app(mut t)
+    lang_builtin_functional(mut t)
+    lang_builtin_sci_shell(mut t)
+    lang_builtin_shaders_web(mut t)
+    lang_builtin_config_docs(mut t)
+    t
+}
+
+pub fn LangTable.len(t: LangTable) -> u64 { t.rows.len() }
+
+/// The spec for `id`; an id this table does not hold reads as plain text.
+pub fn LangTable.spec(t: LangTable, id: LangId) -> view LangSpec from { t } {
+    let i: u64 = if id.raw.to_u64() < t.rows.len() { id.raw.to_u64() } else { 0 }
+    t.rows[i].spec
+}
+
+/// The language whose `LangSpec.id` is exactly `id`.
+pub fn LangTable.by_id(t: LangTable, id: str) -> Option<LangId> {
+    for i in 0..t.rows.len() {
+        if t.rows[i].spec.id == id { return .Some(LangId { raw: i.to_u32() }) }
+    }
+    .None
+}
+
+/// The language a short name means: an id, a display name (any ASCII case) or an extension, as
+/// written after a Markdown code fence (`go`, `Rust`, `rs`, `ts`).
+pub fn LangTable.by_name(t: LangTable, name: str) -> Option<LangId> {
+    if name.is_empty() { return .None }
+    if t.by_id(name) is .Some(id) { return .Some(id) }
+    let i: u64 = t.rows.len()
+    while i > 0 {
+        i -= 1
+        if lang_eq_ci(t.rows[i].spec.id, name) || lang_eq_ci(t.rows[i].spec.name, name) { return .Some(LangId { raw: i.to_u32() }) }
+        for ext in t.rows[i].spec.extensions {
+            if lang_eq_ci(ext, name) { return .Some(LangId { raw: i.to_u32() }) }
+        }
+    }
+    .None
+}
+
+/// The language of the file at `path` whose first line is `first_line`: an exact file name, then
+/// the longest matching extension, then a dot-free file name with any suffix (`Makefile.am`,
+/// `Dockerfile.dev`), then a `#!` interpreter or first-line prefix; plain text when nothing
+/// matches. Later (plugin) languages win ties.
+pub fn LangTable.detect(t: LangTable, path: str, first_line: str) -> LangId {
+    let base: view str = std.path.file_name_view_in(std.path.PathFlavor.Windows, path) ?? ""
+    let i: u64 = t.rows.len()
+    while i > 0 {
+        i -= 1
+        for f in t.rows[i].spec.filenames {
+            if lang_base_matches(base, f, false) { return LangId { raw: i.to_u32() } }
+        }
+    }
+    let best: u64 = 0
+    let best_len: u64 = 0
+    i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        for ext in t.rows[i].spec.extensions {
+            if ext.len() > best_len && lang_has_extension(base, ext) {
+                best = i
+                best_len = ext.len()
+            }
+        }
+    }
+    if best_len > 0 { return LangId { raw: best.to_u32() } }
+    i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        for f in t.rows[i].spec.filenames {
+            if lang_base_matches(base, f, true) { return LangId { raw: i.to_u32() } }
+        }
+    }
+    let (lo, hi) = lang_shebang_interpreter(first_line)
+    if hi > lo {
+        i = t.rows.len()
+        while i > 0 {
+            i -= 1
+            for s in t.rows[i].spec.shebangs {
+                if lang_interpreter_matches(first_line, lo, hi, s) { return LangId { raw: i.to_u32() } }
+            }
+        }
+    }
+    i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        for p in t.rows[i].spec.first_lines {
+            if !p.is_empty() && first_line.starts_with(p) { return LangId { raw: i.to_u32() } }
+        }
+    }
+    LangId.plain()
+}
+
+/// Registers `spec`, replacing the language with the same id (keeping its `LangId`).
+pub fn LangTable.add(mut t: LangTable, move spec: LangSpec) -> LangId {
+    let row = lang_row(move spec)
+    for i in 0..t.rows.len() {
+        if t.rows[i].spec.id == row.spec.id {
+            let _ = std.mem.replace(mut t.rows[i], move row)
+            return LangId { raw: i.to_u32() }
+        }
+    }
+    let at: u64 = t.rows.len()
+    t.rows.push(move row)
+    LangId { raw: at.to_u32() }
+}
+
+/// Registers a plugin language from one JSON object, replacing a language with the same id:
+/// `{"id","name","extensions","filenames","shebangs","firstLines","lineComment" | "lineComments",
+/// "blockComment": [open, close], "strings": ["\""], "rawStrings": ["`"], "keywords","types",
+/// "builtins","constants","caseInsensitive","callIsFunction","capitalizedTypes","postfixTypes","identExtra",
+/// "sigils","mode","outline","pkgSyntax","formatter": {"command","args"},
+/// "languageServer": {"command","args"}}`. Every key but `id` is optional.
+pub fn LangTable.add_json(mut t: LangTable, json: str) -> LangId fails { std.json.Bad, LangError } {
+    let j: LangJson = std.json.decode<LangJson>(json)?
+    if j.id.is_empty() { fail LangError.MissingId }
+    t.add(lang_spec_from_json(j))
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LangJson {
+    priv id: str = ""
+    priv name: str = ""
+    priv extensions: Vec<str> = []
+    priv filenames: Vec<str> = []
+    priv shebangs: Vec<str> = []
+    priv first_lines: Vec<str> = []
+    priv line_comment: str = ""
+    priv line_comments: Vec<str> = []
+    priv block_comment: Vec<str> = []
+    priv strings: Vec<str> = []
+    priv raw_strings: Vec<str> = []
+    priv keywords: Vec<str> = []
+    priv types: Vec<str> = []
+    priv builtins: Vec<str> = []
+    priv constants: Vec<str> = []
+    priv case_insensitive: bool = false
+    priv call_is_function: bool = true
+    priv capitalized_types: bool = false
+    priv postfix_types: bool = false
+    priv ident_extra: str = ""
+    priv sigils: str = ""
+    priv mode: str = ""
+    priv outline: str = ""
+    priv pkg_syntax: str = ""
+    priv formatter: Option<LangJsonTool> = .None
+    priv language_server: Option<LangJsonTool> = .None
+}
+
+@derive(std.Json)
+priv struct LangJsonTool {
+    priv command: str = ""
+    priv args: Vec<str> = []
+}
+
+priv fn lang_spec_from_json(j: LangJson) -> LangSpec {
+    let comments: Vec<str> = j.line_comments.clone()
+    if !j.line_comment.is_empty() { comments.push(j.line_comment.clone()) }
+    let blocks: Vec<LangDelim> = []
+    if j.block_comment.len() >= 2 { blocks.push(LangDelim.raw(j.block_comment[0], j.block_comment[1])) }
+    let strings: Vec<LangDelim> = []
+    for q in j.strings {
+        if !q.is_empty() { strings.push(LangDelim.quote(q, q)) }
+    }
+    for q in j.raw_strings {
+        if !q.is_empty() { strings.push(LangDelim.raw(q, q)) }
+    }
+    LangSpec {
+        id: j.id.clone(),
+        name: if j.name.is_empty() { j.id.clone() } else { j.name.clone() },
+        extensions: j.extensions.clone(),
+        filenames: j.filenames.clone(),
+        shebangs: j.shebangs.clone(),
+        first_lines: j.first_lines.clone(),
+        line_comments: comments,
+        block_comments: blocks,
+        strings,
+        keywords: j.keywords.clone(),
+        types: j.types.clone(),
+        builtins: j.builtins.clone(),
+        constants: j.constants.clone(),
+        case_insensitive: j.case_insensitive,
+        call_is_function: j.call_is_function,
+        capitalized_types: j.capitalized_types,
+        postfix_types: j.postfix_types,
+        ident_extra: j.ident_extra.clone(),
+        sigils: j.sigils.clone(),
+        mode: lang_mode_from_name(j.mode),
+        outline: lang_outline_from_name(j.outline),
+        pkg_syntax: j.pkg_syntax.clone(),
+        formatter: lang_tool_from_json(j.formatter),
+        language_server: lang_tool_from_json(j.language_server),
+    }
+}
+
+priv fn lang_tool_from_json(tool: Option<LangJsonTool>) -> Option<LangTool> {
+    if tool is .Some(x) && !x.command.is_empty() {
+        return .Some(LangTool { program: x.command.clone(), args: x.args.clone() })
+    }
+    .None
+}
+
+priv fn lang_mode_from_name(name: str) -> LangMode {
+    match name {
+        "markdown" => .Markdown,
+        "markup" | "html" | "xml" => .Markup,
+        "css" => .Css,
+        "latex" | "tex" => .Latex,
+        "ini" => .Ini,
+        "make" | "makefile" => .Make,
+        "plain" | "text" => .Plain,
+        _ => .Code,
+    }
+}
+
+priv fn lang_outline_from_name(name: str) -> LangOutline {
+    match name {
+        "blood" => .Blood,
+        "rust" => .Rust,
+        "go" => .Go,
+        "python" => .Python,
+        "c" | "cpp" | "cfamily" => .CFamily,
+        "script" | "javascript" | "typescript" => .Script,
+        "classes" | "java" | "kotlin" | "swift" => .Classes,
+        "ruby" => .Ruby,
+        "lua" => .Lua,
+        "zig" => .Zig,
+        "shell" => .Shell,
+        "make" => .Make,
+        "markdown" => .Markdown,
+        "sections" | "ini" | "toml" => .Sections,
+        "yaml" => .Yaml,
+        "json" => .Json,
+        "latex" => .Latex,
+        "sql" => .Sql,
+        "plain" => .Plain,
+        _ => .Generic,
+    }
+}
+
+// ---- rows and word index -------------------------------------------------------------------
+
+priv fn lang_row(move spec: LangSpec) -> LangRow {
+    if !spec.pkg_syntax.is_empty() {
+        let rust_fixups = spec.pkg_syntax == "rust"
+        return LangRow { spec, words: [], opener_lo: 0, opener_hi: 0, rust_fixups }
+    }
+    let words: Vec<LangWord> = []
+    let fold: bool = spec.case_insensitive
+    lang_push_words(mut words, spec.keywords, .Keyword, 0, fold)
+    lang_push_words(mut words, spec.types, .Type, 1, fold)
+    lang_push_words(mut words, spec.builtins, .Function, 2, fold)
+    lang_push_words(mut words, spec.constants, .Constant, 3, fold)
+    words.sort_by { a, b => lang_word_order(a, b) }
+    let kept: Vec<LangWord> = []
+    for w in move words {
+        let n: u64 = kept.len()
+        if n == 0 || kept[n - 1].text != w.text { kept.push(move w) }
+    }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for c in spec.line_comments { lang_mark_opener(mut lo, mut hi, c) }
+    for d in spec.block_comments { lang_mark_opener(mut lo, mut hi, d.open) }
+    for d in spec.strings { lang_mark_opener(mut lo, mut hi, d.open) }
+    LangRow { spec, words: kept, opener_lo: lo, opener_hi: hi, rust_fixups: false }
+}
+
+priv fn lang_word_order(a: LangWord, b: LangWord) -> Ordering {
+    let c: Ordering = std.text.cmp(a.text, b.text)
+    if c != Ordering.Equal { return c }
+    a.rank.cmp(b.rank)
+}
+
+priv fn lang_push_words(mut out: Vec<LangWord>, words: Vec<str>, tone: syntax.Tone, rank: u8, fold: bool) {
+    for w in words {
+        if w.is_empty() { continue }
+        out.push(LangWord { text: if fold { std.text.ascii_lower_str(w) } else { w.clone() }, tone, rank })
+    }
+}
+
+priv fn lang_mark_opener(mut lo: u64, mut hi: u64, opener: str) {
+    if opener.is_empty() { return }
+    let c: u8 = opener.byte(0)
+    if c < 64 {
+        lo = lo | (1u64 << c.to_u64())
+    } else if c < 128 {
+        hi = hi | (1u64 << (c - 64).to_u64())
+    }
+}
+
+/// Whether some comment or string opener of `row` starts with byte `c`.
+priv fn lang_row_opens(row: LangRow, c: u8) -> bool {
+    if c < 64 { return (row.opener_lo >> c.to_u64()) & 1 == 1 }
+    if c < 128 { return (row.opener_hi >> (c - 64).to_u64()) & 1 == 1 }
+    false
+}
+
+/// The tone of the word `line[from..to]` in `row`'s lists, by binary search without slicing.
+priv fn lang_row_word_tone(row: LangRow, line: str, from: u64, to: u64) -> Option<syntax.Tone> {
+    let fold: bool = row.spec.case_insensitive
+    let lo: u64 = 0
+    let hi: u64 = row.words.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let w = row.words[mid]
+        let c: Ordering = lang_cmp_range(line, from, to, w.text, fold)
+        if c == Ordering.Equal { return .Some(w.tone) }
+        if c == Ordering.Less { hi = mid } else { lo = mid + 1 }
+    }
+    .None
+}
+
+/// Compares `line[from..to]` (ASCII-lowercased when `fold`) with `word` bytewise.
+priv fn lang_cmp_range(line: str, from: u64, to: u64, word: str, fold: bool) -> Ordering {
+    let n: u64 = to - from
+    let m: u64 = word.len()
+    let k: u64 = if n < m { n } else { m }
+    for i in 0..k {
+        let a: u8 = if fold { std.text.ascii_lower(line.byte(from + i)) } else { line.byte(from + i) }
+        let b: u8 = word.byte(i)
+        if a != b { return if a < b { Ordering.Less } else { Ordering.Greater } }
+    }
+    n.cmp(m)
+}
+
+// ---- text helpers shared by the brio language modules ---------------------------------------
+
+priv fn lang_lower(c: u8) -> u8 { std.text.ascii_lower(c) }
+
+priv fn lang_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn lang_words(words: [str]) -> Vec<str> { [w.clone() for w in words] }
+
+/// Whether `base` is exactly `name`, or (with `suffixed`) `name.anything` for a dot-free `name`.
+priv fn lang_base_matches(base: str, name: str, suffixed: bool) -> bool {
+    if name.is_empty() || base.len() < name.len() || !base.starts_with(name) { return false }
+    if !suffixed { return base.len() == name.len() }
+    base.len() > name.len() && !name.contains(".") && base.byte(name.len()) == '.'
+}
+
+/// Whether `base` ends with `.ext` (ASCII case-insensitive) and has a stem before it.
+priv fn lang_has_extension(base: str, ext: str) -> bool {
+    let m: u64 = ext.len()
+    // A bare dotfile such as `.rs` has no stem; `.bashrc` style names belong in `filenames`.
+    if m == 0 || base.len() <= m + 1 { return false }
+    let at: u64 = base.len() - m
+    if base.byte(at - 1) != '.' { return false }
+    for i in 0..m {
+        if std.text.ascii_lower(base.byte(at + i)) != std.text.ascii_lower(ext.byte(i)) { return false }
+    }
+    true
+}
+
+/// The interpreter's name bounds in a `#!` line: the last path segment of the program, or the
+/// first non-flag argument after `env`. `(0, 0)` when the line has no shebang.
+priv fn lang_shebang_interpreter(line: str) -> (u64, u64) {
+    if !line.starts_with("#!") { return (0, 0) }
+    let n: u64 = line.len()
+    let i: u64 = 2
+    loop {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        let start: u64 = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        if start == i { return (0, 0) }
+        let name: u64 = start
+        for k in start..i {
+            if line.byte(k) == '/' { name = k + 1 }
+        }
+        let is_env: bool = i - name == 3 && std.text.matches_at(line, name, "env")
+        let is_flag: bool = line.byte(start) == '-'
+        // `env VAR=value prog` sets variables before naming the interpreter.
+        let is_assign: bool = highlight_find(line, "=", start, i) is .Some(_)
+        if !is_env && !is_flag && !is_assign { return (name, i) }
+    }
+}
+
+/// Whether `line[lo..hi]` is `want`, optionally followed by version digits and dots (`python3.12`).
+priv fn lang_interpreter_matches(line: str, lo: u64, hi: u64, want: str) -> bool {
+    let m: u64 = want.len()
+    if m == 0 || hi - lo < m || !std.text.matches_at(line, lo, want) { return false }
+    for k in (lo + m)..hi {
+        let c: u8 = line.byte(k)
+        if !((c >= '0' && c <= '9') || c == '.') { return false }
+    }
+    true
+}
+
+// ---- built-in languages ----------------------------------------------------------------------
+
+priv fn lang_slash_comments() -> Vec<LangDelim> { [LangDelim.raw("/*", "*/")] }
+
+priv fn lang_c_strings() -> Vec<LangDelim> { [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")] }
+
+priv fn lang_prettier() -> Option<LangTool> { .Some(LangTool.new("prettier", ["--stdin-filepath", "$${file}"])) }
+
+priv fn lang_stdio_server(program: str) -> Option<LangTool> { .Some(LangTool.new(program, ["--stdio"])) }
+
+priv fn lang_spec_plain() -> LangSpec {
+    LangSpec {
+        id: "plaintext",
+        name: "Plain Text",
+        extensions: ["txt", "text"],
+        filenames: ["LICENSE", "COPYING", "AUTHORS"],
+        call_is_function: false,
+        mode: .Plain,
+        outline: .Plain,
+    }
+}
+
+priv fn lang_spec_blood() -> LangSpec {
+    LangSpec {
+        id: "blood",
+        name: "Blood",
+        extensions: ["blood"],
+        line_comments: ["//"],
+        strings: [
+            LangDelim.quote("\"", "\""), LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("r#\"", "\"#"),
+            LangDelim.raw("r\"", "\""), LangDelim.quote("b\"", "\""), LangDelim.quote("'", "'"),
+        ],
+        capitalized_types: true,
+        outline: .Blood,
+        pkg_syntax: "blood",
+        language_server: .Some(LangTool.new("blood", ["lsp"])),
+    }
+}
+
+priv fn lang_spec_rust() -> LangSpec {
+    LangSpec {
+        id: "rust",
+        name: "Rust",
+        extensions: ["rs"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"", "\""), LangDelim.raw("r#\"", "\"#"), LangDelim.raw("r\"", "\"")],
+        capitalized_types: true,
+        outline: .Rust,
+        pkg_syntax: "rust",
+        formatter: .Some(LangTool.new("rustfmt", ["--edition", "2021"])),
+        language_server: .Some(LangTool.new("rust-analyzer", [])),
+    }
+}
+
+priv const GO_KEYWORDS: [str; 25] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for",
+    "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select",
+    "struct", "switch", "type", "var",
+]
+
+priv const GO_TYPES: [str; 22] = [
+    "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64",
+    "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32",
+    "uint64", "uintptr",
+]
+
+priv const GO_BUILTINS: [str; 18] = [
+    "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
+    "min", "new", "panic", "print", "println", "real", "recover",
+]
+
+priv fn lang_spec_go() -> LangSpec {
+    LangSpec {
+        id: "go",
+        name: "Go",
+        extensions: ["go"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.raw("`", "`")],
+        keywords: lang_words(GO_KEYWORDS),
+        types: lang_words(GO_TYPES),
+        builtins: lang_words(GO_BUILTINS),
+        constants: ["true", "false", "nil", "iota"],
+        postfix_types: true,
+        outline: .Go,
+        formatter: .Some(LangTool.new("gofmt", [])),
+        language_server: .Some(LangTool.new("gopls", [])),
+    }
+}
+
+priv fn lang_spec_go_mod() -> LangSpec {
+    LangSpec {
+        id: "go.mod",
+        name: "Go Module",
+        filenames: ["go.mod", "go.work"],
+        line_comments: ["//"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("`", "`")],
+        keywords: ["module", "go", "toolchain", "require", "replace", "exclude", "retract", "use", "godebug"],
+        ident_extra: "./-",
+        call_is_function: false,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("gopls", [])),
+    }
+}
+
+priv fn lang_builtin_systems(mut t: LangTable) {
+    let clang = LangTool.new("clang-format", ["--assume-filename=$${file}"])
+    let _ = t.add(LangSpec {
+        id: "c",
+        name: "C",
+        extensions: ["c", "h"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        outline: .CFamily,
+        pkg_syntax: "c",
+        formatter: .Some(clang.clone()),
+        language_server: .Some(LangTool.new("clangd", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "cpp",
+        name: "C++",
+        extensions: ["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "inl"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        outline: .CFamily,
+        pkg_syntax: "cpp",
+        formatter: .Some(clang),
+        language_server: .Some(LangTool.new("clangd", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "zig",
+        name: "Zig",
+        extensions: ["zig", "zon"],
+        line_comments: ["//"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(ZIG_KEYWORDS),
+        types: lang_words(ZIG_TYPES),
+        constants: ["true", "false", "null", "undefined", "unreachable"],
+        sigils: "@",
+        outline: .Zig,
+        formatter: .Some(LangTool.new("zig", ["fmt", "--stdin"])),
+        language_server: .Some(LangTool.new("zls", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "java",
+        name: "Java",
+        extensions: ["java"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(JAVA_KEYWORDS),
+        types: ["boolean", "byte", "char", "double", "float", "int", "long", "short", "void", "var", "String", "Object"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        outline: .Classes,
+        formatter: .Some(LangTool.new("google-java-format", ["-"])),
+        language_server: .Some(LangTool.new("jdtls", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "kotlin",
+        name: "Kotlin",
+        extensions: ["kt", "kts"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        capitalized_types: true,
+        outline: .Classes,
+        pkg_syntax: "kotlin",
+        formatter: .Some(LangTool.new("ktfmt", ["-"])),
+        language_server: .Some(LangTool.new("kotlin-language-server", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "swift",
+        name: "Swift",
+        extensions: ["swift"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\"")],
+        capitalized_types: true,
+        outline: .Classes,
+        pkg_syntax: "swift",
+        formatter: .Some(LangTool.new("swift-format", [])),
+        language_server: .Some(LangTool.new("sourcekit-lsp", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "csharp",
+        name: "C#",
+        extensions: ["cs", "csx"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("@\"", "\""), LangDelim.quote("$\"", "\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSHARP_KEYWORDS),
+        types: ["bool", "byte", "char", "decimal", "double", "float", "int", "long", "object", "sbyte", "short", "string", "uint", "ulong", "ushort", "void", "var", "dynamic"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        outline: .Classes,
+        formatter: .Some(LangTool.new("csharpier", ["format", "--write-stdout"])),
+        language_server: .Some(LangTool.new("csharp-ls", [])),
+    })
+}
+
+priv const CSHARP_KEYWORDS: [str; 48] = [
+    "abstract", "as", "async", "await", "base", "break", "case", "catch", "checked", "class", "const",
+    "continue", "default", "delegate", "do", "else", "enum", "event", "explicit", "extern", "finally",
+    "fixed", "for", "foreach", "get", "if", "implicit", "in", "interface", "internal", "is", "lock",
+    "namespace", "new", "operator", "out", "override", "private", "protected", "public", "readonly",
+    "record", "ref", "return", "sealed", "set", "static", "struct",
+]
+
+priv const ZIG_KEYWORDS: [str; 47] = [
+    "addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await",
+    "break", "callconv", "catch", "comptime", "const", "continue", "defer", "else", "enum",
+    "errdefer", "error", "export", "extern", "fn", "for", "if", "inline", "linksection", "noalias",
+    "noinline", "nosuspend", "opaque", "or", "orelse", "packed", "pub", "resume", "return",
+    "struct", "suspend", "switch", "test", "threadlocal", "try", "union", "usingnamespace", "var",
+    "volatile",
+]
+
+priv const ZIG_TYPES: [str; 22] = [
+    "bool", "void", "noreturn", "type", "anyerror", "anyopaque", "comptime_int", "comptime_float",
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+]
+
+priv const JAVA_KEYWORDS: [str; 48] = [
+    "abstract", "assert", "break", "case", "catch", "class", "const", "continue", "default", "do",
+    "else", "enum", "exports", "extends", "final", "finally", "for", "goto", "if", "implements",
+    "import", "instanceof", "interface", "module", "native", "new", "non-sealed", "package",
+    "permits", "private", "protected", "public", "record", "requires", "return", "sealed", "static",
+    "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try",
+    "volatile", "while",
+]
+
+priv const JS_KEYWORDS: [str; 41] = [
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+    "delete", "do", "else", "export", "extends", "finally", "for", "from", "function", "get", "if",
+    "import", "in", "instanceof", "let", "new", "of", "return", "set", "static", "super", "switch",
+    "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield",
+]
+
+priv const TS_EXTRA_KEYWORDS: [str; 17] = [
+    "abstract", "as", "declare", "enum", "implements", "infer", "interface", "is", "keyof",
+    "module", "namespace", "override", "private", "protected", "public", "readonly", "type",
+]
+
+priv fn lang_ts_keywords() -> Vec<str> {
+    let words = lang_words(JS_KEYWORDS)
+    for w in TS_EXTRA_KEYWORDS { words.push(w.clone()) }
+    words
+}
+
+priv fn lang_builtin_web(mut t: LangTable) {
+    let ts_server: Option<LangTool> = .Some(LangTool.new("typescript-language-server", ["--stdio"]))
+    let js_strings: Vec<LangDelim> = [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.multiline("`", "`")]
+    let _ = t.add(LangSpec {
+        id: "javascript",
+        name: "JavaScript",
+        extensions: ["js", "mjs", "cjs"],
+        shebangs: ["node", "deno", "bun"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: js_strings.clone(),
+        sigils: "",
+        outline: .Script,
+        pkg_syntax: "javascript",
+        formatter: lang_prettier(),
+        language_server: ts_server.clone(),
+    })
+    let _ = t.add(LangSpec {
+        id: "javascriptreact",
+        name: "JSX",
+        extensions: ["jsx"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: js_strings.clone(),
+        outline: .Script,
+        pkg_syntax: "jsx",
+        formatter: lang_prettier(),
+        language_server: ts_server.clone(),
+    })
+    let _ = t.add(LangSpec {
+        id: "typescript",
+        name: "TypeScript",
+        extensions: ["ts", "mts", "cts", "d.ts"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: js_strings.clone(),
+        outline: .Script,
+        pkg_syntax: "typescript",
+        formatter: lang_prettier(),
+        language_server: ts_server.clone(),
+    })
+    let _ = t.add(LangSpec {
+        id: "typescriptreact",
+        name: "TSX",
+        extensions: ["tsx"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: js_strings,
+        outline: .Script,
+        pkg_syntax: "tsx",
+        formatter: lang_prettier(),
+        language_server: ts_server,
+    })
+    let _ = t.add(LangSpec {
+        id: "html",
+        name: "HTML",
+        extensions: ["html", "htm", "xhtml"],
+        first_lines: ["<!DOCTYPE html", "<!doctype html", "<html"],
+        block_comments: [LangDelim.raw("<!--", "-->")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-html-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "xml",
+        name: "XML",
+        extensions: ["xml", "xsd", "xsl", "xslt", "svg", "plist", "csproj", "fsproj", "props", "xaml", "rss", "atom"],
+        first_lines: ["<?xml"],
+        block_comments: [LangDelim.raw("<!--", "-->")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: .Some(LangTool.new("xmllint", ["--format", "-"])),
+        language_server: .Some(LangTool.new("lemminx", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "css",
+        name: "CSS",
+        extensions: ["css"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSS_AT_WORDS),
+        constants: lang_words(CSS_VALUE_WORDS),
+        ident_extra: "-",
+        mode: .Css,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-css-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "scss",
+        name: "SCSS",
+        extensions: ["scss"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSS_AT_WORDS),
+        constants: lang_words(CSS_VALUE_WORDS),
+        ident_extra: "-",
+        sigils: "$",
+        mode: .Css,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-css-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "php",
+        name: "PHP",
+        extensions: ["php", "phtml"],
+        shebangs: ["php"],
+        first_lines: ["<?php"],
+        line_comments: ["//", "#"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: lang_words(PHP_KEYWORDS),
+        constants: ["true", "false", "null", "TRUE", "FALSE", "NULL"],
+        case_insensitive: false,
+        capitalized_types: true,
+        sigils: "$",
+        outline: .Script,
+        language_server: lang_stdio_server("intelephense"),
+    })
+}
+
+priv const CSS_AT_WORDS: [str; 16] = [
+    "media", "import", "font-face", "keyframes", "supports", "charset", "namespace", "page", "layer",
+    "container", "property", "mixin", "include", "extend", "use", "forward",
+]
+
+priv const CSS_VALUE_WORDS: [str; 24] = [
+    "inherit", "initial", "unset", "revert", "none", "auto", "block", "inline", "inline-block",
+    "flex", "grid", "absolute", "relative", "fixed", "sticky", "hidden", "visible", "solid",
+    "dashed", "transparent", "currentColor", "bold", "normal", "important",
+]
+
+priv const PHP_KEYWORDS: [str; 46] = [
+    "abstract", "and", "array", "as", "break", "case", "catch", "class", "clone", "const",
+    "continue", "declare", "default", "do", "echo", "else", "elseif", "enum", "extends", "final",
+    "finally", "fn", "for", "foreach", "function", "global", "if", "implements", "include",
+    "instanceof", "interface", "match", "namespace", "new", "or", "private", "protected", "public",
+    "readonly", "require", "return", "static", "switch", "throw", "trait", "try",
+]
+
+priv fn lang_builtin_data(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "json",
+        name: "JSON",
+        extensions: ["json", "geojson", "webmanifest", "jsonl", "ndjson", "har"],
+        filenames: [".prettierrc", "composer.lock", "Pipfile.lock", "flake.lock"],
+        strings: [LangDelim.quote("\"", "\"")],
+        call_is_function: false,
+        outline: .Json,
+        pkg_syntax: "json",
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-json-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "jsonc",
+        name: "JSON with Comments",
+        extensions: ["jsonc", "json5", "code-workspace"],
+        filenames: [".babelrc", ".eslintrc", ".eslintrc.json", "tsconfig.json", "jsconfig.json", "settings.json", "devcontainer.json", ".swcrc"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        constants: ["true", "false", "null"],
+        call_is_function: false,
+        outline: .Json,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-json-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "proto",
+        name: "Protocol Buffers",
+        extensions: ["proto"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: ["syntax", "edition", "package", "import", "option", "message", "enum", "service", "rpc", "returns", "stream", "repeated", "optional", "required", "oneof", "map", "reserved", "extend", "extensions", "to", "max", "public", "weak"],
+        types: ["double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"],
+        constants: ["true", "false"],
+        capitalized_types: true,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("clang-format", ["--assume-filename=$${file}"])),
+        language_server: .Some(LangTool.new("buf", ["lsp", "serve"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "graphql",
+        name: "GraphQL",
+        extensions: ["graphql", "gql", "graphqls"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\"")],
+        keywords: ["query", "mutation", "subscription", "fragment", "on", "type", "interface", "union", "enum", "input", "scalar", "schema", "extend", "implements", "directive", "repeatable"],
+        types: ["Int", "Float", "String", "Boolean", "ID"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        sigils: "$",
+        outline: .Generic,
+        formatter: lang_prettier(),
+    })
+    let _ = t.add(LangSpec {
+        id: "terraform",
+        name: "HCL",
+        extensions: ["tf", "tfvars", "hcl", "nomad"],
+        filenames: [".terraformrc"],
+        line_comments: ["#", "//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["resource", "data", "variable", "output", "locals", "module", "provider", "terraform", "for", "in", "if", "for_each", "count", "dynamic", "content", "lifecycle", "depends_on"],
+        types: ["string", "number", "bool", "list", "map", "set", "object", "tuple", "any"],
+        constants: ["true", "false", "null"],
+        ident_extra: "-",
+        outline: .Generic,
+        formatter: .Some(LangTool.new("terraform", ["fmt", "-"])),
+        language_server: .Some(LangTool.new("terraform-ls", ["serve"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "nix",
+        name: "Nix",
+        extensions: ["nix"],
+        line_comments: ["#"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("''", "''"), LangDelim.multiline("\"", "\"")],
+        keywords: ["let", "in", "with", "rec", "inherit", "if", "then", "else", "assert", "or", "import"],
+        builtins: ["builtins", "derivation", "toString", "map", "throw", "abort"],
+        constants: ["true", "false", "null"],
+        ident_extra: "-'",
+        call_is_function: false,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("nixfmt", [])),
+        language_server: .Some(LangTool.new("nil", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "cmake",
+        name: "CMake",
+        extensions: ["cmake"],
+        filenames: ["CMakeLists.txt"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("#[[", "]]")],
+        strings: [LangDelim.multiline("\"", "\""), LangDelim.raw("[[", "]]")],
+        keywords: ["if", "elseif", "else", "endif", "foreach", "endforeach", "while", "endwhile", "function", "endfunction", "macro", "endmacro", "return", "break", "continue", "set", "unset", "option", "project", "include", "message", "add_executable", "add_library", "add_subdirectory", "target_link_libraries", "target_include_directories", "find_package", "install", "cmake_minimum_required"],
+        constants: ["ON", "OFF", "TRUE", "FALSE", "AND", "OR", "NOT"],
+        case_insensitive: false,
+        sigils: "$",
+        outline: .Generic,
+        language_server: .Some(LangTool.new("neocmakelsp", ["--stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "ignore",
+        name: "Ignore",
+        filenames: [".gitignore", ".dockerignore", ".npmignore", ".prettierignore", ".eslintignore", ".hgignore", ".ignore", ".rgignore"],
+        line_comments: ["#"],
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "toml",
+        name: "TOML",
+        extensions: ["toml"],
+        filenames: ["Cargo.lock", "Pipfile"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        call_is_function: false,
+        outline: .Sections,
+        pkg_syntax: "toml",
+        formatter: .Some(LangTool.new("taplo", ["format", "-"])),
+        language_server: .Some(LangTool.new("taplo", ["lsp", "stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "yaml",
+        name: "YAML",
+        extensions: ["yaml", "yml"],
+        filenames: [".clang-format", ".clangd"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        call_is_function: false,
+        outline: .Yaml,
+        pkg_syntax: "yaml",
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("yaml-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "markdown",
+        name: "Markdown",
+        extensions: ["md", "markdown", "mkd"],
+        filenames: ["README", "CHANGELOG"],
+        block_comments: [LangDelim.raw("<!--", "-->")],
+        call_is_function: false,
+        mode: .Markdown,
+        outline: .Markdown,
+        formatter: lang_prettier(),
+        language_server: .Some(LangTool.new("marksman", ["server"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "ini",
+        name: "INI",
+        extensions: ["ini", "cfg", "conf", "editorconfig", "desktop", "service"],
+        filenames: [".gitconfig", ".editorconfig", ".npmrc", ".gitmodules", ".flake8", "config"],
+        line_comments: [";", "#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        constants: ["true", "false", "yes", "no", "on", "off"],
+        case_insensitive: true,
+        call_is_function: false,
+        mode: .Ini,
+        outline: .Sections,
+    })
+    let _ = t.add(LangSpec {
+        id: "sql",
+        name: "SQL",
+        extensions: ["sql", "psql", "ddl"],
+        line_comments: ["--"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("'", "'"), LangDelim.quote("\"", "\"")],
+        case_insensitive: true,
+        outline: .Sql,
+        pkg_syntax: "sql",
+    })
+    let _ = t.add(LangSpec {
+        id: "diff",
+        name: "Diff",
+        extensions: ["diff", "patch", "rej"],
+        filenames: ["COMMIT_EDITMSG.diff"],
+        call_is_function: false,
+        outline: .Plain,
+        pkg_syntax: "diff",
+    })
+    let _ = t.add(LangSpec {
+        id: "latex",
+        name: "LaTeX",
+        extensions: ["tex", "sty", "cls", "ltx", "bib", "dtx"],
+        line_comments: ["%"],
+        call_is_function: false,
+        mode: .Latex,
+        outline: .Latex,
+        formatter: .Some(LangTool.new("latexindent", ["-"])),
+        language_server: .Some(LangTool.new("texlab", [])),
+    })
+}
+
+priv const LUA_KEYWORDS: [str; 21] = [
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local",
+    "not", "or", "repeat", "return", "then", "until", "while", "self", "require",
+]
+
+priv const RUBY_KEYWORDS: [str; 40] = [
+    "BEGIN", "END", "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do",
+    "else", "elsif", "end", "ensure", "for", "if", "in", "module", "next", "not", "or", "redo",
+    "rescue", "retry", "return", "self", "super", "then", "undef", "unless", "until", "when",
+    "while", "yield", "require", "require_relative", "attr_reader", "attr_accessor", "puts",
+]
+
+priv const DOCKER_KEYWORDS: [str; 19] = [
+    "from", "run", "cmd", "label", "maintainer", "expose", "env", "add", "copy", "entrypoint",
+    "volume", "user", "workdir", "arg", "onbuild", "stopsignal", "healthcheck", "shell", "as",
+]
+
+priv const MAKE_KEYWORDS: [str; 16] = [
+    "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "-include", "sinclude",
+    "define", "endef", "export", "unexport", "override", "private", "vpath",
+]
+
+priv fn lang_builtin_scripts(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "python",
+        name: "Python",
+        extensions: ["py", "pyi", "pyw"],
+        filenames: ["SConstruct", "SConscript"],
+        shebangs: ["python", "python3", "pypy", "pypy3"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.multiline("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        capitalized_types: true,
+        outline: .Python,
+        pkg_syntax: "python",
+        formatter: .Some(LangTool.new("ruff", ["format", "--stdin-filename", "$${file}", "-"])),
+        language_server: .Some(LangTool.new("pyright-langserver", ["--stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "shellscript",
+        name: "Shell",
+        extensions: ["sh", "bash", "zsh", "ksh", "command"],
+        filenames: [".bashrc", ".bash_profile", ".bash_logout", ".profile", ".zshrc", ".zprofile", ".zshenv", "PKGBUILD", "APKBUILD"],
+        shebangs: ["sh", "bash", "zsh", "ksh", "dash", "ash"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"", "\""), LangDelim.raw("'", "'")],
+        sigils: "$",
+        call_is_function: false,
+        outline: .Shell,
+        pkg_syntax: "bash",
+        formatter: .Some(LangTool.new("shfmt", [])),
+        language_server: .Some(LangTool.new("bash-language-server", ["start"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "lua",
+        name: "Lua",
+        extensions: ["lua", "luau", "rockspec"],
+        shebangs: ["lua", "luajit"],
+        line_comments: ["--"],
+        block_comments: [LangDelim.raw("--[[", "]]"), LangDelim.raw("--[==[", "]==]")],
+        strings: [LangDelim.raw("[[", "]]"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(LUA_KEYWORDS),
+        builtins: ["print", "pairs", "ipairs", "type", "tostring", "tonumber", "setmetatable", "pcall", "error", "assert"],
+        constants: ["true", "false", "nil"],
+        outline: .Lua,
+        formatter: .Some(LangTool.new("stylua", ["-"])),
+        language_server: .Some(LangTool.new("lua-language-server", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "ruby",
+        name: "Ruby",
+        extensions: ["rb", "rake", "gemspec", "ru", "erb"],
+        filenames: ["Gemfile", "Rakefile", "Guardfile", "Vagrantfile", "Podfile", "Brewfile"],
+        shebangs: ["ruby"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("=begin", "=end")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.quote("`", "`")],
+        keywords: lang_words(RUBY_KEYWORDS),
+        constants: ["true", "false", "nil"],
+        ident_extra: "?!",
+        sigils: "@$",
+        capitalized_types: true,
+        outline: .Ruby,
+        language_server: .Some(LangTool.new("ruby-lsp", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "makefile",
+        name: "Makefile",
+        extensions: ["mk", "mak", "make"],
+        filenames: ["Makefile", "makefile", "GNUmakefile", "BSDmakefile"],
+        shebangs: ["make"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(MAKE_KEYWORDS),
+        builtins: ["wildcard", "patsubst", "subst", "shell", "foreach", "call", "dir", "notdir", "basename", "addprefix", "addsuffix", "filter", "filter-out", "sort", "strip", "word", "words", "origin", "eval", "info", "warning", "error"],
+        ident_extra: "-.",
+        sigils: "$",
+        call_is_function: false,
+        mode: .Make,
+        outline: .Make,
+    })
+    let _ = t.add(LangSpec {
+        id: "perl",
+        name: "Perl",
+        extensions: ["pl", "pm", "t", "pod"],
+        shebangs: ["perl"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("=pod", "=cut"), LangDelim.raw("=head1", "=cut")],
+        strings: lang_c_strings(),
+        keywords: ["my", "our", "local", "sub", "package", "use", "require", "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "last", "next", "redo", "return", "do", "eq", "ne", "lt", "gt", "le", "ge", "and", "or", "not"],
+        builtins: ["print", "printf", "say", "die", "warn", "open", "close", "push", "pop", "shift", "split", "join", "keys", "values", "defined", "ref", "bless"],
+        sigils: "$@%",
+        outline: .Generic,
+        formatter: .Some(LangTool.new("perltidy", ["-st"])),
+        language_server: .Some(LangTool.new("perlnavigator", ["--stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "dockerfile",
+        name: "Dockerfile",
+        extensions: ["dockerfile", "containerfile"],
+        filenames: ["Dockerfile", "Containerfile", "dockerfile"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(DOCKER_KEYWORDS),
+        case_insensitive: true,
+        sigils: "$",
+        call_is_function: false,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("docker-langserver", ["--stdio"])),
+    })
+}
+
+priv fn lang_builtin_systems_extra(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "odin",
+        name: "Odin",
+        extensions: ["odin"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.raw("`", "`")],
+        keywords: ["package", "import", "foreign", "proc", "struct", "union", "enum", "bit_set", "map", "dynamic", "distinct", "if", "else", "when", "for", "switch", "case", "in", "not_in", "defer", "return", "break", "continue", "fallthrough", "using", "context", "or_else", "or_return", "or_break", "or_continue", "cast", "transmute", "auto_cast", "where", "do", "matrix"],
+        types: ["bool", "b8", "b16", "b32", "b64", "int", "uint", "uintptr", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f16", "f32", "f64", "string", "cstring", "rune", "rawptr", "any", "typeid"],
+        constants: ["true", "false", "nil"],
+        outline: .Generic,
+        language_server: .Some(LangTool.new("ols", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "nim",
+        name: "Nim",
+        extensions: ["nim", "nims", "nimble"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("#[", "]#")],
+        strings: [LangDelim.raw("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["addr", "and", "as", "asm", "bind", "block", "break", "case", "cast", "concept", "const", "continue", "converter", "defer", "discard", "distinct", "div", "do", "elif", "else", "end", "enum", "except", "export", "finally", "for", "from", "func", "if", "import", "in", "include", "interface", "is", "isnot", "iterator", "let", "macro", "method", "mixin", "mod", "not", "notin", "object", "of", "or", "out", "proc", "ptr", "raise", "ref", "return", "shl", "shr", "static", "template", "try", "tuple", "type", "using", "var", "when", "while", "xor", "yield"],
+        types: ["int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float", "float32", "float64", "bool", "char", "string", "cstring", "seq", "array", "openArray", "void", "auto"],
+        builtins: ["echo", "len", "add", "new", "high", "low", "assert", "quit"],
+        constants: ["true", "false", "nil"],
+        outline: .Generic,
+        formatter: .Some(LangTool.new("nimpretty", [])),
+        language_server: .Some(LangTool.new("nimlangserver", ["--stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "d",
+        name: "D",
+        extensions: ["d", "di"],
+        line_comments: ["//"],
+        block_comments: [LangDelim.raw("/*", "*/"), LangDelim.raw("/+", "+/")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.raw("`", "`")],
+        keywords: ["abstract", "alias", "align", "asm", "assert", "auto", "body", "break", "case", "cast", "catch", "class", "const", "continue", "debug", "default", "delegate", "delete", "deprecated", "do", "else", "enum", "export", "extern", "final", "finally", "for", "foreach", "foreach_reverse", "function", "goto", "if", "immutable", "import", "in", "inout", "interface", "invariant", "is", "lazy", "mixin", "module", "new", "nothrow", "out", "override", "package", "pragma", "private", "protected", "public", "pure", "ref", "return", "scope", "shared", "static", "struct", "super", "switch", "synchronized", "template", "this", "throw", "try", "typedef", "typeid", "typeof", "union", "unittest", "version", "while", "with"],
+        types: ["bool", "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "real", "char", "wchar", "dchar", "string", "void", "size_t", "ptrdiff_t"],
+        constants: ["true", "false", "null"],
+        outline: .CFamily,
+        language_server: .Some(LangTool.new("serve-d", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "ada",
+        name: "Ada",
+        extensions: ["ada", "adb", "ads"],
+        line_comments: ["--"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["abort", "abs", "abstract", "accept", "access", "aliased", "all", "and", "array", "at", "begin", "body", "case", "constant", "declare", "delay", "delta", "digits", "do", "else", "elsif", "end", "entry", "exception", "exit", "for", "function", "generic", "goto", "if", "in", "interface", "is", "limited", "loop", "mod", "new", "not", "null", "of", "or", "others", "out", "overriding", "package", "pragma", "private", "procedure", "protected", "raise", "range", "record", "rem", "renames", "requeue", "return", "reverse", "select", "separate", "some", "subtype", "synchronized", "tagged", "task", "terminate", "then", "type", "until", "use", "when", "while", "with", "xor"],
+        types: ["Integer", "Natural", "Positive", "Float", "Boolean", "Character", "String", "Duration"],
+        constants: ["True", "False", "null"],
+        case_insensitive: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "pascal",
+        name: "Pascal",
+        extensions: ["pas", "pp", "dpr", "lpr"],
+        line_comments: ["//"],
+        block_comments: [LangDelim.raw("{", "}"), LangDelim.raw("(*", "*)")],
+        strings: [LangDelim.quote("'", "'")],
+        keywords: ["and", "array", "as", "asm", "begin", "case", "class", "const", "constructor", "destructor", "div", "do", "downto", "else", "end", "except", "exports", "file", "finalization", "finally", "for", "function", "goto", "if", "implementation", "in", "inherited", "initialization", "inline", "interface", "is", "label", "library", "mod", "nil", "not", "object", "of", "or", "out", "packed", "procedure", "program", "property", "raise", "record", "repeat", "resourcestring", "set", "shl", "shr", "string", "then", "threadvar", "to", "try", "type", "unit", "until", "uses", "var", "while", "with", "xor"],
+        types: ["integer", "cardinal", "byte", "word", "longint", "int64", "real", "single", "double", "boolean", "char", "string", "pointer"],
+        constants: ["true", "false", "nil"],
+        case_insensitive: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "fortran",
+        name: "Fortran",
+        extensions: ["f", "for", "f90", "f95", "f03", "f08"],
+        line_comments: ["!"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["allocatable", "allocate", "assign", "associate", "backspace", "bind", "block", "call", "case", "class", "close", "common", "contains", "continue", "cycle", "data", "deallocate", "default", "do", "else", "elseif", "elsewhere", "end", "enddo", "endif", "entry", "enum", "equivalence", "exit", "extends", "external", "forall", "format", "function", "goto", "if", "implicit", "import", "in", "include", "inout", "intent", "interface", "intrinsic", "module", "namelist", "none", "nullify", "only", "open", "operator", "optional", "out", "parameter", "pointer", "print", "private", "procedure", "program", "protected", "public", "pure", "read", "recursive", "result", "return", "rewind", "save", "select", "sequence", "stop", "submodule", "subroutine", "target", "then", "type", "use", "value", "volatile", "where", "while", "write"],
+        types: ["integer", "real", "double", "precision", "complex", "logical", "character"],
+        constants: [".true.", ".false."],
+        case_insensitive: true,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("fortls", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "assembly",
+        name: "Assembly",
+        extensions: ["asm", "s", "nasm"],
+        line_comments: [";", "#", "//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: ["mov", "movq", "movl", "lea", "add", "sub", "mul", "imul", "div", "idiv", "inc", "dec", "and", "or", "xor", "not", "shl", "shr", "sar", "cmp", "test", "jmp", "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "ja", "jb", "call", "ret", "push", "pop", "nop", "syscall", "int", "section", "segment", "global", "extern", "equ", "db", "dw", "dd", "dq", "resb", "resw", "resd", "resq", "ldr", "str", "bl", "bx", "b"],
+        sigils: "%$",
+        case_insensitive: true,
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "llvm",
+        name: "LLVM IR",
+        extensions: ["ll"],
+        line_comments: [";"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["define", "declare", "global", "constant", "private", "internal", "external", "dso_local", "unnamed_addr", "type", "opaque", "target", "datalayout", "triple", "source_filename", "attributes", "ret", "br", "switch", "indirectbr", "invoke", "resume", "unreachable", "add", "fadd", "sub", "fsub", "mul", "fmul", "udiv", "sdiv", "fdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "alloca", "load", "store", "getelementptr", "inbounds", "trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr", "icmp", "fcmp", "phi", "select", "call", "tail", "musttail", "to", "label", "align", "nounwind", "readonly", "writeonly", "nocapture", "nonnull", "noundef", "nsw", "nuw"],
+        types: ["void", "i1", "i8", "i16", "i32", "i64", "i128", "half", "float", "double", "ptr", "metadata", "token"],
+        constants: ["true", "false", "null", "undef", "poison", "zeroinitializer"],
+        sigils: "%@!",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "wat",
+        name: "WebAssembly Text",
+        extensions: ["wat", "wast"],
+        line_comments: [";;"],
+        block_comments: [LangDelim.raw("(;", ";)")],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["module", "func", "param", "result", "local", "global", "memory", "table", "elem", "data", "import", "export", "start", "type", "mut", "block", "loop", "if", "then", "else", "end", "br", "br_if", "br_table", "return", "call", "call_indirect", "drop", "select", "unreachable", "nop", "offset", "align"],
+        types: ["i32", "i64", "f32", "f64", "v128", "funcref", "externref"],
+        ident_extra: "._/",
+        sigils: "$",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "objective-c",
+        name: "Objective-C",
+        extensions: ["mm", "objc"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("@\"", "\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        sigils: "@",
+        capitalized_types: true,
+        outline: .CFamily,
+        pkg_syntax: "c",
+        formatter: .Some(LangTool.new("clang-format", ["--assume-filename=$${file}"])),
+        language_server: .Some(LangTool.new("clangd", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "v",
+        name: "V",
+        extensions: ["v", "vsh"],
+        filenames: ["v.mod"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.raw("`", "`")],
+        keywords: ["as", "asm", "assert", "atomic", "break", "const", "continue", "defer", "else", "enum", "fn", "for", "go", "goto", "if", "import", "in", "interface", "is", "isreftype", "lock", "match", "module", "mut", "none", "or", "pub", "return", "rlock", "select", "shared", "sizeof", "spawn", "static", "struct", "type", "typeof", "union", "unsafe", "volatile"],
+        types: ["bool", "string", "i8", "i16", "int", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "rune", "byte", "voidptr", "any"],
+        constants: ["true", "false", "none"],
+        outline: .Generic,
+        formatter: .Some(LangTool.new("v", ["fmt"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "crystal",
+        name: "Crystal",
+        extensions: ["cr"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.quote("`", "`")],
+        keywords: ["abstract", "alias", "annotation", "as", "asm", "begin", "break", "case", "class", "def", "do", "else", "elsif", "end", "ensure", "enum", "extend", "for", "fun", "if", "in", "include", "instance_sizeof", "is_a?", "lib", "macro", "module", "next", "of", "out", "pointerof", "private", "protected", "require", "rescue", "return", "select", "self", "sizeof", "struct", "super", "then", "type", "typeof", "uninitialized", "union", "unless", "until", "verbatim", "when", "while", "with", "yield"],
+        types: ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Char", "String", "Symbol", "Array", "Hash", "Nil", "Void"],
+        constants: ["true", "false", "nil"],
+        ident_extra: "?!",
+        sigils: "@$",
+        capitalized_types: true,
+        outline: .Ruby,
+        formatter: .Some(LangTool.new("crystal", ["tool", "format", "-"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "moonbit",
+        name: "MoonBit",
+        extensions: ["mbt", "mbti"],
+        line_comments: ["//"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["fn", "let", "mut", "const", "type", "struct", "enum", "trait", "impl", "pub", "priv", "if", "else", "match", "while", "for", "loop", "in", "break", "continue", "return", "try", "catch", "raise", "test", "as", "is", "with", "derive", "extern", "guard", "defer", "async"],
+        types: ["Unit", "Bool", "Byte", "Char", "Int", "Int64", "UInt", "UInt64", "Float", "Double", "String", "Bytes", "Array", "Option", "Result", "Map", "FixedArray"],
+        constants: ["true", "false", "None", "Some", "Ok", "Err"],
+        capitalized_types: true,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("moonfmt", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "jai",
+        name: "Jai",
+        extensions: ["jai"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["if", "ifx", "then", "else", "case", "for", "while", "break", "continue", "return", "defer", "struct", "union", "enum", "enum_flags", "using", "cast", "xx", "size_of", "type_of", "type_info", "initializer_of", "is_constant", "inline", "no_inline", "push_context", "context", "remove", "interface", "operator"],
+        types: ["bool", "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "int", "float", "float32", "float64", "string", "void", "Any", "Type"],
+        constants: ["true", "false", "null"],
+        sigils: "#$",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "vhdl",
+        name: "VHDL",
+        extensions: ["vhd", "vhdl"],
+        line_comments: ["--"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abs", "access", "after", "alias", "all", "and", "architecture", "array", "assert", "attribute", "begin", "block", "body", "buffer", "bus", "case", "component", "configuration", "constant", "disconnect", "downto", "else", "elsif", "end", "entity", "exit", "file", "for", "function", "generate", "generic", "group", "guarded", "if", "impure", "in", "inertial", "inout", "is", "label", "library", "linkage", "literal", "loop", "map", "mod", "nand", "new", "next", "nor", "not", "null", "of", "on", "open", "or", "others", "out", "package", "port", "postponed", "procedure", "process", "pure", "range", "record", "register", "reject", "rem", "report", "return", "rol", "ror", "select", "severity", "signal", "shared", "sla", "sll", "sra", "srl", "subtype", "then", "to", "transport", "type", "unaffected", "units", "until", "use", "variable", "wait", "when", "while", "with", "xnor", "xor"],
+        types: ["std_logic", "std_logic_vector", "unsigned", "signed", "integer", "natural", "positive", "boolean", "bit", "bit_vector", "real", "time", "string"],
+        case_insensitive: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "asl",
+        name: "ASL",
+        extensions: ["asl", "dsl"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["DefinitionBlock", "Scope", "Device", "Method", "Name", "OperationRegion", "Field", "IndexField", "BankField", "Mutex", "Event", "ThermalZone", "PowerResource", "Processor", "Package", "Buffer", "ResourceTemplate", "If", "Else", "ElseIf", "While", "Switch", "Case", "Default", "Break", "Continue", "Return", "Store", "Local0", "Local1", "Arg0", "Arg1", "External"],
+        constants: ["Zero", "One", "Ones"],
+        case_insensitive: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "cangjie",
+        name: "Cangjie",
+        extensions: ["cj"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["as", "break", "case", "catch", "class", "const", "continue", "do", "else", "enum", "extend", "finally", "for", "foreign", "from", "func", "if", "import", "in", "init", "interface", "is", "let", "macro", "main", "match", "mut", "open", "operator", "override", "package", "private", "prop", "protected", "public", "quote", "redef", "return", "sealed", "spawn", "static", "struct", "super", "synchronized", "this", "throw", "try", "type", "unsafe", "var", "where", "while"],
+        types: ["Bool", "Int8", "Int16", "Int32", "Int64", "IntNative", "UInt8", "UInt16", "UInt32", "UInt64", "UIntNative", "Float16", "Float32", "Float64", "Rune", "String", "Unit", "Nothing", "Any", "Array", "Option"],
+        constants: ["true", "false"],
+        capitalized_types: true,
+        outline: .Classes,
+    })
+}
+
+priv fn lang_builtin_jvm_app(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "scala",
+        name: "Scala",
+        extensions: ["scala", "sc", "sbt"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abstract", "case", "catch", "class", "def", "derives", "do", "else", "end", "enum", "export", "extends", "final", "finally", "for", "forSome", "given", "if", "implicit", "import", "inline", "lazy", "match", "new", "object", "opaque", "open", "override", "package", "private", "protected", "return", "sealed", "super", "then", "this", "throw", "trait", "transparent", "try", "type", "using", "val", "var", "while", "with", "yield"],
+        types: ["Any", "AnyRef", "AnyVal", "Boolean", "Byte", "Char", "Double", "Float", "Int", "Long", "Nothing", "Null", "Short", "String", "Unit", "Option", "Either", "List", "Seq", "Map", "Set"],
+        constants: ["true", "false", "null", "None", "Nil"],
+        capitalized_types: true,
+        outline: .Classes,
+        formatter: .Some(LangTool.new("scalafmt", ["--stdin"])),
+        language_server: .Some(LangTool.new("metals", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "groovy",
+        name: "Groovy",
+        extensions: ["groovy", "gradle", "gvy"],
+        filenames: ["Jenkinsfile"],
+        shebangs: ["groovy"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.multiline("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abstract", "as", "assert", "break", "case", "catch", "class", "const", "continue", "def", "default", "do", "else", "enum", "extends", "final", "finally", "for", "goto", "if", "implements", "import", "in", "instanceof", "interface", "native", "new", "package", "private", "protected", "public", "return", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "trait", "transient", "try", "var", "volatile", "while"],
+        types: ["boolean", "byte", "char", "double", "float", "int", "long", "short", "void", "String", "Object", "List", "Map"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        outline: .Classes,
+    })
+    let _ = t.add(LangSpec {
+        id: "vala",
+        name: "Vala",
+        extensions: ["vala", "vapi"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abstract", "as", "async", "base", "break", "case", "catch", "class", "const", "construct", "continue", "default", "delegate", "delete", "do", "dynamic", "else", "enum", "errordomain", "extern", "finally", "for", "foreach", "get", "if", "in", "inline", "interface", "internal", "is", "lock", "namespace", "new", "out", "override", "owned", "params", "private", "protected", "public", "ref", "requires", "return", "sealed", "set", "signal", "sizeof", "static", "struct", "switch", "this", "throw", "throws", "try", "typeof", "unowned", "using", "var", "virtual", "weak", "while", "with", "yield"],
+        types: ["bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float", "double", "string", "void", "size_t", "ssize_t"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        outline: .Classes,
+    })
+    let _ = t.add(LangSpec {
+        id: "dart",
+        name: "Dart",
+        extensions: ["dart"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.multiline("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abstract", "as", "assert", "async", "await", "base", "break", "case", "catch", "class", "const", "continue", "covariant", "default", "deferred", "do", "else", "enum", "export", "extends", "extension", "external", "factory", "final", "finally", "for", "Function", "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library", "mixin", "new", "on", "operator", "part", "required", "rethrow", "return", "sealed", "set", "show", "static", "super", "switch", "sync", "this", "throw", "try", "typedef", "var", "when", "while", "with", "yield"],
+        types: ["int", "double", "num", "bool", "String", "List", "Set", "Map", "Object", "Future", "Stream", "Iterable", "dynamic", "void", "Never"],
+        constants: ["true", "false", "null"],
+        capitalized_types: true,
+        outline: .Classes,
+        formatter: .Some(LangTool.new("dart", ["format"])),
+        language_server: .Some(LangTool.new("dart", ["language-server", "--protocol=lsp"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "solidity",
+        name: "Solidity",
+        extensions: ["sol"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: ["abstract", "anonymous", "as", "assembly", "break", "calldata", "catch", "constant", "constructor", "continue", "contract", "delete", "do", "else", "emit", "enum", "error", "event", "external", "fallback", "for", "function", "if", "immutable", "import", "indexed", "interface", "internal", "is", "library", "mapping", "memory", "modifier", "new", "override", "payable", "pragma", "private", "public", "pure", "receive", "return", "returns", "revert", "storage", "struct", "try", "type", "unchecked", "using", "view", "virtual", "while"],
+        types: ["address", "bool", "string", "bytes", "bytes32", "uint", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256", "int", "int256"],
+        constants: ["true", "false", "wei", "gwei", "ether", "seconds", "minutes", "hours", "days", "weeks"],
+        capitalized_types: true,
+        outline: .Classes,
+    })
+    let _ = t.add(LangSpec {
+        id: "vb",
+        name: "Visual Basic",
+        extensions: ["vb", "vbs", "bas"],
+        line_comments: ["'", "REM "],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["addhandler", "addressof", "alias", "and", "andalso", "as", "async", "await", "byref", "byval", "call", "case", "catch", "class", "const", "continue", "declare", "default", "delegate", "dim", "do", "each", "else", "elseif", "end", "endif", "enum", "erase", "error", "event", "exit", "finally", "for", "friend", "function", "get", "goto", "handles", "if", "implements", "imports", "in", "inherits", "interface", "is", "isnot", "let", "lib", "loop", "me", "mod", "module", "mustinherit", "mustoverride", "mybase", "myclass", "namespace", "narrowing", "new", "next", "not", "notin", "notinheritable", "notoverridable", "of", "on", "operator", "option", "optional", "or", "orelse", "overloads", "overridable", "overrides", "paramarray", "partial", "private", "property", "protected", "public", "raiseevent", "readonly", "redim", "rem", "removehandler", "resume", "return", "select", "set", "shadows", "shared", "static", "step", "stop", "structure", "sub", "synclock", "then", "throw", "to", "try", "trycast", "typeof", "using", "wend", "when", "while", "widening", "with", "withevents", "writeonly", "xor"],
+        types: ["boolean", "byte", "char", "date", "decimal", "double", "integer", "long", "object", "sbyte", "short", "single", "string", "uinteger", "ulong", "ushort"],
+        constants: ["true", "false", "nothing"],
+        case_insensitive: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "arkts",
+        name: "ArkTS",
+        extensions: ["ets"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.multiline("`", "`")],
+        keywords: lang_ts_keywords(),
+        types: ["any", "boolean", "never", "number", "object", "string", "symbol", "unknown", "void", "bigint", "struct"],
+        constants: ["true", "false", "null", "undefined", "NaN", "Infinity"],
+        sigils: "@",
+        outline: .Script,
+    })
+    let _ = t.add(LangSpec {
+        id: "gdscript",
+        name: "GDScript",
+        extensions: ["gd"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.multiline("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["if", "elif", "else", "for", "while", "match", "when", "break", "continue", "pass", "return", "class", "class_name", "extends", "is", "in", "as", "self", "super", "signal", "func", "static", "const", "enum", "var", "breakpoint", "preload", "await", "yield", "assert", "void", "and", "or", "not"],
+        types: ["bool", "int", "float", "String", "StringName", "Vector2", "Vector3", "Vector4", "Color", "Array", "Dictionary", "Node", "Node2D", "Node3D", "Object", "Variant"],
+        builtins: ["print", "printerr", "push_error", "push_warning", "len", "range", "str", "typeof", "load", "lerp", "clamp", "abs", "min", "max"],
+        constants: ["true", "false", "null", "PI", "TAU", "INF", "NAN"],
+        sigils: "@$",
+        capitalized_types: true,
+        outline: .Python,
+    })
+}
+
+priv fn lang_builtin_functional(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "elixir",
+        name: "Elixir",
+        extensions: ["ex", "exs"],
+        filenames: ["mix.exs"],
+        shebangs: ["elixir"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["after", "and", "catch", "cond", "def", "defdelegate", "defexception", "defguard", "defguardp", "defimpl", "defmacro", "defmacrop", "defmodule", "defoverridable", "defp", "defprotocol", "defstruct", "do", "else", "end", "fn", "for", "if", "import", "in", "not", "or", "quote", "raise", "receive", "require", "rescue", "try", "unless", "unquote", "use", "when", "with", "case", "alias"],
+        constants: ["true", "false", "nil"],
+        ident_extra: "?!",
+        sigils: "@",
+        capitalized_types: true,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("mix", ["format", "-"])),
+        language_server: .Some(LangTool.new("elixir-ls", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "erlang",
+        name: "Erlang",
+        extensions: ["erl", "hrl"],
+        filenames: ["rebar.config"],
+        shebangs: ["escript"],
+        line_comments: ["%"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "orelse", "receive", "rem", "try", "when", "xor", "maybe", "else", "module", "export", "import", "record", "define", "include", "spec", "type", "behaviour"],
+        constants: ["true", "false", "ok", "error", "undefined"],
+        outline: .Generic,
+        language_server: .Some(LangTool.new("erlang_ls", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "gleam",
+        name: "Gleam",
+        extensions: ["gleam"],
+        line_comments: ["//"],
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["as", "assert", "case", "const", "echo", "fn", "if", "import", "let", "opaque", "panic", "pub", "todo", "type", "use"],
+        types: ["Int", "Float", "String", "Bool", "BitArray", "List", "Result", "Option", "Nil"],
+        constants: ["True", "False", "Ok", "Error", "Nil"],
+        capitalized_types: true,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("gleam", ["format", "--stdin"])),
+        language_server: .Some(LangTool.new("gleam", ["lsp"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "elm",
+        name: "Elm",
+        extensions: ["elm"],
+        line_comments: ["--"],
+        block_comments: [LangDelim.raw("{-", "-}")],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["alias", "as", "case", "else", "exposing", "if", "import", "in", "infix", "let", "module", "of", "port", "then", "type", "where"],
+        types: ["Int", "Float", "Bool", "Char", "String", "List", "Maybe", "Result", "Cmd", "Sub", "Html"],
+        constants: ["True", "False", "Just", "Nothing", "Ok", "Err"],
+        capitalized_types: true,
+        call_is_function: false,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("elm-format", ["--stdin"])),
+        language_server: .Some(LangTool.new("elm-language-server", ["--stdio"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "haskell",
+        name: "Haskell",
+        extensions: ["hs", "lhs"],
+        line_comments: ["--"],
+        block_comments: [LangDelim.raw("{-", "-}")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["as", "case", "class", "data", "default", "deriving", "do", "else", "forall", "foreign", "hiding", "if", "import", "in", "infix", "infixl", "infixr", "instance", "let", "mdo", "module", "newtype", "of", "proc", "qualified", "rec", "then", "type", "where"],
+        types: ["Int", "Integer", "Float", "Double", "Bool", "Char", "String", "IO", "Maybe", "Either", "Ordering", "Show", "Eq", "Ord", "Functor", "Applicative", "Monad"],
+        constants: ["True", "False", "Nothing", "Just", "Left", "Right", "EQ", "LT", "GT"],
+        ident_extra: "'",
+        capitalized_types: true,
+        call_is_function: false,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("ormolu", [])),
+        language_server: .Some(LangTool.new("haskell-language-server-wrapper", ["--lsp"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "ocaml",
+        name: "OCaml",
+        extensions: ["ml", "mli"],
+        block_comments: [LangDelim.raw("(*", "*)")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["and", "as", "assert", "asr", "begin", "class", "constraint", "do", "done", "downto", "else", "end", "exception", "external", "for", "fun", "function", "functor", "if", "in", "include", "inherit", "initializer", "land", "lazy", "let", "lor", "lsl", "lsr", "lxor", "match", "method", "mod", "module", "mutable", "new", "nonrec", "object", "of", "open", "or", "private", "rec", "sig", "struct", "then", "to", "try", "type", "val", "virtual", "when", "while", "with"],
+        types: ["int", "float", "bool", "char", "string", "bytes", "unit", "list", "array", "option", "result", "ref"],
+        constants: ["true", "false", "None", "Some", "Ok", "Error"],
+        ident_extra: "'",
+        call_is_function: false,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("ocamlformat", ["-"])),
+        language_server: .Some(LangTool.new("ocamllsp", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "fsharp",
+        name: "F#",
+        extensions: ["fs", "fsi", "fsx"],
+        line_comments: ["//"],
+        block_comments: [LangDelim.raw("(*", "*)")],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("@\"", "\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["abstract", "and", "as", "assert", "base", "begin", "class", "default", "delegate", "do", "done", "downcast", "downto", "elif", "else", "end", "exception", "extern", "finally", "fixed", "for", "fun", "function", "global", "if", "in", "inherit", "inline", "interface", "internal", "lazy", "let", "match", "member", "module", "mutable", "namespace", "new", "not", "null", "of", "open", "or", "override", "private", "public", "rec", "return", "select", "static", "struct", "then", "to", "try", "type", "upcast", "use", "val", "void", "when", "while", "with", "yield"],
+        types: ["int", "int64", "float", "decimal", "bool", "char", "string", "unit", "list", "seq", "array", "option", "Result", "obj"],
+        constants: ["true", "false", "null", "None", "Some", "Ok", "Error"],
+        ident_extra: "'",
+        call_is_function: false,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("fsautocomplete", ["--adaptive-lsp-server-enabled"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "clojure",
+        name: "Clojure",
+        extensions: ["clj", "cljs", "cljc", "edn"],
+        line_comments: [";"],
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["def", "defn", "defn-", "defmacro", "defmulti", "defmethod", "defprotocol", "defrecord", "deftype", "defonce", "ns", "require", "import", "use", "refer", "fn", "let", "loop", "recur", "if", "if-let", "when", "when-let", "cond", "case", "do", "doseq", "dotimes", "for", "try", "catch", "finally", "throw", "quote", "var", "set!", "new", "and", "or", "not", "in-ns"],
+        builtins: ["map", "filter", "reduce", "assoc", "dissoc", "get", "conj", "cons", "first", "rest", "next", "count", "str", "println", "prn", "apply", "comp", "partial", "atom", "swap!", "reset!", "deref"],
+        constants: ["true", "false", "nil"],
+        ident_extra: "-?!*+/",
+        call_is_function: false,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("clojure-lsp", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "scheme",
+        name: "Scheme",
+        extensions: ["scm", "ss", "rkt"],
+        shebangs: ["guile", "racket"],
+        line_comments: [";"],
+        block_comments: [LangDelim.raw("#|", "|#")],
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["define", "define-syntax", "syntax-rules", "lambda", "let", "let*", "letrec", "if", "cond", "case", "else", "begin", "do", "and", "or", "not", "set!", "quote", "quasiquote", "unquote", "delay", "force", "import", "export", "library", "module", "require", "provide", "struct", "match", "when", "unless"],
+        builtins: ["car", "cdr", "cons", "list", "append", "map", "filter", "apply", "display", "newline", "write", "read", "length", "null?", "pair?", "eq?", "equal?"],
+        constants: ["#t", "#f", "#true", "#false"],
+        ident_extra: "-?!*+/<>=",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "common-lisp",
+        name: "Common Lisp",
+        extensions: ["lisp", "lsp", "cl", "asd"],
+        shebangs: ["sbcl"],
+        line_comments: [";"],
+        block_comments: [LangDelim.raw("#|", "|#")],
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["defun", "defmacro", "defvar", "defparameter", "defconstant", "defstruct", "defclass", "defgeneric", "defmethod", "defpackage", "in-package", "lambda", "let", "let*", "flet", "labels", "if", "when", "unless", "cond", "case", "ecase", "typecase", "progn", "prog1", "block", "return", "return-from", "loop", "do", "dolist", "dotimes", "setq", "setf", "and", "or", "not", "quote", "function", "values", "multiple-value-bind", "handler-case", "unwind-protect", "declare"],
+        builtins: ["car", "cdr", "cons", "list", "append", "mapcar", "reduce", "format", "print", "princ", "length", "funcall", "apply", "make-instance", "slot-value"],
+        constants: ["t", "nil"],
+        case_insensitive: true,
+        ident_extra: "-*+?!/",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "prolog",
+        name: "Prolog",
+        extensions: ["pl", "pro", "prolog"],
+        line_comments: ["%"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: ["module", "use_module", "dynamic", "discontiguous", "multifile", "meta_predicate", "op", "initialization", "is", "mod", "rem", "not", "fail", "true", "false", "repeat", "cut", "assert", "asserta", "assertz", "retract", "findall", "bagof", "setof", "forall"],
+        builtins: ["write", "writeln", "nl", "read", "format", "member", "append", "length", "reverse", "sort", "atom", "number", "integer", "float", "compound", "var", "nonvar", "ground", "functor", "arg", "halt"],
+        constants: ["true", "false", "fail"],
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "lean",
+        name: "Lean",
+        extensions: ["lean"],
+        line_comments: ["--"],
+        block_comments: [LangDelim.raw("/-", "-/")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["axiom", "by", "class", "def", "deriving", "do", "else", "end", "example", "extends", "for", "fun", "have", "if", "import", "in", "inductive", "instance", "let", "macro", "match", "mutual", "namespace", "noncomputable", "open", "partial", "private", "protected", "return", "section", "set_option", "show", "structure", "syntax", "then", "theorem", "universe", "variable", "where", "with"],
+        types: ["Nat", "Int", "Float", "Bool", "Char", "String", "Unit", "Prop", "Type", "Sort", "List", "Array", "Option", "IO"],
+        constants: ["true", "false", "none", "some"],
+        capitalized_types: true,
+        call_is_function: false,
+        outline: .Generic,
+        language_server: .Some(LangTool.new("lake", ["serve"])),
+    })
+}
+
+priv fn lang_builtin_sci_shell(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "julia",
+        name: "Julia",
+        extensions: ["jl"],
+        shebangs: ["julia"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("#=", "=#")],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.quote("`", "`")],
+        keywords: ["abstract", "baremodule", "begin", "break", "catch", "const", "continue", "do", "else", "elseif", "end", "export", "finally", "for", "function", "global", "if", "import", "in", "isa", "let", "local", "macro", "module", "mutable", "outer", "primitive", "quote", "return", "struct", "try", "type", "using", "where", "while"],
+        types: ["Int", "Int8", "Int16", "Int32", "Int64", "UInt", "Float32", "Float64", "Bool", "Char", "String", "Symbol", "Vector", "Matrix", "Array", "Dict", "Set", "Tuple", "Any", "Nothing", "Missing"],
+        builtins: ["println", "print", "show", "length", "size", "push!", "pop!", "map", "filter", "reduce", "typeof", "eltype", "collect", "zeros", "ones"],
+        constants: ["true", "false", "nothing", "missing", "Inf", "NaN", "im"],
+        ident_extra: "!",
+        sigils: "@$",
+        capitalized_types: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "r",
+        name: "R",
+        extensions: ["r", "rmd"],
+        filenames: ["Rprofile", ".Rprofile"],
+        shebangs: ["Rscript"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'"), LangDelim.quote("`", "`")],
+        keywords: ["if", "else", "repeat", "while", "function", "for", "in", "next", "break", "return", "library", "require", "source"],
+        builtins: ["c", "list", "data.frame", "matrix", "vector", "factor", "length", "nrow", "ncol", "names", "print", "cat", "paste", "paste0", "sprintf", "mean", "sum", "min", "max", "seq", "rep", "apply", "lapply", "sapply", "summary", "str", "stop", "warning", "message"],
+        constants: ["TRUE", "FALSE", "NULL", "NA", "NaN", "Inf", "T", "F"],
+        ident_extra: ".",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "matlab",
+        name: "MATLAB",
+        extensions: ["m", "mlx"],
+        line_comments: ["%"],
+        block_comments: [LangDelim.raw("%{", "%}")],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["arguments", "break", "case", "catch", "classdef", "continue", "else", "elseif", "end", "enumeration", "events", "for", "function", "global", "if", "methods", "otherwise", "parfor", "persistent", "properties", "return", "spmd", "switch", "try", "while"],
+        builtins: ["disp", "fprintf", "sprintf", "zeros", "ones", "eye", "linspace", "size", "length", "numel", "reshape", "plot", "figure", "xlabel", "ylabel", "title", "legend", "sum", "mean", "min", "max", "abs", "sqrt", "sin", "cos", "exp", "log", "error", "warning"],
+        constants: ["true", "false", "pi", "inf", "Inf", "nan", "NaN", "eps", "ans"],
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "awk",
+        name: "Awk",
+        extensions: ["awk", "gawk", "mawk"],
+        shebangs: ["awk", "gawk", "mawk", "nawk"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["BEGIN", "END", "BEGINFILE", "ENDFILE", "if", "else", "while", "do", "for", "in", "break", "continue", "delete", "exit", "next", "nextfile", "return", "function", "func", "print", "printf", "getline", "switch", "case", "default"],
+        builtins: ["length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "tolower", "toupper", "int", "sin", "cos", "sqrt", "log", "exp", "rand", "srand", "system", "close"],
+        constants: ["FS", "OFS", "RS", "ORS", "NR", "FNR", "NF", "FILENAME", "ARGC", "ARGV", "ENVIRON", "SUBSEP"],
+        sigils: "$",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "fish",
+        name: "Fish",
+        extensions: ["fish"],
+        shebangs: ["fish"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("'", "'")],
+        keywords: ["if", "else", "switch", "case", "for", "in", "while", "begin", "end", "function", "return", "break", "continue", "and", "or", "not", "set", "status", "source", "builtin", "command", "exec", "eval", "time"],
+        builtins: ["echo", "printf", "read", "cd", "pwd", "test", "string", "math", "path", "count", "contains", "argparse", "complete", "alias", "abbr", "export", "exit", "type", "functions"],
+        constants: ["true", "false"],
+        sigils: "$",
+        call_is_function: false,
+        outline: .Shell,
+        formatter: .Some(LangTool.new("fish_indent", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "powershell",
+        name: "PowerShell",
+        extensions: ["ps1", "psm1", "psd1"],
+        shebangs: ["pwsh", "powershell"],
+        line_comments: ["#"],
+        block_comments: [LangDelim.raw("<#", "#>")],
+        strings: [LangDelim.multiline("@\"", "\"@"), LangDelim.raw("@'", "'@"), LangDelim.multiline("\"", "\""), LangDelim.raw("'", "'")],
+        keywords: ["begin", "break", "catch", "class", "clean", "continue", "data", "define", "do", "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "hidden", "if", "in", "inlinescript", "parallel", "param", "process", "return", "sequence", "static", "switch", "throw", "trap", "try", "until", "using", "var", "while", "workflow"],
+        constants: ["true", "false", "null"],
+        case_insensitive: true,
+        ident_extra: "-",
+        sigils: "$",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "batch",
+        name: "Batch",
+        extensions: ["bat", "cmd"],
+        line_comments: ["REM ", "rem ", "::"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["echo", "off", "on", "set", "setlocal", "endlocal", "if", "else", "not", "exist", "defined", "errorlevel", "for", "in", "do", "goto", "call", "exit", "shift", "pause", "title", "cd", "chdir", "dir", "copy", "xcopy", "move", "del", "erase", "md", "mkdir", "rd", "rmdir", "type", "start", "pushd", "popd", "cls", "choice", "equ", "neq", "lss", "leq", "gtr", "geq"],
+        case_insensitive: true,
+        sigils: "%",
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "nushell",
+        name: "Nushell",
+        extensions: ["nu"],
+        shebangs: ["nu"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("'", "'"), LangDelim.raw("`", "`")],
+        keywords: ["def", "let", "mut", "const", "if", "else", "match", "for", "in", "while", "loop", "break", "continue", "return", "try", "catch", "use", "export", "module", "extern", "alias", "hide", "overlay", "source", "where", "do", "and", "or", "not", "xor"],
+        types: ["any", "binary", "bool", "cell-path", "closure", "datetime", "duration", "error", "filesize", "float", "glob", "int", "list", "nothing", "number", "path", "range", "record", "string", "table"],
+        builtins: ["echo", "print", "open", "save", "ls", "cd", "get", "select", "reject", "insert", "update", "upsert", "each", "reduce", "par-each", "filter", "sort-by", "group-by", "length", "str", "math", "into", "from", "to"],
+        constants: ["true", "false", "null"],
+        ident_extra: "-",
+        sigils: "$",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "jq",
+        name: "jq",
+        extensions: ["jq"],
+        shebangs: ["jq"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["def", "as", "if", "then", "elif", "else", "end", "and", "or", "not", "try", "catch", "reduce", "foreach", "import", "include", "module", "label", "break", "empty"],
+        builtins: ["length", "keys", "values", "has", "in", "map", "map_values", "select", "add", "any", "all", "flatten", "range", "floor", "ceil", "round", "sqrt", "tonumber", "tostring", "type", "sort", "sort_by", "group_by", "unique", "unique_by", "reverse", "contains", "inside", "startswith", "endswith", "split", "join", "ltrimstr", "rtrimstr", "ascii_downcase", "ascii_upcase", "to_entries", "from_entries", "with_entries", "paths", "leaf_paths", "recurse", "del", "error"],
+        constants: ["true", "false", "null"],
+        sigils: "$",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "tcl",
+        name: "Tcl",
+        extensions: ["tcl", "tk"],
+        shebangs: ["tclsh", "wish"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"", "\"")],
+        keywords: ["proc", "set", "unset", "global", "upvar", "uplevel", "variable", "namespace", "if", "elseif", "else", "switch", "for", "foreach", "while", "break", "continue", "return", "catch", "try", "finally", "throw", "error", "expr", "eval", "source", "package", "require", "provide", "apply", "oo::class", "method"],
+        builtins: ["puts", "gets", "open", "close", "read", "eof", "flush", "list", "lindex", "llength", "lappend", "lrange", "lsearch", "lsort", "dict", "array", "string", "regexp", "regsub", "format", "scan", "split", "join", "info", "file", "exec", "clock", "after", "vwait"],
+        sigils: "$",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "vim",
+        name: "Vim Script",
+        extensions: ["vim", "vimrc"],
+        filenames: [".vimrc", "_vimrc", "gvimrc"],
+        line_comments: ["\""],
+        strings: [LangDelim.quote("'", "'")],
+        keywords: ["let", "unlet", "const", "set", "setlocal", "if", "elseif", "else", "endif", "for", "in", "endfor", "while", "endwhile", "break", "continue", "function", "endfunction", "return", "try", "catch", "finally", "endtry", "throw", "call", "execute", "normal", "autocmd", "augroup", "command", "map", "nmap", "vmap", "imap", "nnoremap", "vnoremap", "inoremap", "cnoremap", "highlight", "syntax", "source", "runtime", "finish", "echo", "echom", "echomsg", "silent", "plug", "packadd"],
+        constants: ["v:true", "v:false", "v:null", "v:none"],
+        outline: .Generic,
+    })
+}
+
+priv fn lang_builtin_shaders_web(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "glsl",
+        name: "GLSL",
+        extensions: ["glsl", "vert", "frag", "geom", "comp", "tesc", "tese"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["attribute", "const", "uniform", "varying", "buffer", "shared", "coherent", "volatile", "restrict", "readonly", "writeonly", "layout", "centroid", "flat", "smooth", "noperspective", "patch", "sample", "invariant", "precise", "break", "continue", "do", "for", "while", "switch", "case", "default", "if", "else", "subroutine", "in", "out", "inout", "discard", "return", "struct", "precision", "highp", "mediump", "lowp"],
+        types: ["void", "bool", "int", "uint", "float", "double", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4", "sampler2D", "sampler3D", "samplerCube", "image2D"],
+        builtins: ["sin", "cos", "tan", "pow", "exp", "log", "sqrt", "abs", "sign", "floor", "ceil", "fract", "mod", "min", "max", "clamp", "mix", "step", "smoothstep", "length", "distance", "dot", "cross", "normalize", "reflect", "refract", "texture", "texelFetch"],
+        constants: ["true", "false"],
+        outline: .CFamily,
+    })
+    let _ = t.add(LangSpec {
+        id: "hlsl",
+        name: "HLSL",
+        extensions: ["hlsl", "hlsli", "fx"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["break", "case", "cbuffer", "const", "continue", "default", "discard", "do", "else", "extern", "for", "groupshared", "if", "in", "inline", "inout", "namespace", "nointerpolation", "out", "precise", "register", "return", "row_major", "column_major", "static", "struct", "switch", "tbuffer", "technique", "typedef", "uniform", "unroll", "branch", "flatten", "loop", "volatile", "while"],
+        types: ["void", "bool", "int", "uint", "dword", "half", "float", "double", "float2", "float3", "float4", "int2", "int3", "int4", "uint2", "uint3", "uint4", "float2x2", "float3x3", "float4x4", "matrix", "vector", "Texture2D", "Texture3D", "TextureCube", "RWTexture2D", "SamplerState", "StructuredBuffer", "RWStructuredBuffer"],
+        builtins: ["saturate", "lerp", "clamp", "dot", "cross", "normalize", "length", "distance", "reflect", "refract", "mul", "ddx", "ddy", "step", "smoothstep", "frac", "sin", "cos", "pow", "sqrt", "abs", "min", "max"],
+        constants: ["true", "false"],
+        outline: .CFamily,
+    })
+    let _ = t.add(LangSpec {
+        id: "wgsl",
+        name: "WGSL",
+        extensions: ["wgsl"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        keywords: ["alias", "break", "case", "const", "const_assert", "continue", "continuing", "default", "diagnostic", "discard", "else", "enable", "fn", "for", "if", "let", "loop", "override", "requires", "return", "struct", "switch", "var", "while", "uniform", "storage", "workgroup", "private", "function", "read", "write", "read_write"],
+        types: ["bool", "i32", "u32", "f16", "f32", "vec2", "vec3", "vec4", "vec2f", "vec3f", "vec4f", "vec2u", "vec3u", "vec4u", "vec2i", "vec3i", "vec4i", "mat2x2", "mat3x3", "mat4x4", "mat4x4f", "array", "ptr", "atomic", "sampler", "texture_2d", "texture_3d", "texture_cube", "texture_storage_2d"],
+        builtins: ["abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cross", "distance", "dot", "exp", "floor", "fma", "fract", "length", "log", "max", "min", "mix", "normalize", "pow", "reflect", "round", "saturate", "select", "sign", "sin", "smoothstep", "sqrt", "step", "tan", "textureLoad", "textureSample", "textureStore", "workgroupBarrier"],
+        constants: ["true", "false"],
+        sigils: "@",
+        outline: .Generic,
+        language_server: .Some(LangTool.new("wgsl-analyzer", [])),
+    })
+    let html_comments: Vec<LangDelim> = [LangDelim.raw("<!--", "-->")]
+    let html_strings: Vec<LangDelim> = [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")]
+    let _ = t.add(LangSpec {
+        id: "vue",
+        name: "Vue",
+        extensions: ["vue"],
+        block_comments: html_comments.clone(),
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vue-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "svelte",
+        name: "Svelte",
+        extensions: ["svelte"],
+        block_comments: html_comments.clone(),
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("svelteserver"),
+    })
+    let _ = t.add(LangSpec {
+        id: "astro",
+        name: "Astro",
+        extensions: ["astro"],
+        block_comments: html_comments.clone(),
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("astro-ls"),
+    })
+    let _ = t.add(LangSpec {
+        id: "angular",
+        name: "Angular HTML",
+        extensions: ["ng.html"],
+        block_comments: html_comments.clone(),
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+        formatter: lang_prettier(),
+    })
+    let _ = t.add(LangSpec {
+        id: "liquid",
+        name: "Liquid",
+        extensions: ["liquid"],
+        block_comments: html_comments.clone(),
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "jinja",
+        name: "Jinja",
+        extensions: ["jinja", "jinja2", "j2"],
+        block_comments: [LangDelim.raw("{#", "#}"), LangDelim.raw("<!--", "-->")],
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "handlebars",
+        name: "Handlebars",
+        extensions: ["hbs", "handlebars"],
+        block_comments: [LangDelim.raw("{{!--", "--}}"), LangDelim.raw("<!--", "-->")],
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "nunjucks",
+        name: "Nunjucks",
+        extensions: ["njk"],
+        block_comments: [LangDelim.raw("{#", "#}"), LangDelim.raw("<!--", "-->")],
+        strings: html_strings.clone(),
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "wxml",
+        name: "WXML",
+        extensions: ["wxml"],
+        block_comments: html_comments,
+        strings: html_strings,
+        call_is_function: false,
+        mode: .Markup,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "sass",
+        name: "Sass",
+        extensions: ["sass"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSS_AT_WORDS),
+        constants: lang_words(CSS_VALUE_WORDS),
+        ident_extra: "-",
+        sigils: "$",
+        mode: .Css,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-css-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "less",
+        name: "Less",
+        extensions: ["less"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSS_AT_WORDS),
+        constants: lang_words(CSS_VALUE_WORDS),
+        ident_extra: "-",
+        sigils: "@",
+        mode: .Css,
+        outline: .Plain,
+        formatter: lang_prettier(),
+        language_server: lang_stdio_server("vscode-css-language-server"),
+    })
+    let _ = t.add(LangSpec {
+        id: "wxss",
+        name: "WXSS",
+        extensions: ["wxss"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: lang_words(CSS_AT_WORDS),
+        constants: lang_words(CSS_VALUE_WORDS),
+        ident_extra: "-",
+        mode: .Css,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "wxs",
+        name: "WXS",
+        extensions: ["wxs"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: lang_words(JS_KEYWORDS),
+        constants: ["true", "false", "null", "undefined", "NaN", "Infinity"],
+        outline: .Script,
+    })
+    let _ = t.add(LangSpec {
+        id: "mdx",
+        name: "MDX",
+        extensions: ["mdx"],
+        block_comments: [LangDelim.raw("{/*", "*/}"), LangDelim.raw("<!--", "-->")],
+        call_is_function: false,
+        mode: .Markdown,
+        outline: .Markdown,
+        formatter: lang_prettier(),
+    })
+}
+
+priv fn lang_builtin_config_docs(mut t: LangTable) {
+    let _ = t.add(LangSpec {
+        id: "kdl",
+        name: "KDL",
+        extensions: ["kdl"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("r#\"", "\"#"), LangDelim.quote("\"", "\"")],
+        constants: ["true", "false", "null", "#true", "#false", "#null", "#inf", "#-inf", "#nan"],
+        ident_extra: "-",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "cue",
+        name: "CUE",
+        extensions: ["cue"],
+        line_comments: ["//"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["package", "import", "if", "for", "in", "let", "and", "or", "div", "mod", "quo", "rem"],
+        types: ["bool", "int", "float", "string", "bytes", "number", "uint", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32", "float64"],
+        constants: ["true", "false", "null", "_"],
+        sigils: "#",
+        outline: .Generic,
+        formatter: .Some(LangTool.new("cue", ["fmt", "-"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "justfile",
+        name: "Justfile",
+        extensions: ["just"],
+        filenames: ["justfile", "Justfile", ".justfile"],
+        shebangs: ["just"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.raw("'''", "'''"), LangDelim.quote("\"", "\""), LangDelim.raw("'", "'"), LangDelim.raw("`", "`")],
+        keywords: ["alias", "export", "import", "mod", "set", "if", "else", "true", "false"],
+        ident_extra: "-",
+        sigils: "$",
+        call_is_function: false,
+        mode: .Make,
+        outline: .Make,
+    })
+    let _ = t.add(LangSpec {
+        id: "meson",
+        name: "Meson",
+        filenames: ["meson.build", "meson_options.txt", "meson.options"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("'''", "'''"), LangDelim.quote("'", "'")],
+        keywords: ["if", "elif", "else", "endif", "foreach", "endforeach", "in", "and", "or", "not", "break", "continue"],
+        builtins: ["project", "executable", "library", "static_library", "shared_library", "dependency", "subdir", "include_directories", "declare_dependency", "test", "benchmark", "install_headers", "install_data", "configure_file", "custom_target", "files", "find_program", "get_option", "message", "warning", "error", "option", "summary"],
+        constants: ["true", "false", "meson", "host_machine", "build_machine", "target_machine"],
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "nginx",
+        name: "Nginx",
+        extensions: ["nginx"],
+        filenames: ["nginx.conf"],
+        line_comments: ["#"],
+        strings: lang_c_strings(),
+        keywords: ["http", "server", "location", "upstream", "events", "stream", "mail", "map", "geo", "types", "include", "listen", "server_name", "root", "index", "try_files", "proxy_pass", "proxy_set_header", "fastcgi_pass", "return", "rewrite", "if", "set", "error_page", "access_log", "error_log", "worker_processes", "worker_connections", "gzip", "ssl_certificate", "ssl_certificate_key", "add_header", "allow", "deny"],
+        constants: ["on", "off"],
+        sigils: "$",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "apache",
+        name: "Apache Config",
+        extensions: ["htaccess"],
+        filenames: [".htaccess", "httpd.conf", "apache2.conf"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["VirtualHost", "Directory", "Files", "FilesMatch", "Location", "IfModule", "ServerName", "ServerAlias", "DocumentRoot", "Options", "AllowOverride", "Require", "RewriteEngine", "RewriteRule", "RewriteCond", "ProxyPass", "ProxyPassReverse", "Header", "ErrorLog", "CustomLog", "LoadModule", "Listen", "Include", "SSLEngine"],
+        constants: ["On", "Off", "All", "None", "Granted", "Denied"],
+        case_insensitive: true,
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "caddy",
+        name: "Caddyfile",
+        extensions: ["caddy"],
+        filenames: ["Caddyfile"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("`", "`")],
+        keywords: ["handle", "handle_path", "route", "reverse_proxy", "file_server", "root", "encode", "header", "redir", "rewrite", "respond", "tls", "log", "import", "php_fastcgi", "try_files", "basic_auth", "templates", "uri", "vars", "bind", "auto_https", "email", "servers"],
+        sigils: "@",
+        call_is_function: false,
+        outline: .Generic,
+        formatter: .Some(LangTool.new("caddy", ["fmt", "-"])),
+    })
+    let _ = t.add(LangSpec {
+        id: "asciidoc",
+        name: "AsciiDoc",
+        extensions: ["adoc", "asciidoc", "asc"],
+        line_comments: ["//"],
+        block_comments: [LangDelim.raw("////", "////")],
+        call_is_function: false,
+        mode: .Markdown,
+        outline: .Markdown,
+    })
+    let _ = t.add(LangSpec {
+        id: "restructuredtext",
+        name: "reStructuredText",
+        extensions: ["rst"],
+        line_comments: [".. "],
+        call_is_function: false,
+        mode: .Markdown,
+        outline: .Markdown,
+    })
+    let _ = t.add(LangSpec {
+        id: "typst",
+        name: "Typst",
+        extensions: ["typ"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("`", "`")],
+        keywords: ["let", "set", "show", "import", "include", "if", "else", "for", "in", "while", "break", "continue", "return", "and", "or", "not", "as", "context"],
+        constants: ["true", "false", "none", "auto"],
+        sigils: "#@",
+        outline: .Generic,
+        language_server: .Some(LangTool.new("tinymist", [])),
+    })
+    let _ = t.add(LangSpec {
+        id: "mermaid",
+        name: "Mermaid",
+        extensions: ["mmd", "mermaid"],
+        line_comments: ["%%"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["graph", "flowchart", "sequenceDiagram", "classDiagram", "stateDiagram", "stateDiagram-v2", "erDiagram", "gantt", "pie", "gitGraph", "mindmap", "timeline", "quadrantChart", "sankey-beta", "block-beta", "subgraph", "end", "participant", "actor", "activate", "deactivate", "Note", "loop", "alt", "else", "opt", "par", "and", "rect", "class", "style", "classDef", "linkStyle", "click", "direction", "TD", "TB", "BT", "RL", "LR"],
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "http",
+        name: "HTTP",
+        extensions: ["http", "rest"],
+        line_comments: ["#", "//"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "HTTP"],
+        sigils: "@",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "prisma",
+        name: "Prisma",
+        extensions: ["prisma"],
+        line_comments: ["//"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["datasource", "generator", "model", "enum", "type", "view"],
+        types: ["String", "Boolean", "Int", "BigInt", "Float", "Decimal", "DateTime", "Json", "Bytes", "Unsupported"],
+        builtins: ["autoincrement", "cuid", "uuid", "now", "env", "dbgenerated"],
+        constants: ["true", "false", "null"],
+        sigils: "@",
+        capitalized_types: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "thrift",
+        name: "Thrift",
+        extensions: ["thrift"],
+        line_comments: ["//", "#"],
+        block_comments: lang_slash_comments(),
+        strings: lang_c_strings(),
+        keywords: ["include", "cpp_include", "namespace", "const", "typedef", "enum", "senum", "struct", "union", "exception", "service", "extends", "throws", "oneway", "required", "optional", "async"],
+        types: ["void", "bool", "byte", "i8", "i16", "i32", "i64", "double", "string", "binary", "list", "set", "map"],
+        constants: ["true", "false"],
+        capitalized_types: true,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "antlr",
+        name: "ANTLR",
+        extensions: ["g4"],
+        line_comments: ["//"],
+        block_comments: lang_slash_comments(),
+        strings: [LangDelim.quote("'", "'")],
+        keywords: ["grammar", "lexer", "parser", "options", "tokens", "channels", "import", "fragment", "returns", "locals", "throws", "catch", "finally", "mode", "pushMode", "popMode", "skip", "more", "type", "channel", "EOF"],
+        sigils: "@",
+        call_is_function: false,
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "sparql",
+        name: "SPARQL",
+        extensions: ["rq", "sparql"],
+        line_comments: ["#"],
+        strings: [LangDelim.multiline("\"\"\"", "\"\"\""), LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        keywords: ["base", "prefix", "select", "distinct", "reduced", "construct", "describe", "ask", "from", "named", "where", "order", "by", "asc", "desc", "limit", "offset", "values", "optional", "graph", "service", "silent", "bind", "as", "undef", "minus", "union", "filter", "exists", "not", "in", "group", "having", "insert", "delete", "data", "load", "clear", "drop", "create", "add", "move", "copy", "with", "using"],
+        constants: ["true", "false", "a"],
+        case_insensitive: true,
+        sigils: "?$",
+        outline: .Generic,
+    })
+    let _ = t.add(LangSpec {
+        id: "properties",
+        name: "Properties",
+        extensions: ["properties"],
+        line_comments: ["#", "!"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.quote("'", "'")],
+        constants: ["true", "false"],
+        call_is_function: false,
+        mode: .Ini,
+        outline: .Sections,
+    })
+    let _ = t.add(LangSpec {
+        id: "dotenv",
+        name: "Dotenv",
+        extensions: ["env"],
+        filenames: [".env", ".env.local", ".env.example", ".env.development", ".env.production", ".env.test"],
+        line_comments: ["#"],
+        strings: [LangDelim.quote("\"", "\""), LangDelim.raw("'", "'")],
+        constants: ["true", "false"],
+        call_is_function: false,
+        mode: .Ini,
+        outline: .Sections,
+    })
+    let _ = t.add(LangSpec {
+        id: "gitattributes",
+        name: "Git Attributes",
+        filenames: [".gitattributes", "gitattributes"],
+        line_comments: ["#"],
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "codeowners",
+        name: "CODEOWNERS",
+        filenames: ["CODEOWNERS"],
+        line_comments: ["#"],
+        sigils: "@",
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "log",
+        name: "Log",
+        extensions: ["log"],
+        strings: [LangDelim.quote("\"", "\"")],
+        keywords: ["ERROR", "FATAL", "CRITICAL", "PANIC", "WARN", "WARNING"],
+        constants: ["INFO", "DEBUG", "TRACE", "OK"],
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "csv",
+        name: "CSV",
+        extensions: ["csv"],
+        strings: [LangDelim.quote("\"", "\"")],
+        call_is_function: false,
+        outline: .Plain,
+    })
+    let _ = t.add(LangSpec {
+        id: "tsv",
+        name: "TSV",
+        extensions: ["tsv"],
+        strings: [LangDelim.quote("\"", "\"")],
+        call_is_function: false,
+        outline: .Plain,
+    })
+}
+
+// ---- paste auto-detection --------------------------------------------------------------------
+
+/// Heuristic language detection for content pasted into an untitled plain-text buffer.
+/// Returns `LangId.plain()` when no strong language signal is found.
+pub fn lang_detect_from_paste(table: LangTable, text: str) -> LangId {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return LangId.plain() }
+
+    // Inspect up to the first 4 KiB / 40 lines so large pastes stay instant.
+    let cap: u64 = if trimmed.len() > 4096 { trimmed.floor_char_boundary(4096) } else { trimmed.len() }
+    let sample = trimmed[..cap]
+    let lines = sample.lines()
+    if lines.is_empty() { return LangId.plain() }
+    let first = lines[0].trim()
+
+    // 1. Shebang (`#!/bin/bash`, `#!/usr/bin/env python3`, ...).
+    if first.starts_with("#!") {
+        let detected = table.detect("", first)
+        if detected != LangId.plain() { return detected }
+        if first.starts_with("#!/bin/") || first.starts_with("#!/usr/bin/") {
+            return table.by_id("shellscript") ?? LangId.plain()
+        }
+    }
+
+    // 2. XML declaration (`<?xml ...>`).
+    if first.starts_with("<?xml") {
+        return table.by_id("xml") ?? LangId.plain()
+    }
+
+    // 3. HTML document / root tags.
+    let first_lo = std.text.ascii_lower_str(first)
+    if first_lo.starts_with("<!doctype html") || first_lo.starts_with("<html")
+        || first_lo.starts_with("<!doctype ") || first_lo.starts_with("<head>")
+        || first_lo.starts_with("<body")
+    {
+        return table.by_id("html") ?? LangId.plain()
+    }
+
+    // 4. Unified diff / git patch.
+    if lang_paste_is_diff(lines) {
+        return table.by_id("diff") ?? LangId.plain()
+    }
+
+    // 5. JSON object or array.
+    if lang_paste_is_json(trimmed) {
+        return table.by_id("json") ?? LangId.plain()
+    }
+
+    // 6. HTTP request (`GET https://...`, `POST /api HTTP/1.1`).
+    if lang_paste_is_http(first) {
+        return table.by_id("http") ?? LangId.plain()
+    }
+
+    // 7. Markdown with fenced code blocks (checked before code languages so embedded snippets
+    // inside ```...``` do not misclassify a Markdown document).
+    if lang_paste_has_fence(lines) {
+        return table.by_id("markdown") ?? LangId.plain()
+    }
+
+    // 8. Blood (`namespace ...` without C++/C# braces or semicolon, or Blood-specific forms).
+    if lang_paste_is_blood(lines) {
+        return table.by_id("blood") ?? LangId.plain()
+    }
+
+    // 8. Rust (`fn main`, `impl ...`, `#[derive`, `use std::`, `let mut `).
+    if lang_paste_is_rust(lines, sample) {
+        return table.by_id("rust") ?? LangId.plain()
+    }
+
+    // 9. Go (`package ...` without `;`, or `func ...` / `import (`).
+    if lang_paste_is_go(lines) {
+        return table.by_id("go") ?? LangId.plain()
+    }
+
+    // 10. Python (`def ...:`, `async def ...:`, `from ... import ...`, `import ...`).
+    if lang_paste_is_python(lines) {
+        return table.by_id("python") ?? LangId.plain()
+    }
+
+    // 11. SQL (`SELECT ... FROM`, `INSERT INTO`, `CREATE TABLE`, ...).
+    if lang_paste_is_sql(sample) {
+        return table.by_id("sql") ?? LangId.plain()
+    }
+
+    // 12. Markdown (fenced code blocks or `# ` headings with Markdown structure).
+    if lang_paste_is_markdown(lines) {
+        return table.by_id("markdown") ?? LangId.plain()
+    }
+
+    // 13. TOML (`[section]` + `key = value`, or multiple `key = value` assignments).
+    if lang_paste_is_toml(lines) {
+        return table.by_id("toml") ?? LangId.plain()
+    }
+
+    // 14. YAML (`---` document start or multiple `key: value` lines).
+    if lang_paste_is_yaml(lines) {
+        return table.by_id("yaml") ?? LangId.plain()
+    }
+
+    LangId.plain()
+}
+
+priv fn lang_paste_is_diff(lines: Vec<str>) -> bool {
+    let has_minus = false
+    let has_plus = false
+    let has_hunk = false
+    let limit = std.num.min(lines.len(), 24)
+    for i in 0..limit {
+        let l = lines[i]
+        if l.starts_with("diff --git ") { return true }
+        if l.starts_with("--- a/") || l.starts_with("--- /dev/null") { has_minus = true }
+        if l.starts_with("+++ b/") || l.starts_with("+++ /dev/null") { has_plus = true }
+        if l.starts_with("@@ -") && l.contains(" @@") { has_hunk = true }
+    }
+    (has_minus && has_plus) || (has_minus && has_hunk)
+}
+
+priv fn lang_paste_is_json(trimmed: str) -> bool {
+    let n = trimmed.len()
+    if n < 2 { return false }
+    let first = trimmed.byte(0)
+    let last = trimmed.byte(n - 1)
+    if first == '{' && last == '}' {
+        let i: u64 = 1
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t' || trimmed.byte(i) == '\r' || trimmed.byte(i) == '\n') {
+            i += 1
+        }
+        return i < n && (trimmed.byte(i) == '}' || trimmed.byte(i) == '"')
+    }
+    if first == '[' && last == ']' {
+        let i: u64 = 1
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t' || trimmed.byte(i) == '\r' || trimmed.byte(i) == '\n') {
+            i += 1
+        }
+        if i >= n { return false }
+        let c = trimmed.byte(i)
+        if c == ']' || c == '{' || c == '[' || c == '"' || (c >= '0' && c <= '9') || c == '-' {
+            return true
+        }
+        let rest = trimmed[i..]
+        return rest.starts_with("true") || rest.starts_with("false") || rest.starts_with("null")
+    }
+    false
+}
+
+priv fn lang_paste_is_http(first: str) -> bool {
+    let methods: [str; 7] = ["GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD ", "OPTIONS "]
+    for m in methods {
+        if first.starts_with(m) {
+            let rest = first[m.len()..].trim()
+            if rest.starts_with("https://") || rest.starts_with("http://")
+                || (rest.starts_with("/") && rest.contains("HTTP/"))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lang_paste_is_blood(lines: Vec<str>) -> bool {
+    let limit = std.num.min(lines.len(), 30)
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if t.starts_with("namespace ") && !t.contains("{") && !t.ends_with(";") {
+            return true
+        }
+        if t.starts_with("priv fn ") || t.starts_with("priv struct ") || t.starts_with("priv enum ") {
+            return true
+        }
+        if t.contains(" fails {") || t.contains(" needs {") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lang_paste_is_rust(lines: Vec<str>, sample: str) -> bool {
+    if sample.contains("fn main(") || sample.contains("#[derive(") || sample.contains("let mut ")
+        || sample.contains("println!(") || sample.contains("use std::") || sample.contains("use crate::")
+        || sample.contains("macro_rules!")
+    {
+        return true
+    }
+    let limit = std.num.min(lines.len(), 30)
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if (t.starts_with("impl ") || t.starts_with("impl<")) && t.contains("{") { return true }
+        if (t.starts_with("pub fn ") || t.starts_with("fn ")) && (t.contains("&self") || t.contains("&mut ") || t.contains("::")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lang_paste_is_go(lines: Vec<str>) -> bool {
+    let has_pkg = false
+    let has_go_body = false
+    let limit = std.num.min(lines.len(), 30)
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if t.starts_with("package ") && !t.ends_with(";") && !t.contains("{") {
+            has_pkg = true
+        }
+        if t.starts_with("func ") || t.starts_with("import (") || t.starts_with("import \"") || t.contains(":=") {
+            has_go_body = true
+        }
+    }
+    has_pkg || (has_go_body && !lines[0].trim().starts_with("function "))
+}
+
+priv fn lang_paste_is_python(lines: Vec<str>) -> bool {
+    let limit = std.num.min(lines.len(), 30)
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if (t.starts_with("def ") || t.starts_with("async def ")) && t.contains("(") && t.ends_with(":") {
+            return true
+        }
+        if t.starts_with("from ") && t.contains(" import ") && !t.ends_with(";") {
+            return true
+        }
+        if t.starts_with("import ") && !t.ends_with(";") && !t.contains("{") && !t.contains("\"") && !t.contains("'") {
+            return true
+        }
+        if t.starts_with("if __name__ ==") {
+            return true
+        }
+        if t.starts_with("class ") && t.ends_with(":") && !t.contains("{") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lang_paste_is_sql(sample: str) -> bool {
+    let lo = std.text.ascii_lower_str(sample)
+    if (lo.starts_with("select ") || lo.contains("\nselect ")) && (lo.contains(" from ") || lo.contains("\nfrom ")) {
+        return true
+    }
+    if lo.starts_with("insert into ") || lo.starts_with("delete from ")
+        || lo.starts_with("create table ") || lo.starts_with("alter table ")
+        || lo.starts_with("drop table ")
+    {
+        return true
+    }
+    if lo.starts_with("update ") && (lo.contains(" set ") || lo.contains("\nset ")) {
+        return true
+    }
+    if lo.starts_with("with ") && lo.contains(" as (") && lo.contains("select ") {
+        return true
+    }
+    false
+}
+
+priv fn lang_paste_has_fence(lines: Vec<str>) -> bool {
+    let limit = std.num.min(lines.len(), 40)
+    for i in 0..limit {
+        let l = lines[i]
+        if l.starts_with("```") || l.starts_with("~~~") { return true }
+    }
+    false
+}
+
+priv fn lang_paste_is_markdown(lines: Vec<str>) -> bool {
+    let has_heading = false
+    let has_fence = false
+    let has_md_extra = false
+    let limit = std.num.min(lines.len(), 40)
+    for i in 0..limit {
+        let l = lines[i]
+        if l.starts_with("```") || l.starts_with("~~~") { has_fence = true }
+        if l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### ") {
+            if has_heading { has_md_extra = true }
+            has_heading = true
+        }
+        if l.starts_with("- ") || l.starts_with("* ") || l.contains("](") || l.contains("**") {
+            has_md_extra = true
+        }
+    }
+    has_fence || (has_heading && has_md_extra)
+}
+
+priv fn lang_paste_is_toml(lines: Vec<str>) -> bool {
+    let has_section = false
+    let kv_count: u64 = 0
+    let limit = std.num.min(lines.len(), 30)
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") && t.len() >= 3 && t.byte(1) != '"' {
+            has_section = true
+            continue
+        }
+        if (try t.find(" = ")) is .Ok(eq) {
+            if eq > 0 && lang_paste_is_key(t[..eq]) {
+                let val = t[eq + 3..].trim()
+                if !val.ends_with(";") && !val.ends_with("{") {
+                    kv_count += 1
+                }
+            }
+        }
+    }
+    (has_section && kv_count >= 1) || kv_count >= 2
+}
+
+priv fn lang_paste_is_yaml(lines: Vec<str>) -> bool {
+    let limit = std.num.min(lines.len(), 30)
+    if lines[0].trim() == "---" && limit >= 2 { return true }
+    let kv_count: u64 = 0
+    for i in 0..limit {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("- ") { continue }
+        if (try t.find(":")) is .Ok(colon) {
+            if colon > 0 && lang_paste_is_key(t[..colon]) {
+                let after = colon + 1
+                if after == t.len() || t.byte(after) == ' ' {
+                    kv_count += 1
+                }
+            }
+        }
+    }
+    kv_count >= 2
+}
+
+priv fn lang_paste_is_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}

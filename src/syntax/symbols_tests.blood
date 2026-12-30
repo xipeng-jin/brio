@@ -1,0 +1,306 @@
+namespace brio
+
+priv fn symbol_test_defs(t: LangTable, lang: str, text: str) -> Vec<SymbolDef> {
+    t.symbols(t.by_id(lang) ?? LangId.plain(), text)
+}
+
+/// Whether `defs` holds `name` of `kind` on `line` (with `detail` when non-empty).
+priv fn check_symbol(defs: Vec<SymbolDef>, name: str, kind: SymbolKind, line: u64, detail: str) -> bool {
+    for d in defs {
+        if d.name == name && d.kind == kind && d.line == line {
+            if detail.is_empty() { return true }
+            if d.detail is .Some(x) && x == detail { return true }
+        }
+    }
+    false
+}
+
+priv fn check_no_symbol(defs: Vec<SymbolDef>, name: str) -> bool {
+    for d in defs {
+        if d.name == name { return false }
+    }
+    true
+}
+
+test "symbol_word_at finds identifier bounds around a byte column" {
+    assert symbol_word_at("let foo_bar = 1", 5) == .Some((4, 11))
+    assert symbol_word_at("let foo_bar = 1", 11) == .Some((4, 11))
+    assert symbol_word_at("let foo_bar = 1", 4) == .Some((4, 11))
+    assert symbol_word_at("a + b", 2) == .None
+    assert symbol_word_at("x = 123", 5) == .None
+    assert symbol_word_at("", 0) == .None
+    assert symbol_word_at("é_x y", 0) == .Some((0, 4))
+    assert symbol_word_at("abc", 99) == .Some((0, 3))
+}
+
+test "blood outline covers functions, methods, types, fields, variants and tests" {
+    let t = LangTable.builtin()
+    let src = """
+        namespace shop.cart
+
+        /// A line item.
+        @derive(Copy, Eq)
+        pub struct Line {
+            pub sku: str
+            priv qty: u64 = 1
+        }
+
+        pub enum Status {
+            Open
+            Paid { at: u64 }
+        }
+
+        pub fn Line.total(l: Line) -> u64 { l.qty * 3 }
+        priv fn helper() -> u64 { 0 }
+        // fn commented() {}
+        pub service Greeter { fn greet(name: str) -> str; }
+        pub layer Greeter.Plain: Greeter { fn greet(name: str) -> str { "hi" } }
+        const MAX: u64 = 3
+        test "line totals add up" { assert true }
+        """
+    let defs = symbol_test_defs(t, "blood", src)
+    assert check_symbol(defs, "shop.cart", .Module, 0, "")
+    assert check_symbol(defs, "Line", .Struct, 4, "")
+    assert check_symbol(defs, "sku", .Field, 5, "Line")
+    assert check_symbol(defs, "qty", .Field, 6, "Line")
+    assert check_symbol(defs, "Status", .Enum, 9, "")
+    assert check_symbol(defs, "Open", .Variant, 10, "Status")
+    assert check_symbol(defs, "Paid", .Variant, 11, "Status")
+    assert check_symbol(defs, "total", .Method, 14, "Line")
+    assert check_symbol(defs, "helper", .Function, 15, "")
+    assert check_no_symbol(defs, "commented")
+    assert check_symbol(defs, "Greeter", .Service, 17, "")
+    assert check_symbol(defs, "Plain", .Layer, 18, "Greeter")
+    assert check_symbol(defs, "MAX", .Const, 19, "")
+    assert check_symbol(defs, "line totals add up", .Test, 20, "")
+}
+
+test "rust outline covers impl methods, traits, macros and items" {
+    let t = LangTable.builtin()
+    let src = """
+        #[derive(Debug)]
+        pub struct Point { pub x: i32, y: i32 }
+        impl<T: Clone> fmt::Display for Wrapper<T> {
+            fn fmt(&self) -> u8 { 0 }
+        }
+        pub(crate) trait Shape {
+            fn area(&self) -> f64;
+        }
+        mod tests {}
+        pub const LIMIT: u32 = 3;
+        static mut COUNT: u32 = 0;
+        type Id = u64;
+        macro_rules! square { ($$x:expr) => { $$x * $$x }; }
+        pub async unsafe fn run() {}
+        /* fn hidden() {} */
+        enum Dir { Up, Down }
+        """
+    let defs = symbol_test_defs(t, "rust", src)
+    assert check_symbol(defs, "Point", .Struct, 1, "")
+    assert check_symbol(defs, "Wrapper", .Impl, 2, "")
+    assert check_symbol(defs, "fmt", .Method, 3, "Wrapper")
+    assert check_symbol(defs, "Shape", .Trait, 5, "")
+    assert check_symbol(defs, "area", .Method, 6, "Shape")
+    assert check_symbol(defs, "tests", .Module, 8, "")
+    assert check_symbol(defs, "LIMIT", .Const, 9, "")
+    assert check_symbol(defs, "COUNT", .Var, 10, "")
+    assert check_symbol(defs, "Id", .TypeAlias, 11, "")
+    assert check_symbol(defs, "square", .Macro, 12, "")
+    assert check_symbol(defs, "run", .Function, 13, "")
+    assert check_no_symbol(defs, "hidden")
+    assert check_symbol(defs, "Dir", .Enum, 15, "")
+}
+
+test "go outline covers funcs, methods, types, fields and grouped declarations" {
+    let t = LangTable.builtin()
+    let src = """
+        package server
+
+        type Server struct {
+            Addr string
+            mu   sync.Mutex
+        }
+
+        type Handler interface {
+            Serve(w Writer) error
+        }
+
+        const (
+            A = iota
+            B
+        )
+
+        var Default = &Server{}
+
+        func (s *Server) Start() error { return nil }
+        func (l *List[T]) Push(v T) {}
+        func main() {
+            x := `func fake() {}`
+        }
+        type ID = string
+        """
+    let defs = symbol_test_defs(t, "go", src)
+    assert check_symbol(defs, "server", .Module, 0, "")
+    assert check_symbol(defs, "Server", .Struct, 2, "")
+    assert check_symbol(defs, "Addr", .Field, 3, "Server")
+    assert check_symbol(defs, "mu", .Field, 4, "Server")
+    assert check_symbol(defs, "Handler", .Interface, 7, "")
+    assert check_symbol(defs, "Serve", .Method, 8, "Handler")
+    assert check_symbol(defs, "A", .Const, 12, "")
+    assert check_symbol(defs, "B", .Const, 13, "")
+    assert check_symbol(defs, "Default", .Var, 16, "")
+    assert check_symbol(defs, "Start", .Method, 18, "Server")
+    assert check_symbol(defs, "Push", .Method, 19, "List")
+    assert check_symbol(defs, "main", .Function, 20, "")
+    assert check_no_symbol(defs, "fake")
+    assert check_no_symbol(defs, "x")
+    assert check_symbol(defs, "ID", .TypeAlias, 23, "")
+}
+
+test "python, javascript and markdown outlines" {
+    let t = LangTable.builtin()
+    let py = "import os\nMAX = 3\nclass Box(Base):\n    def put(self, x):\n        pass\nasync def main():\n    pass\n"
+    let pd = symbol_test_defs(t, "python", py)
+    assert check_symbol(pd, "MAX", .Var, 1, "")
+    assert check_symbol(pd, "Box", .Class, 2, "")
+    assert check_symbol(pd, "put", .Method, 3, "Box")
+    assert check_symbol(pd, "main", .Function, 5, "")
+    let js = "export function go() {}\nclass View extends Base {\n  render() {\n    if (x) { }\n  }\n}\nconst add = (a, b) => a + b\nconst N = 1\n"
+    let jd = symbol_test_defs(t, "javascript", js)
+    assert check_symbol(jd, "go", .Function, 0, "")
+    assert check_symbol(jd, "View", .Class, 1, "")
+    assert check_symbol(jd, "render", .Method, 2, "View")
+    assert check_no_symbol(jd, "if")
+    assert check_symbol(jd, "add", .Function, 6, "")
+    assert check_symbol(jd, "N", .Const, 7, "")
+    let md = "# Title\n\nText\n```\n# not a heading\n```\n## Sub *x*\nSetext\n---\n"
+    let mdd = symbol_test_defs(t, "markdown", md)
+    assert check_symbol(mdd, "Title", .Heading, 0, "h1")
+    assert check_no_symbol(mdd, "not a heading")
+    assert check_symbol(mdd, "Sub *x*", .Heading, 6, "h2")
+    assert check_symbol(mdd, "Setext", .Heading, 7, "h2")
+}
+
+test "c, java, kotlin, toml and makefile outlines" {
+    let t = LangTable.builtin()
+    let c = "#define MAX 3\nstruct point {\n  int x;\n};\nstatic int add(int a, int b) {\n  return a + b;\n}\nint proto(void);\nvoid Foo::bar() const {\n}\n"
+    let cd = symbol_test_defs(t, "cpp", c)
+    assert check_symbol(cd, "MAX", .Macro, 0, "")
+    assert check_symbol(cd, "point", .Struct, 1, "")
+    assert check_symbol(cd, "add", .Function, 4, "")
+    assert check_no_symbol(cd, "proto")
+    assert check_symbol(cd, "bar", .Method, 8, "Foo")
+    let java = "public class App {\n  @Override\n  public static void main(String[] args) {\n    run(args);\n  }\n  private int n = 0;\n}\n"
+    let jd = symbol_test_defs(t, "java", java)
+    assert check_symbol(jd, "App", .Class, 0, "")
+    assert check_symbol(jd, "main", .Method, 2, "App")
+    assert check_no_symbol(jd, "run")
+    let kt = "data class P(val x: Int)\nfun String.shout(): String = this\nfun main() {}\n"
+    let kd = symbol_test_defs(t, "kotlin", kt)
+    assert check_symbol(kd, "P", .Class, 0, "")
+    assert check_symbol(kd, "shout", .Method, 1, "String")
+    assert check_symbol(kd, "main", .Function, 2, "")
+    let toml = "name = \"x\"\n[package]\nversion = \"1\"\n"
+    let td = symbol_test_defs(t, "toml", toml)
+    assert check_symbol(td, "name", .Field, 0, "")
+    assert check_symbol(td, "package", .Module, 1, "")
+    assert check_symbol(td, "version", .Field, 2, "package")
+    let mk = "CC ?= cc\nall test: app\n\tcc -o app main.c\n"
+    let md = symbol_test_defs(t, "makefile", mk)
+    assert check_symbol(md, "CC", .Var, 0, "")
+    assert check_symbol(md, "all", .Function, 1, "")
+    assert check_symbol(md, "test", .Function, 1, "")
+}
+
+test "find_usages skips comments and strings and marks definitions" {
+    let t = LangTable.builtin()
+    let go = t.by_id("go") ?? LangId.plain()
+    let src = "func count() int { return 1 }\n// count in a comment\nx := count() + \"count\"\ny := counter\n"
+    let hits = t.find_usages(go, src, "count")
+    assert hits.len() == 2
+    assert hits[0] == SymbolHit { line: 0, col: 5, len: 5, is_definition: true }
+    assert hits[1] == SymbolHit { line: 2, col: 5, len: 5, is_definition: false }
+}
+
+test "find_definitions filters the outline by name" {
+    let t = LangTable.builtin()
+    let rust = t.by_id("rust") ?? LangId.plain()
+    let src = "struct Item {}\nimpl Item {\n    fn new() -> Item { Item {} }\n}\nfn new() {}\n"
+    let defs = t.find_definitions(rust, src, "new")
+    assert defs.len() == 2
+    assert defs[0].kind == SymbolKind.Method
+    assert defs[0].line == 2
+    assert defs[1].kind == SymbolKind.Function
+    assert defs[1].line == 4
+}
+
+test "blood impl blocks own their methods and one-line types list their members" {
+    let t = LangTable.builtin()
+    let src = "impl std.Eq for Key {\n    fn eq(a: Key, b: Key) -> bool { true }\n}\npub enum Dir { Up, Down(u8), Side { at: u64 } }\n@derive(Copy) pub struct P { pub x: u64, y: Map<u8, u8> }\nfn free() {}\n"
+    let defs = symbol_test_defs(t, "blood", src)
+    assert check_symbol(defs, "Key", .Impl, 0, "")
+    assert check_symbol(defs, "eq", .Method, 1, "Key")
+    assert check_symbol(defs, "Up", .Variant, 3, "Dir")
+    assert check_symbol(defs, "Down", .Variant, 3, "Dir")
+    assert check_symbol(defs, "Side", .Variant, 3, "Dir")
+    assert check_no_symbol(defs, "at")
+    assert check_symbol(defs, "x", .Field, 4, "P")
+    assert check_symbol(defs, "y", .Field, 4, "P")
+    assert check_symbol(defs, "free", .Function, 5, "")
+}
+
+test "rust one-line enums and go multi-name fields are listed" {
+    let t = LangTable.builtin()
+    let rd = symbol_test_defs(t, "rust", "enum Dir { Up, Down }\nstruct Pt(i32, i32);\n")
+    assert check_symbol(rd, "Up", .Variant, 0, "Dir")
+    assert check_symbol(rd, "Down", .Variant, 0, "Dir")
+    let gd = symbol_test_defs(t, "go", "type P struct {\n\tX, Y int\n\tZ    string\n}\n")
+    assert check_symbol(gd, "X", .Field, 1, "P")
+    assert check_symbol(gd, "Y", .Field, 1, "P")
+    assert check_symbol(gd, "Z", .Field, 2, "P")
+}
+
+test "find_usages marks blood methods and matches unicode names as whole words" {
+    let t = LangTable.builtin()
+    let blood = t.by_id("blood") ?? LangId.plain()
+    let src = "pub fn Line.total(l: Line) -> u64 { 0 }\nlet x = l.total() // total\n"
+    let hits = t.find_usages(blood, src, "total")
+    assert hits.len() == 2
+    assert hits[0].is_definition
+    assert !hits[1].is_definition
+    let go = t.by_id("go") ?? LangId.plain()
+    let u = t.find_usages(go, "naïve := 1\nnaïveté := naïve\n", "naïve")
+    assert u.len() == 2
+    assert u[1] == SymbolHit { line: 1, col: 13, len: 6, is_definition: false }
+    let md = t.by_id("markdown") ?? LangId.plain()
+    let mh = t.find_usages(md, "# Title\nsee Title\n", "Title")
+    assert mh.len() == 2
+    assert mh[0].is_definition
+}
+
+test "project scans skip binary and oversized files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-sym")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ok: str = std.path.join(td.path(), "a.go")
+        let bin: str = std.path.join(td.path(), "b.go")
+        let big: str = std.path.join(td.path(), "c.go")
+        std.sys.write_text(ok, "package a\n")?
+        std.sys.Fs.write(bin, [0x70, 0x00, 0x71])?
+        let large: Vec<u8> = Vec.filled(SYMBOL_SCAN_MAX_BYTES + 1, 0x61)
+        std.sys.Fs.write(big, large)?
+        assert symbol_read_source(ok) == .Some("package a\n")
+        assert symbol_read_source(bin) == .None
+        assert symbol_read_source(big) == .None
+        assert symbol_read_source(std.path.join(td.path(), "missing.go")) == .None
+    }
+}
+
+test "a plugin language outlines with the generic patterns" {
+    let t = LangTable.builtin()
+    let id = t.add_json("{\"id\":\"nim\",\"extensions\":[\"nim\"],\"lineComment\":\"#\",\"keywords\":[\"proc\"]}") ?? LangId.plain()
+    let defs = t.symbols(id, "proc add(a: int): int = a\n# proc hidden()\ntype Point = object\n")
+    assert check_symbol(defs, "add", .Function, 0, "")
+    assert check_no_symbol(defs, "hidden")
+    assert check_symbol(defs, "Point", .TypeAlias, 2, "")
+}

@@ -1,0 +1,144 @@
+namespace brio
+
+priv fn must_stroke(spec: str) -> KeyStroke {
+    let .Some(c) = key_chord_parse(spec) else { assert false; return KeyStroke { key: .Escape } }
+    c.first
+}
+
+priv fn find_single_command(table: KeymapTable, spec: str) -> Option<Command> {
+    let stroke = must_stroke(spec)
+    for b in table.bindings {
+        if b.chord.second is .None && b.chord.first == stroke {
+            return .Some(b.command)
+        }
+    }
+    .None
+}
+
+test "preset names and parsing round-trip with idea default" {
+    assert keymap_preset_from_str("idea") == .Idea
+    assert keymap_preset_from_str("IDEA") == .Idea
+    assert keymap_preset_from_str("vscode") == .VsCode
+    assert keymap_preset_from_str("VS Code") == .VsCode
+    assert keymap_preset_from_str("eclipse") == .Eclipse
+    assert keymap_preset_from_str("  Eclipse ") == .Eclipse
+    assert keymap_preset_from_str("unknown") == .Idea
+    assert keymap_preset_name(.Idea) == "idea"
+    assert keymap_preset_name(.VsCode) == "vscode"
+    assert keymap_preset_name(.Eclipse) == "eclipse"
+}
+
+test "chord parsing and formatting round-trip across single strokes chords and aliases" {
+    let cases: [(str, str)] = [
+        ("Ctrl+Shift+P", "Ctrl+Shift+P"),
+        ("Cmd+Shift+P", "Ctrl+Shift+P"),
+        ("Ctrl+K Ctrl+S", "Ctrl+K Ctrl+S"),
+        ("Shift Shift", "Shift Shift"),
+        ("Alt+Left", "Alt+Left"),
+        ("F12", "F12"),
+        ("Ctrl+/", "Ctrl+/"),
+        ("Ctrl+\\", "Ctrl+\\"),
+        ("Ctrl+`", "Ctrl+`"),
+        ("Ctrl+,", "Ctrl+,"),
+        ("Ctrl+Tab", "Ctrl+Tab"),
+        ("Ctrl+Shift+Tab", "Ctrl+Shift+Tab"),
+        ("Ctrl+PgUp", "Ctrl+PageUp"),
+        ("Ctrl+PgDn", "Ctrl+PageDown"),
+        ("Ctrl+Bksp", "Ctrl+Backspace"),
+        ("Ctrl+Space", "Ctrl+Space"),
+        ("Ctrl+Enter", "Ctrl+Enter"),
+        ("Ctrl++", "Ctrl++"),
+        ("Ctrl+Shift+Alt+Down", "Ctrl+Alt+Shift+Down"),
+        ("Ctrl+Cmd+Up", "Ctrl+Cmd+Up"),
+    ]
+    for pair in cases {
+        let .Some(chord) = key_chord_parse(pair.0) else { assert false; continue }
+        let formatted = key_chord_format(chord)
+        assert formatted == pair.1
+        assert key_chord_parse(formatted) == .Some(chord)
+    }
+
+    // Cmd and Ctrl both normalize to cmd: true matching pkg/ui.
+    let from_ctrl = must_stroke("Ctrl+Shift+P")
+    let from_cmd = must_stroke("Cmd+Shift+P")
+    assert from_ctrl == from_cmd
+    assert from_ctrl.cmd && from_ctrl.shift && !from_ctrl.opt && !from_ctrl.ctrl
+
+    // Invalid specs return None.
+    assert key_chord_parse("") is .None
+    assert key_chord_parse("   ") is .None
+    assert key_chord_parse("Ctrl+") is .None
+    assert key_chord_parse("Ctrl+K Ctrl+S Ctrl+X") is .None
+    assert key_chord_parse("Bogus+A") is .None
+    assert key_chord_parse("F0") is .None
+    assert key_chord_parse("F25") is .None
+    assert key_chord_parse("Shift") is .None
+    assert key_chord_parse("Shift Shift+A") is .None
+}
+
+test "key_code_to_ui converts key codes to pkg/ui KeyIn" {
+    assert key_code_to_ui(.Char { ch: 'p' }) == .Some(.Char { ch: 'p' })
+    assert key_code_to_ui(.Char { ch: ' ' }) == .Some(.Space)
+    assert key_code_to_ui(.Char { ch: 0 }) is .None
+    assert key_code_to_ui(.Enter) == .Some(.Enter)
+    assert key_code_to_ui(.Tab) == .Some(.Tab)
+    assert key_code_to_ui(.Escape) == .Some(.Escape)
+    assert key_code_to_ui(.Backspace) == .Some(.Backspace)
+    assert key_code_to_ui(.Delete) == .Some(.Delete)
+    assert key_code_to_ui(.Insert) == .Some(.Insert)
+    assert key_code_to_ui(.Space) == .Some(.Space)
+    assert key_code_to_ui(.Home) == .Some(.Home)
+    assert key_code_to_ui(.End) == .Some(.End)
+    assert key_code_to_ui(.PageUp) == .Some(.PageUp)
+    assert key_code_to_ui(.PageDown) == .Some(.PageDown)
+    assert key_code_to_ui(.Left) == .Some(.Left)
+    assert key_code_to_ui(.Right) == .Some(.Right)
+    assert key_code_to_ui(.Up) == .Some(.Up)
+    assert key_code_to_ui(.Down) == .Some(.Down)
+    assert key_code_to_ui(.F { n: 12 }) == .Some(.F { n: 12 })
+    assert key_code_to_ui(.F { n: 0 }) is .None
+    assert key_code_to_ui(.F { n: 25 }) is .None
+    assert key_code_to_ui(.DoubleShift) is .None
+}
+
+test "idea vscode and eclipse presets expose distinct bindings and eclipse respects reserved keys" {
+    let idea = keymap_build(.Idea)
+    assert idea.preset == .Idea
+    assert find_single_command(idea, "Ctrl+Shift+A") == .Some(.CommandPalette)
+    assert find_single_command(idea, "Ctrl+Shift+N") == .Some(.QuickOpen)
+    assert find_single_command(idea, "Ctrl+B") == .Some(.GotoDefinition)
+    assert find_single_command(idea, "Ctrl+Y") == .Some(.DeleteLine)
+    assert find_single_command(idea, "Ctrl+D") == .Some(.DuplicateLine)
+    assert find_single_command(idea, "Ctrl+Alt+L") == .Some(.FormatDocument)
+    assert find_single_command(idea, "Alt+F12") == .Some(.ToggleTerminal)
+    assert keymap_chord_for(idea, .CommandPalette) == "Ctrl+Shift+A"
+    assert keymap_chord_for(idea, .FormatDocument) == "Ctrl+Alt+L"
+    assert keymap_chord_for(idea, .SelectAll) == "Ctrl+A"
+
+    let vscode = keymap_build(.VsCode)
+    assert vscode.preset == .VsCode
+    assert find_single_command(vscode, "Ctrl+Shift+P") == .Some(.CommandPalette)
+    assert find_single_command(vscode, "Ctrl+P") == .Some(.QuickOpen)
+    assert find_single_command(vscode, "F12") == .Some(.GotoDefinition)
+    assert find_single_command(vscode, "Ctrl+`") == .Some(.ToggleTerminal)
+    assert find_single_command(vscode, "Ctrl+B") == .Some(.ToggleSidebar)
+    assert keymap_chord_for(vscode, .CloseAllTabs) == "Ctrl+K Ctrl+W"
+    assert keymap_chord_for(vscode, .OpenSettings) == "Ctrl+K Ctrl+S"
+    assert keymap_chord_for(vscode, .ToggleWordWrap) == ""
+
+    let eclipse = keymap_build(.Eclipse)
+    assert eclipse.preset == .Eclipse
+    assert find_single_command(eclipse, "Ctrl+Shift+R") == .Some(.QuickOpen)
+    assert find_single_command(eclipse, "Ctrl+3") == .Some(.CommandPalette)
+    assert find_single_command(eclipse, "F3") == .Some(.GotoDefinition)
+    assert find_single_command(eclipse, "Ctrl+D") == .Some(.DeleteLine)
+    assert find_single_command(eclipse, "Ctrl+Shift+F") == .Some(.FormatDocument)
+    assert find_single_command(eclipse, "Ctrl+H") == .Some(.FindInFiles)
+    assert find_single_command(eclipse, "Ctrl+K") == .Some(.FindNext)
+    // Ctrl+T is reserved in Eclipse so IDEA's GitPull is not inherited onto it.
+    assert find_single_command(eclipse, "Ctrl+T") is .None
+    // Non-conflicting IDEA bindings (like SplitRight on Ctrl+\) are inherited cleanly.
+    assert find_single_command(eclipse, "Ctrl+\\") == .Some(.SplitRight)
+    assert keymap_chord_for(eclipse, .CommandPalette) == "Ctrl+3"
+    assert keymap_chord_for(eclipse, .SplitRight) == "Ctrl+\\"
+}

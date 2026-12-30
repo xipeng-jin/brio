@@ -1,0 +1,475 @@
+namespace brio
+
+priv fn doc_test_change(from: u64, to: u64, text: str) -> DocChange {
+    let t: Vec<u8> = []
+    t.push_str(text)
+    DocChange { from, to, text: t }
+}
+
+priv fn doc_test_insert(mut d: Doc, at: u64, text: str, now: u64) {
+    let ch: Vec<DocChange> = [doc_test_change(at, at, text)]
+    let s: Vec<DocSel> = [DocSel.caret(at)]
+    d.edit(ch.view_of(), s.view_of(), s.view_of(), .Typing, now)
+}
+
+test "a document reports lines and their text" {
+    let d = Doc.from_str("one\ntwo\r\nthree")
+    assert d.line_count() == 3
+    assert d.line_text(0) == "one"
+    assert d.line_text(1) == "two"
+    assert d.line_text(2) == "three"
+    assert d.line_start(2) == 9
+    assert d.line_of(5) == 1
+}
+
+test "an empty document has one empty line" {
+    let d = Doc.from_str("")
+    assert d.line_count() == 1
+    assert d.line_text(0) == ""
+    assert d.line_end(0) == 0
+}
+
+test "inserts and deletes keep lines consistent" {
+    let d = Doc.from_str("hello\nworld\n")
+    doc_test_insert(mut d, 5, ", there\nnew", 1)
+    assert d.to_text() == "hello, there\nnew\nworld\n"
+    assert d.line_count() == 4
+    assert d.line_text(1) == "new"
+    let del: Vec<DocChange> = [doc_test_change(0, 7, "")]
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(del.view_of(), s.view_of(), s.view_of(), .Deleting, 2_000_000_000)
+    assert d.to_text() == "there\nnew\nworld\n"
+    assert d.line_start(2) == 10
+}
+
+test "consecutive typing merges into one undo step" {
+    let d = Doc.from_str("ab")
+    doc_test_insert(mut d, 1, "x", 10)
+    doc_test_insert(mut d, 2, "y", 20)
+    doc_test_insert(mut d, 3, "z", 30)
+    assert d.to_text() == "axyzb"
+    let _ = d.undo()
+    assert d.to_text() == "ab"
+    let _ = d.redo()
+    assert d.to_text() == "axyzb"
+}
+
+test "multi-change edits undo in one step" {
+    let d = Doc.from_str("a b c")
+    let ch: Vec<DocChange> = [doc_test_change(0, 1, "AA"), doc_test_change(2, 3, "BB"), doc_test_change(4, 5, "CC")]
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(ch.view_of(), s.view_of(), s.view_of(), .Other, 5)
+    assert d.to_text() == "AA BB CC"
+    let back = d.undo() ?? []
+    assert d.to_text() == "a b c"
+    assert back.len() == 1
+}
+
+test "the sparse line index finds lines far into a large buffer" {
+    let s = ""
+    for i in 0..5000u64 {
+        s.push("line ")
+        std.text.push_u64(mut s, i)
+        s.push("\n")
+    }
+    let d = Doc.from_str(s)
+    assert d.line_count() == 5001
+    assert d.line_text(4321) == "line 4321"
+    assert d.line_of(d.line_start(3000) + 2) == 3000
+    doc_test_insert(mut d, d.line_start(2500), "X", 1)
+    assert d.line_text(2500) == "Xline 2500"
+    assert d.line_text(4999) == "line 4999"
+}
+
+test "line ending style is detected" {
+    let a = Doc.from_str("x\r\ny\r\n")
+    let b = Doc.from_str("x\ny\n")
+    assert a.eol == DocEol.CrLf
+    assert b.eol == DocEol.Lf
+}
+
+/// Every line of `d` read through `line_start`/`line_end`, joined with `\n`.
+priv fn doc_test_lines(d: Doc) -> str {
+    let out = ""
+    for l in 0..d.line_count() {
+        if l > 0 { out.push("\n") }
+        out.push(d.line_text(l))
+    }
+    out
+}
+
+test "crlf lines, empty crlf lines and a missing trailing newline end correctly" {
+    let d = Doc.from_str("a\r\n\r\nb")
+    assert d.line_count() == 3
+    assert d.line_text(1) == ""
+    assert d.line_end(1) == 3
+    assert d.line_text(2) == "b"
+    assert d.line_end(2) == 6
+    assert d.line_of(6) == 2
+}
+
+test "a line far longer than the index spacing keeps exact line math through edits" {
+    let s = "head\n"
+    for _ in 0..40000u64 { s.push("abcdefgh") }
+    s.push("\nmid\ntail")
+    let d = Doc.from_str(s)
+    assert d.line_count() == 4
+    assert d.line_start(2) == 5 + 320_000 + 1
+    assert d.line_of(200_000) == 1
+    doc_test_insert(mut d, 150_000, "\nX", 1)
+    assert d.line_count() == 5
+    assert d.line_text(3) == "mid"
+    assert d.line_of(d.line_start(4)) == 4
+    assert d.line_text(4) == "tail"
+}
+
+test "a large paste stays line-addressable deep inside it" {
+    let d = Doc.from_str("top\nbottom")
+    let s = ""
+    for i in 0..30000u64 {
+        s.push("p")
+        std.text.push_u64(mut s, i)
+        s.push("\n")
+    }
+    doc_test_insert(mut d, 4, s, 1)
+    assert d.line_count() == 30002
+    assert d.line_text(1) == "p0"
+    assert d.line_text(25001) == "p25000"
+    assert d.line_text(30001) == "bottom"
+    assert d.line_of(d.line_start(20000) + 1) == 20000
+}
+
+test "several carets typing merge into one undo step" {
+    let d = Doc.from_str("a\nb\nc")
+    let first: Vec<DocChange> = [doc_test_change(1, 1, "x"), doc_test_change(3, 3, "x"), doc_test_change(5, 5, "x")]
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(first.view_of(), s.view_of(), s.view_of(), .Typing, 10)
+    let second: Vec<DocChange> = [doc_test_change(2, 2, "y"), doc_test_change(5, 5, "y"), doc_test_change(8, 8, "y")]
+    d.edit(second.view_of(), s.view_of(), s.view_of(), .Typing, 20)
+    assert d.to_text() == "axy\nbxy\ncxy"
+    let _ = d.undo()
+    assert d.to_text() == "a\nb\nc"
+    let _ = d.redo()
+    assert d.to_text() == "axy\nbxy\ncxy"
+}
+
+test "seal_undo stops merging even with a small clock" {
+    let d = Doc.from_str("")
+    doc_test_insert(mut d, 0, "a", 10)
+    d.seal_undo()
+    doc_test_insert(mut d, 1, "b", 20)
+    let _ = d.undo()
+    assert d.to_text() == "a"
+}
+
+test "out-of-range and overlapping changes are clamped and undo exactly" {
+    let d = Doc.from_str("hello")
+    let ch: Vec<DocChange> = [doc_test_change(3, 9, "P"), doc_test_change(2, 99, "Q")]
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(ch.view_of(), s.view_of(), s.view_of(), .Other, 1)
+    assert d.to_text() == "helPQ"
+    let _ = d.undo()
+    assert d.to_text() == "hello"
+}
+
+test "deleting across many pieces and undoing restores every byte" {
+    let d = Doc.from_str("0123456789")
+    for i in 0..10u64 { doc_test_insert(mut d, i * 2, "-", i * 2_000_000_000) }
+    assert d.to_text() == "-0-1-2-3-4-5-6-7-8-9"
+    let del: Vec<DocChange> = [doc_test_change(1, 19, "")]
+    let s: Vec<DocSel> = [DocSel.caret(1)]
+    d.edit(del.view_of(), s.view_of(), s.view_of(), .Deleting, 50_000_000_000)
+    assert d.to_text() == "-9"
+    let _ = d.undo()
+    assert d.to_text() == "-0-1-2-3-4-5-6-7-8-9"
+    let _ = d.redo()
+    assert d.to_text() == "-9"
+}
+
+test "replace_all undoes to the original lines" {
+    let d = Doc.from_str("a\nb\n")
+    let t: Vec<u8> = []
+    t.push_str("x\ny\nz")
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.replace_all(t.view_of(), s.view_of(), s.view_of(), 1)
+    assert doc_test_lines(d) == "x\ny\nz"
+    let _ = d.undo()
+    assert doc_test_lines(d) == "a\nb\n"
+}
+
+test "invalid utf-8 survives bytes_range and edits byte for byte" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('a')
+    b.push_byte(0xE9)
+    b.push_byte('b')
+    let d = Doc.from_bytes(move b)
+    doc_test_insert(mut d, 0, "<", 1)
+    let r = d.bytes_range(0, d.len())
+    assert r.len() == 4
+    assert r[2] == 0xE9
+}
+
+test "find_all walks pieces and window seams without overlaps" {
+    let s = ""
+    for _ in 0..131072u64 { s.push("........") }
+    s.push("needle..needleneedle")
+    let d = Doc.from_str(s)
+    doc_test_insert(mut d, 1_048_570, "need", 1)
+    doc_test_insert(mut d, 1_048_574, "le", 2_000_000_000)
+    let n: Vec<u8> = []
+    n.push_str("needle")
+    let hits = d.find_all(n.view_of(), 0, d.len(), 100)
+    assert hits.len() == 4
+    assert hits[0] == 1_048_570
+    assert d.find_all(n.view_of(), hits[1] + 1, d.len(), 1)[0] == hits[2]
+    let aa: Vec<u8> = []
+    aa.push_str("aa")
+    let e = Doc.from_str("aaaaa")
+    assert e.find_all(aa.view_of(), 0, 5, 10).len() == 2
+}
+
+test "take_changed_from reports the lowest edited offset once" {
+    let d = Doc.from_str("one\ntwo\nthree")
+    assert d.take_changed_from() == .None
+    let ch: Vec<DocChange> = [doc_test_change(5, 5, "x"), doc_test_change(9, 9, "y")]
+    let s: Vec<DocSel> = [DocSel.caret(0)]
+    d.edit(ch.view_of(), s.view_of(), s.view_of(), .Other, 1)
+    doc_test_insert(mut d, 12, "z", 2_000_000_000)
+    assert d.take_changed_from() == .Some(5)
+    assert d.take_changed_from() == .None
+    let _ = d.undo()
+    assert d.take_changed_from() == .Some(12)
+}
+
+test "next_line_start walks lines across pieces" {
+    let d = Doc.from_str("ab\ncd")
+    doc_test_insert(mut d, 1, "\n", 1)
+    assert d.next_line_start(0) == 2
+    assert d.next_line_start(2) == 4
+    assert d.next_line_start(4) == d.len()
+}
+
+test "eol labels and detection cover lf, crlf, and cr" {
+    assert doc_eol_label(.Lf) == "LF"
+    assert doc_eol_label(.CrLf) == "CRLF"
+    assert doc_eol_label(.Cr) == "CR"
+    let a = Doc.from_str("x\r\ny\r\n")
+    let b = Doc.from_str("x\ny\n")
+    let c = Doc.from_str("x\ry\r")
+    let plain = Doc.from_str("hello")
+    assert a.eol == DocEol.CrLf && a.newline() == "\r\n"
+    assert b.eol == DocEol.Lf && b.newline() == "\n"
+    assert c.eol == DocEol.Cr && c.newline() == "\r"
+    assert plain.eol == DocEol.Lf
+}
+
+test "standalone cr line endings index lines and preserve count through convert_eol" {
+    let d = Doc.from_str("a\rb\rc")
+    assert d.line_count() == 3
+    assert d.line_text(0) == "a"
+    assert d.line_text(1) == "b"
+    assert d.line_text(2) == "c"
+    assert d.line_start(0) == 0 && d.line_end(0) == 1
+    assert d.line_start(1) == 2 && d.line_end(1) == 3
+    assert d.line_start(2) == 4 && d.line_end(2) == 5
+    assert d.line_of(0) == 0 && d.line_of(1) == 0 && d.line_of(2) == 1 && d.line_of(4) == 2
+    assert d.next_line_start(0) == 2
+    assert d.next_line_start(2) == 4
+    assert d.next_line_start(4) == 5
+
+    // Consecutive standalone CRs produce empty lines without underflowing line_end.
+    let e = Doc.from_str("a\r\rb")
+    assert e.line_count() == 3
+    assert e.line_text(0) == "a"
+    assert e.line_text(1) == ""
+    assert e.line_text(2) == "b"
+
+    // Converting LF -> CR preserves line count and text.
+    let c = Doc.from_str("one\ntwo\nthree")
+    assert c.line_count() == 3
+    assert c.convert_eol(.Cr)
+    assert c.eol == DocEol.Cr
+    assert c.line_count() == 3
+    assert c.line_text(0) == "one"
+    assert c.line_text(1) == "two"
+    assert c.line_text(2) == "three"
+
+    // Splitting a CRLF across pieces counts as one line break, not two.
+    let split = Doc.from_str("a\rb")
+    assert split.line_count() == 2
+    doc_test_insert(mut split, 2, "\n", 1)
+    assert split.to_text() == "a\r\nb"
+    assert split.line_count() == 2
+    assert split.line_text(0) == "a"
+    assert split.line_text(1) == "b"
+    assert split.line_of(2) == 0
+    assert split.line_of(3) == 1
+}
+
+test "convert_eol converts mixed endings in one undoable step and across piece seams" {
+    let d = Doc.from_str("a\r\nb\nc\rd")
+    assert d.convert_eol(.Lf)
+    assert d.eol == DocEol.Lf
+    assert d.to_text() == "a\nb\nc\nd"
+    assert !d.convert_eol(.Lf)
+    let _ = d.undo()
+    assert d.to_text() == "a\r\nb\nc\rd"
+    assert d.convert_eol(.CrLf)
+    assert d.eol == DocEol.CrLf
+    assert d.to_text() == "a\r\nb\r\nc\r\nd"
+    assert d.convert_eol(.Cr)
+    assert d.eol == DocEol.Cr
+    assert d.to_text() == "a\rb\rc\rd"
+    // Split a CRLF across two pieces and verify it converts as a single break.
+    let s = Doc.from_str("a\rb")
+    doc_test_insert(mut s, 2, "\n", 1)
+    assert s.to_text() == "a\r\nb"
+    assert s.convert_eol(.Lf)
+    assert s.to_text() == "a\nb"
+    // No-newline document still updates d.eol when target differs.
+    let p = Doc.from_str("single")
+    assert p.convert_eol(.CrLf)
+    assert p.eol == DocEol.CrLf
+    assert !p.convert_eol(.CrLf)
+}
+
+test "encoding labels and defaults" {
+    assert doc_encoding_label(.Utf8) == "UTF-8"
+    assert doc_encoding_label(.Utf8Bom) == "UTF-8 with BOM"
+    assert doc_encoding_label(.Utf16Le) == "UTF-16 LE"
+    assert doc_encoding_label(.Utf16Be) == "UTF-16 BE"
+    assert doc_encoding_label(.Latin1) == "Windows-1252"
+    assert doc_encoding_label(.UnicodeEscapes) == "Unicode Escapes"
+    let d = Doc.from_str("hi")
+    assert d.encoding == DocEncoding.Utf8
+    assert !d.read_only
+    d.read_only = true
+    assert d.read_only
+}
+
+test "Doc.open decodes BOM and Latin-1 files while keeping binary files raw" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_doc_open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+
+        // UTF-8 BOM
+        let p_bom = std.path.join(dir, "bom.txt")
+        let bom_raw = doc_encode_bytes("hello café", .Utf8Bom)
+        std.sys.Fs.write_atomic(p_bom, bom_raw.view_of())?
+        let d_bom = Doc.open(p_bom)?
+        assert d_bom.encoding == DocEncoding.Utf8Bom
+        assert d_bom.to_text() == "hello café"
+
+        // UTF-16 LE open + save preserves encoding on disk.
+        let p_u16 = std.path.join(dir, "u16le.txt")
+        let u16_raw = doc_encode_bytes("line1\r\n中", .Utf16Le)
+        std.sys.Fs.write_atomic(p_u16, u16_raw.view_of())?
+        let d_u16 = Doc.open(p_u16)?
+        assert d_u16.encoding == DocEncoding.Utf16Le
+        assert d_u16.to_text() == "line1\r\n中"
+        let p_u16_saved = std.path.join(dir, "u16le_saved.txt")
+        d_u16.save(p_u16_saved)?
+        let saved_raw = std.sys.Fs.read(p_u16_saved)?
+        assert saved_raw == u16_raw
+
+        // Windows-1252 / Latin-1 (invalid UTF-8, no NULs)
+        let p_lat = std.path.join(dir, "latin1.txt")
+        let lat_raw: Vec<u8> = ['c', 'a', 'f', 0xE9, ' ', 0x80]
+        std.sys.Fs.write_atomic(p_lat, lat_raw.view_of())?
+        let d_lat = Doc.open(p_lat)?
+        assert d_lat.encoding == DocEncoding.Latin1
+        assert d_lat.to_text() == "café €"
+
+        // True binary file (NUL bytes, no UTF-16 BOM) stays raw for hex_is_binary.
+        let p_bin = std.path.join(dir, "bin.dat")
+        let bin_raw: Vec<u8> = [0x7Fu8, 'E', 'L', 'F', 0x00u8, 0xFFu8, 0x01u8]
+        std.sys.Fs.write_atomic(p_bin, bin_raw.view_of())?
+        let d_bin = Doc.open(p_bin)?
+        assert d_bin.encoding == DocEncoding.Utf8
+        let got = d_bin.to_bytes()
+        assert hex_is_binary(got.view_of())
+        assert got.view_of().len() == bin_raw.len()
+    }
+}
+
+test "doc_encode_bytes and doc_decode_bytes round-trip utf8, bom, utf16, latin1, and unicode escapes" {
+    let sample = "Hello café 中 😀!"
+    // UTF-8
+    let u8 = doc_encode_bytes(sample, .Utf8)
+    let (t8, e8) = doc_decode_bytes(u8.view_of(), .None)
+    assert e8 == DocEncoding.Utf8
+    assert t8 == sample
+    // UTF-8 with BOM
+    let u8b = doc_encode_bytes(sample, .Utf8Bom)
+    assert u8b.len() >= 3 && u8b[0] == 0xEF && u8b[1] == 0xBB && u8b[2] == 0xBF
+    let (t8b, e8b) = doc_decode_bytes(u8b.view_of(), .None)
+    assert e8b == DocEncoding.Utf8Bom
+    assert t8b == sample
+    // UTF-16 LE
+    let u16le = doc_encode_bytes(sample, .Utf16Le)
+    assert u16le[0] == 0xFF && u16le[1] == 0xFE
+    let (t16le, e16le) = doc_decode_bytes(u16le.view_of(), .None)
+    assert e16le == DocEncoding.Utf16Le
+    assert t16le == sample
+    // UTF-16 BE
+    let u16be = doc_encode_bytes(sample, .Utf16Be)
+    assert u16be[0] == 0xFE && u16be[1] == 0xFF
+    let (t16be, e16be) = doc_decode_bytes(u16be.view_of(), .None)
+    assert e16be == DocEncoding.Utf16Be
+    assert t16be == sample
+    // Windows-1252 / Latin-1 auto-fallback and round-trip
+    let win_raw: Vec<u8> = ['c', 'a', 'f', 0xE9, ' ', 0x80, ' ', 0x93, 'o', 'k', 0x94]
+    let (tw, ew) = doc_decode_bytes(win_raw.view_of(), .None)
+    assert ew == DocEncoding.Latin1
+    assert tw == "café € “ok”"
+    let re_win = doc_encode_bytes(tw, .Latin1)
+    assert re_win == win_raw
+    // Unicode Escapes (BMP + astral surrogate pair + invalid escape kept verbatim)
+    let esc = doc_encode_bytes(sample, .UnicodeEscapes)
+    let (te, ee) = doc_decode_bytes(esc.view_of(), .Some(.UnicodeEscapes))
+    assert ee == DocEncoding.UnicodeEscapes
+    assert te == sample
+    let mixed_esc: Vec<u8> = []
+    mixed_esc.push_str("a\\u00e9\\uZZZZb")
+    let (tm, _) = doc_decode_bytes(mixed_esc.view_of(), .Some(.UnicodeEscapes))
+    assert tm == "aé\\uZZZZb"
+    // Odd trailing byte in UTF-16 produces U+FFFD without trapping.
+    let odd: Vec<u8> = [0xFF, 0xFE, 'A', 0x00, 0x42]
+    let (to_s, to_e) = doc_decode_bytes(odd.view_of(), .None)
+    assert to_e == DocEncoding.Utf16Le
+    assert to_s == "A\u{FFFD}"
+}
+
+test "find_all_streaming supports case sensitivity, whole word, limits, and window seams" {
+    let d = Doc.from_str("Foo foo foobar FOO_bar fOo")
+    let cs = d.find_all_streaming("foo", DocFindOptions { case_sensitive: true }, 10)
+    assert cs.len() == 2
+    assert cs[0] == (4u64, 7u64)
+    assert cs[1] == (8u64, 11u64)
+    let ci = d.find_all_streaming("foo", DocFindOptions {}, 10)
+    assert ci.len() == 5
+    let ci_ww = d.find_all_streaming("foo", DocFindOptions { whole_word: true }, 10)
+    assert ci_ww.len() == 3
+    assert ci_ww[0] == (0u64, 3u64)
+    assert ci_ww[1] == (4u64, 7u64)
+    assert ci_ww[2] == (23u64, 26u64)
+    let capped = d.find_all_streaming("foo", DocFindOptions {}, 2)
+    assert capped.len() == 2
+    assert d.find_all_streaming("", DocFindOptions {}, 10).len() == 0
+    // Whole-word rejection advances by 1 so valid later hits are never skipped.
+    let w = Doc.from_str("aaa aa")
+    let wh = w.find_all_streaming("aa", DocFindOptions { case_sensitive: true, whole_word: true }, 10)
+    assert wh.len() == 1
+    assert wh[0] == (4u64, 6u64)
+    // Seam crossing across DOC_FIND_WINDOW (1 MiB) and pieces.
+    let s = ""
+    for _ in 0..131072u64 { s.push("........") }
+    s.push(" Needle ")
+    let big = Doc.from_str(s)
+    doc_test_insert(mut big, 1_048_573, "NEED", 1)
+    doc_test_insert(mut big, 1_048_577, "le", 2_000_000_000)
+    let hits = big.find_all_streaming("needle", DocFindOptions { whole_word: true }, 10)
+    assert hits.len() == 2
+    assert hits[0] == (1_048_573u64, 1_048_579u64)
+}

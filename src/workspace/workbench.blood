@@ -1,0 +1,736 @@
+/// Workbench behavior shared by every view: context menus, modal dialogs, one-line prompts,
+/// notifications, the splitters between cards, closing tabs and quitting with unsaved changes,
+/// explorer file operations, workspace trust, sessions, and background jobs. Drawing lives in
+/// `workbench_view.blood`; `on` routes `Msg.Wb` and `Msg.JobDone` here.
+namespace brio
+
+/// How long a non-error notification stays up.
+priv const WB_TOAST_NS: u64 = 4_500_000_000
+
+@derive(Copy, Eq)
+pub enum ToastKind { Info, Done, Warning, Error }
+
+/// One notification card.
+pub struct Toast {
+    pub id: u64
+    pub kind: ToastKind
+    pub text: str
+    pub born_ns: u64
+}
+
+/// One context-menu row; a row without a `msg` and an empty `label` is a separator.
+pub struct MenuItem {
+    pub label: str = ""
+    pub icon: Option<Icon> = .None
+    pub chord: str = ""
+    pub msg: Option<Msg> = .None
+    pub danger: bool = false
+}
+
+/// An open context menu at window point `(x, y)`.
+pub struct ContextMenu {
+    pub x: f32
+    pub y: f32
+    pub items: Vec<MenuItem>
+}
+
+/// What a right click was on.
+@derive(Copy, Eq)
+pub enum MenuTarget {
+    Editor { pane: u64 }
+    Tab { pane: u64, tab: u64 }
+    /// An explorer node (`ProjectNodeId` index).
+    Tree(u64)
+    /// The empty explorer area below the rows.
+    TreeRoot
+}
+
+/// One dialog button: `msg` runs when it is picked (after the dialog closes).
+pub struct DialogButton {
+    pub label: str
+    pub kind: ButtonKind
+    pub msg: Msg
+}
+
+/// A modal question. Buttons are drawn right-aligned; the last one is the default (Enter).
+pub struct Dialog {
+    pub title: str
+    pub body: str = ""
+    pub buttons: Vec<DialogButton> = []
+}
+
+/// What a one-line prompt is for.
+pub enum PromptKind {
+    NewFile { dir: str }
+    NewFolder { dir: str }
+    Rename { path: str }
+    SaveAs { buf: u64 }
+}
+
+/// A one-line name prompt (new file, rename, save as).
+pub struct Prompt {
+    pub kind: PromptKind
+    pub title: str
+    pub text: str = ""
+    pub error: str = ""
+}
+
+/// Explorer file operations.
+pub enum TreeOp {
+    NewFile { dir: str }
+    NewFolder { dir: str }
+    Rename { path: str }
+    Duplicate { path: str }
+    Trash { path: str }
+    TrashConfirmed { path: str }
+    CopyPath { path: str, relative: bool }
+    OpenSide { path: str }
+    SearchIn { path: str }
+    Select(u64)
+    CollapseAll
+    Refresh
+}
+
+pub enum WbMsg {
+    MenuOpen { target: MenuTarget, x: f32, y: f32 }
+    MenuPick(u64)
+    MenuClose
+    DialogPick(u64)
+    DialogClose
+    PromptText(str)
+    PromptSubmit
+    PromptClose
+    ToastClose(u64)
+    SideDrag { kind: ui.DragKind, dx: f32 }
+    PanelDrag { kind: ui.DragKind, dy: f32 }
+    /// The window or the user asked to quit (checks for unsaved changes).
+    RequestQuit
+    /// Quit without saving.
+    QuitNow
+    /// Save every dirty buffer, then quit if all saved.
+    SaveAllQuit
+    /// Close a tab, asking first when it is the last view of a dirty buffer.
+    CloseTab { pane: u64, tab: u64 }
+    /// Close the tab with this id after the user answered (`save` first when true).
+    CloseTabAnswered { id: u64, save: bool }
+    CloseOthers { pane: u64, tab: u64 }
+    CloseRight { pane: u64, tab: u64 }
+    CloseSaved { pane: u64 }
+    CloseAll { pane: u64 }
+    Tree(TreeOp)
+    TrustGrant
+    TrustDismiss
+    CopyText(str)
+    /// The pointer entered a control with a tooltip (`x`, `y`: where the tip goes).
+    TipEnter { key: str, text: str, x: f32, y: f32 }
+    TipShow(str)
+    TipLeave(str)
+}
+
+/// A pending or shown tooltip.
+pub struct TipState {
+    pub key: str = ""
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub shown: bool = false
+}
+
+// ---- dispatch ---------------------------------------------------------------------------------
+
+pub fn wb_on(mut app: App, move m: WbMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match move m {
+        .MenuOpen { target, x, y } => {
+            let items = wb_menu_items(app, target)
+            if target is .Tree(ix) { app.tree_sel = .Some(ix) }
+            if items.len() > 0 { app.menu = .Some(ContextMenu { x, y, items }) }
+        }
+        .MenuPick(i) => {
+            let .Some(menu) = std.mem.take(mut app.menu) else { return }
+            let items = menu.items
+            if i < items.len() {
+                let it = items.try_remove(i) ?? MenuItem {}
+                if move it.msg is .Some(msg) { on(mut app, move msg, mut cmds) }
+            }
+        }
+        .MenuClose => app.menu = .None
+        .DialogPick(i) => {
+            let .Some(d) = std.mem.take(mut app.dialog) else { return }
+            let buttons = d.buttons
+            if i < buttons.len() {
+                let b = buttons.try_remove(i) ?? DialogButton { label: "", kind: .Normal, msg: Msg.Wb(.DialogClose) }
+                on(mut app, move b.msg, mut cmds)
+            }
+        }
+        .DialogClose => app.dialog = .None
+        .PromptText(t) => {
+            if app.prompt is .Some(p) {
+                let err = wb_prompt_error(t)
+                app.prompt = .Some(Prompt { kind: p.kind.clone(), title: p.title.clone(), text: t, error: err })
+            }
+        }
+        .PromptSubmit => wb_prompt_submit(mut app, mut cmds)
+        .PromptClose => {
+            app.prompt = .None
+            app_focus_editor(mut app, mut cmds)
+        }
+        .ToastClose(id) => app.toasts.retain { t => t.id != id }
+        .SideDrag { kind, dx } => {
+            match kind {
+                .Start => app.drag_base = app.side_w
+                .Move => {
+                    let max = std.num.max(CHROME_SIDE_MIN, app.win_w - 360.0)
+                    app.side_w = std.num.clamp(app.drag_base + dx, CHROME_SIDE_MIN, max).round()
+                }
+                _ => ()
+            }
+        }
+        .PanelDrag { kind, dy } => {
+            match kind {
+                .Start => app.drag_base = app.panel_h
+                .Move => {
+                    let max = std.num.max(CHROME_PANEL_MIN, app.win_h - 220.0)
+                    app.panel_h = std.num.clamp(app.drag_base - dy, CHROME_PANEL_MIN, max).round()
+                }
+                _ => ()
+            }
+        }
+        .RequestQuit => wb_request_quit(mut app, mut cmds)
+        .QuitNow => wb_quit(mut app, mut cmds)
+        .SaveAllQuit => {
+            for bi in 0..app.bufs.len() {
+                if app.bufs[bi].doc.is_dirty() && !app.bufs[bi].path.is_empty() { app_save(mut app, bi) }
+            }
+            if (app.bufs.any { b => b.doc.is_dirty() }) {
+                app.notify(.Warning, "Some files could not be saved; quit cancelled")
+            } else {
+                wb_quit(mut app, mut cmds)
+            }
+        }
+        .CloseTab { pane, tab } => wb_close_tab(mut app, pane, tab, mut cmds)
+        .CloseTabAnswered { id, save } => {
+            let .Some((pi, ti)) = wb_find_tab(app, id) else { return }
+            if save {
+                if wb_tab_buf(app, pi, ti) is .Some(bi) {
+                    if app.bufs[bi].path.is_empty() {
+                        wb_prompt_save_as(mut app, bi)
+                        return
+                    }
+                    app_save(mut app, bi)
+                    if app.bufs[bi].doc.is_dirty() { return }
+                }
+            }
+            app_close_tab(mut app, pi, ti, mut cmds)
+        }
+        .CloseOthers { pane, tab } => wb_close_where(mut app, pane, tab, .Others, mut cmds)
+        .CloseRight { pane, tab } => wb_close_where(mut app, pane, tab, .Right, mut cmds)
+        .CloseSaved { pane } => wb_close_where(mut app, pane, 0, .Saved, mut cmds)
+        .CloseAll { pane } => wb_close_where(mut app, pane, 0, .All, mut cmds)
+        .Tree(op) => wb_tree_op(mut app, move op, mut cmds)
+        .TrustGrant => wb_trust(mut app, true)
+        .TrustDismiss => app.trust_dismissed = true
+        .CopyText(t) => {
+            app.host.clipboard_write = .Some(t.clone())
+            app.flash("Copied ${t}")
+        }
+        .TipEnter { key, text, x, y } => {
+            let k = key.clone()
+            app.tip = TipState { key, text, x, y }
+            cmds.after(std.time.millis(450), Msg.Wb(.TipShow(k)))
+        }
+        .TipShow(key) => if app.tip.key == key { app.tip.shown = true }
+        .TipLeave(key) => if app.tip.key == key { app.tip = TipState {} }
+    }
+}
+
+/// Expires notifications and the status message; refreshes the tree when folders changed.
+pub fn wb_tick(mut app: App) {
+    let now = app.now_ns
+    app.toasts.retain { t => t.kind == ToastKind.Error || now < t.born_ns + WB_TOAST_NS }
+    if !app.status.is_empty() && now > app.status_ns + 8_000_000_000 { app.status = "" }
+}
+
+/// True while something is animating or expiring and the window should tick quickly.
+pub fn wb_busy(app: App) -> bool { app.jobs_running > 0 || app.toasts.len() > 0 }
+
+// ---- context menus ----------------------------------------------------------------------------
+
+priv fn wb_item(label: str, ic: Option<Icon>, chord: str, move msg: Msg) -> MenuItem {
+    MenuItem { label: label.clone(), icon: ic, chord: chord.clone(), msg: .Some(msg) }
+}
+
+priv fn wb_cmd_item(label: str, ic: Option<Icon>, c: Command) -> MenuItem {
+    wb_item(label, ic, c.chord(), Msg.Run(c))
+}
+
+priv fn wb_sep() -> MenuItem { MenuItem {} }
+
+/// The rows of the context menu for `target`.
+pub fn wb_menu_items(app: App, target: MenuTarget) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    match target {
+        .Editor { .. } => {
+            let has_lsp = if app.active_buf() is .Some(bi) { app.bufs[bi].lsp is .Some(_) } else { false }
+            out.push(wb_cmd_item("Go to Definition", .None, .GotoDefinition))
+            if has_lsp { out.push(wb_cmd_item("Find All References", .None, .FindReferences)) }
+            out.push(wb_cmd_item("Find Usages", .None, .FindUsages))
+            if has_lsp {
+                out.push(wb_cmd_item("Rename Symbol", .None, .Rename))
+                out.push(wb_cmd_item("Code Actions", .Some(.Lightbulb), .CodeActions))
+            }
+            out.push(wb_sep())
+            out.push(wb_item("Cut", .None, chrome_chord(true, false, false, "X"), Msg.Run(.Cut)))
+            out.push(wb_item("Copy", .Some(.Copy), chrome_chord(true, false, false, "C"), Msg.Run(.Copy)))
+            out.push(wb_item("Paste", .None, chrome_chord(true, false, false, "V"), Msg.Run(.Paste)))
+            out.push(wb_sep())
+            out.push(wb_cmd_item("Format Document", .None, .FormatDocument))
+            out.push(wb_cmd_item("Toggle Line Comment", .None, .ToggleComment))
+            out.push(wb_sep())
+            out.push(wb_cmd_item("Copy Path", .None, .CopyPath))
+            out.push(wb_cmd_item("Copy Relative Path", .None, .CopyRelativePath))
+            out.push(wb_cmd_item("Reveal in Explorer", .Some(.Locate), .RevealInExplorer))
+            if app.settings.git_enabled { out.push(wb_cmd_item("Toggle Blame", .Some(.History), .GitToggleBlame)) }
+        }
+        .Tab { pane, tab } => {
+            let is_pinned = pane < app.panes.len() && tab < app.panes[pane].tabs.len() && app.panes[pane].tabs[tab].pinned
+            out.push(wb_cmd_item(if is_pinned { "Unpin Tab" } else { "Pin Tab" }, .None, .PinTab))
+            out.push(wb_sep())
+            out.push(wb_item("Close", .Some(.Close), Command.CloseTab.chord(), Msg.Wb(.CloseTab { pane, tab })))
+            out.push(wb_item("Close Others", .None, "", Msg.Wb(.CloseOthers { pane, tab })))
+            out.push(wb_cmd_item("Close to the Left", .None, .CloseTabsLeft))
+            out.push(wb_item("Close to the Right", .None, "", Msg.Wb(.CloseRight { pane, tab })))
+            out.push(wb_item("Close Saved", .None, "", Msg.Wb(.CloseSaved { pane })))
+            out.push(wb_item("Close All", .None, "", Msg.Wb(.CloseAll { pane })))
+            out.push(wb_sep())
+            out.push(wb_cmd_item("Split Right", .Some(.SplitRight), .SplitRight))
+            out.push(wb_cmd_item("Split Down", .Some(.SplitDown), .SplitDown))
+            if wb_tab_path(app, pane, tab) is .Some(p) {
+                out.push(wb_sep())
+                out.push(wb_item("Copy Path", .None, "", Msg.Wb(.Tree(.CopyPath { path: p.clone(), relative: false }))))
+                out.push(wb_item("Copy Relative Path", .None, "", Msg.Wb(.Tree(.CopyPath { path: p.clone(), relative: true }))))
+            }
+        }
+        .Tree(ix) => {
+            if ix >= app.tree.nodes.len() { return out }
+            let n = app.tree.nodes[ix]
+            let dir = if n.is_dir { n.path.clone() } else { std.path.parent(n.path) ?? app.root.clone() }
+            if !n.is_dir {
+                out.push(wb_item("Open", .None, "", Msg.OpenPath(n.path.clone())))
+                out.push(wb_item("Open to the Side", .Some(.SplitRight), "", Msg.Wb(.Tree(.OpenSide { path: n.path.clone() }))))
+                out.push(wb_sep())
+            }
+            out.push(wb_item("New File...", .Some(.NewFile), "", Msg.Wb(.Tree(.NewFile { dir: dir.clone() }))))
+            out.push(wb_item("New Folder...", .Some(.NewFolder), "", Msg.Wb(.Tree(.NewFolder { dir: dir.clone() }))))
+            if n.is_dir { out.push(wb_item("Find in Folder...", .Some(.Search), "", Msg.Wb(.Tree(.SearchIn { path: n.path.clone() })))) }
+            out.push(wb_sep())
+            out.push(wb_item("Copy Path", .None, "", Msg.Wb(.Tree(.CopyPath { path: n.path.clone(), relative: false }))))
+            out.push(wb_item("Copy Relative Path", .None, "", Msg.Wb(.Tree(.CopyPath { path: n.path.clone(), relative: true }))))
+            if n.parent is .Some(_) {
+                out.push(wb_sep())
+                out.push(wb_item("Rename...", .Some(.Edit), "F2", Msg.Wb(.Tree(.Rename { path: n.path.clone() }))))
+                out.push(wb_item("Duplicate", .Some(.Copy), "", Msg.Wb(.Tree(.Duplicate { path: n.path.clone() }))))
+                out.push(MenuItem { label: "Move to Trash", icon: .Some(.Trash), msg: .Some(Msg.Wb(.Tree(.Trash { path: n.path.clone() }))), danger: true })
+            }
+        }
+        .TreeRoot => {
+            out.push(wb_item("New File...", .Some(.NewFile), "", Msg.Wb(.Tree(.NewFile { dir: app.root.clone() }))))
+            out.push(wb_item("New Folder...", .Some(.NewFolder), "", Msg.Wb(.Tree(.NewFolder { dir: app.root.clone() }))))
+            out.push(wb_sep())
+            out.push(wb_item("Refresh", .Some(.Refresh), "", Msg.Wb(.Tree(.Refresh))))
+            out.push(wb_item("Collapse Folders", .Some(.CollapseAll), "", Msg.Wb(.Tree(.CollapseAll))))
+        }
+    }
+    out
+}
+
+// ---- tabs and quitting ------------------------------------------------------------------------
+
+/// `(pane, tab)` of the tab with id `id`.
+pub fn wb_find_tab(app: App, id: u64) -> Option<(u64, u64)> {
+    for pi in 0..app.panes.len() {
+        for ti in 0..app.panes[pi].tabs.len() {
+            if app.panes[pi].tabs[ti].id == id { return .Some((pi, ti)) }
+        }
+    }
+    .None
+}
+
+/// The buffer index behind editor tab `(pi, ti)`.
+pub fn wb_tab_buf(app: App, pi: u64, ti: u64) -> Option<u64> {
+    let .Some(p) = app.panes.get_view(pi) else { return .None }
+    let .Some(t) = p.tabs.get_view(ti) else { return .None }
+    let .Editor(vid) = t.kind else { return .None }
+    let .Some(vi) = app.view_ix(vid) else { return .None }
+    app.buf_ix(app.views[vi].buf)
+}
+
+priv fn wb_tab_path(app: App, pi: u64, ti: u64) -> Option<str> {
+    let .Some(bi) = wb_tab_buf(app, pi, ti) else { return .None }
+    if app.bufs[bi].path.is_empty() { .None } else { .Some(app.bufs[bi].path.clone()) }
+}
+
+/// True when closing tab `(pi, ti)` would drop unsaved changes (it is the last view of a dirty buffer).
+pub fn wb_close_loses_changes(app: App, pi: u64, ti: u64) -> bool {
+    let .Some(bi) = wb_tab_buf(app, pi, ti) else { return false }
+    if !app.bufs[bi].doc.is_dirty() { return false }
+    let id = app.bufs[bi].id
+    (app.views.count { v => v.buf == id }) <= 1
+}
+
+priv fn wb_close_tab(mut app: App, pi: u64, ti: u64, mut cmds: ui.Cmds<Msg>) {
+    if pi >= app.panes.len() || ti >= app.panes[pi].tabs.len() { return }
+    if !wb_close_loses_changes(app, pi, ti) {
+        app_close_tab(mut app, pi, ti, mut cmds)
+        return
+    }
+    let id = app.panes[pi].tabs[ti].id
+    let name = if wb_tab_buf(app, pi, ti) is .Some(bi) { app.bufs[bi].name.clone() } else { "this file" }
+    app.dialog = .Some(Dialog {
+        title: "Save changes to ${name}?"
+        body: "Your changes will be lost if you close it without saving."
+        buttons: [
+            DialogButton { label: "Don't Save", kind: .Danger, msg: Msg.Wb(.CloseTabAnswered { id, save: false }) },
+            DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+            DialogButton { label: "Save", kind: .Primary, msg: Msg.Wb(.CloseTabAnswered { id, save: true }) },
+        ]
+    })
+}
+
+@derive(Copy, Eq)
+priv enum WbCloseWhich { Others, Right, Saved, All }
+
+/// Closes several tabs of pane `pi`; tabs with unsaved changes stay open (and are reported).
+priv fn wb_close_where(mut app: App, pi: u64, keep: u64, which: WbCloseWhich, mut cmds: ui.Cmds<Msg>) {
+    if pi >= app.panes.len() { return }
+    let ids: Vec<u64> = []
+    let n = app.panes[pi].tabs.len()
+    for ti in 0..n {
+        let take = match which {
+            .Others => ti != keep
+            .Right => ti > keep
+            .Saved => true
+            .All => true
+        }
+        if !take { continue }
+        if app.panes[pi].tabs[ti].pinned { continue }
+        if wb_close_loses_changes(app, pi, ti) { continue }
+        if which == WbCloseWhich.Saved {
+            if wb_tab_buf(app, pi, ti) is .Some(bi) { if app.bufs[bi].doc.is_dirty() { continue } }
+        }
+        ids.push(app.panes[pi].tabs[ti].id)
+    }
+    let kept_dirty = n - ids.len() - (if which == WbCloseWhich.Others || which == WbCloseWhich.Right { 1 } else { 0 })
+    for id in ids {
+        if wb_find_tab(app, id) is .Some((p, t)) { app_close_tab(mut app, p, t, mut cmds) }
+    }
+    if kept_dirty > 0 && (which == WbCloseWhich.All || which == WbCloseWhich.Others) { app.flash("Tabs with unsaved changes were kept open") }
+}
+
+priv fn wb_request_quit(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    let dirty: Vec<str> = []
+    for b in app.bufs {
+        if b.doc.is_dirty() { dirty.push(b.name.clone()) }
+    }
+    if dirty.is_empty() {
+        if (app.term.groups.any { g => g.panes.any { p => p.run && p.alive } }) {
+            app.dialog = .Some(Dialog {
+                title: "Quit and stop running tasks?"
+                body: "A run configuration or script is still running in the terminal."
+                buttons: [
+                    DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+                    DialogButton { label: "Quit", kind: .Danger, msg: Msg.Wb(.QuitNow) },
+                ]
+            })
+            return
+        }
+        wb_quit(mut app, mut cmds)
+        return
+    }
+    let names = if dirty.len() <= 3 { std.text.join(dirty, ", ") } else { "${dirty[0]}, ${dirty[1]} and ${dirty.len() - 2} more" }
+    app.dialog = .Some(Dialog {
+        title: "Save changes before quitting?"
+        body: "Unsaved: ${names}"
+        buttons: [
+            DialogButton { label: "Don't Save", kind: .Danger, msg: Msg.Wb(.QuitNow) },
+            DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+            DialogButton { label: "Save All", kind: .Primary, msg: Msg.Wb(.SaveAllQuit) },
+        ]
+    })
+}
+
+priv fn wb_quit(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    app.quitting = true
+    wb_store_session(mut app)
+    cmds.quit()
+}
+
+/// Records the open files of this project in the user state (restored on the next open).
+pub fn wb_store_session(mut app: App) {
+    let files: Vec<UserSessionFile> = []
+    for b in app.bufs {
+        if b.path.is_empty() { continue }
+        let caret = for v in app.views { if v.buf == b.id { break v.caret() } } else { 0u64 }
+        files.push(UserSessionFile { path: b.path.clone(), line: b.doc.line_of(caret) })
+    }
+    let active = if app.active_buf() is .Some(bi) { app.bufs[bi].path.clone() } else { "" }
+    app.state.put_session(UserSession { root: app.root.clone(), files, active })
+}
+
+// ---- prompts ----------------------------------------------------------------------------------
+
+priv fn wb_prompt_error(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    if !project_valid_name(t) { return "Not a valid file name" }
+    ""
+}
+
+/// Opens the name prompt for saving untitled buffer `bi` (a path relative to the project).
+pub fn wb_prompt_save_as(mut app: App, bi: u64) {
+    app.prompt = .Some(Prompt { kind: .SaveAs { buf: app.bufs[bi].id }, title: "Save as (path relative to the project)", text: app.bufs[bi].name.clone() })
+}
+
+priv fn wb_prompt_submit(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(p) = std.mem.take(mut app.prompt) else { return }
+    let name = p.text.trim()
+    if name.is_empty() { return }
+    let roots: Vec<str> = [app.root.clone()]
+    match p.kind {
+        .NewFile { dir } => {
+            match try project_create_file(roots.view_of(), dir, name) {
+                .Ok(path) => {
+                    app.tree.refresh(dir)
+                    let _ = app.tree.reveal(path)
+                    let _ = app_open_path(mut app, path)
+                    app_focus_editor(mut app, mut cmds)
+                }
+                .Err(e) => wb_prompt_fail(mut app, p, e.message()),
+            }
+        }
+        .NewFolder { dir } => {
+            match try project_create_folder(roots.view_of(), dir, name) {
+                .Ok(path) => {
+                    app.tree.refresh(dir)
+                    if app.tree.reveal(path) is .Some(id) { app.tree_sel = .Some(id.index()) }
+                }
+                .Err(e) => wb_prompt_fail(mut app, p, e.message()),
+            }
+        }
+        .Rename { path } => {
+            match try project_rename(roots.view_of(), path, name) {
+                .Ok(np) => {
+                    wb_retarget_buffers(mut app, path, np)
+                    app.tree.refresh(path)
+                    app.tree.refresh(np)
+                    if app.tree.reveal(np) is .Some(id) { app.tree_sel = .Some(id.index()) }
+                    app.flash("Renamed to ${chrome_base_name(np)}")
+                }
+                .Err(e) => wb_prompt_fail(mut app, p, e.message()),
+            }
+        }
+        .SaveAs { buf } => {
+            let .Some(bi) = app.buf_ix(buf) else { return }
+            let path = std.path.normalize(std.path.join(app.root, name))
+            if !(path == app.root || path.starts_with("${app.root}/")) {
+                wb_prompt_fail(mut app, p, "The file must be inside the project folder")
+                return
+            }
+            if std.sys.Fs.exists(path) ?? false {
+                wb_prompt_fail(mut app, p, "${name} already exists")
+                return
+            }
+            if (try std.path.parent(path)).ok() is .Some(dir) {
+                std.sys.Fs.make_dir_all(dir) catch {
+                    std.sys.IoError { kind, .. } => {
+                        wb_prompt_fail(mut app, p, "Cannot create the folder: ${kind}")
+                        return
+                    }
+                }
+            }
+            app.bufs[bi].path = path.clone()
+            app.bufs[bi].name = chrome_base_name(path)
+            app.bufs[bi].lang = app.langs.detect(path, if app.bufs[bi].doc.len() > 0 { app.bufs[bi].doc.line_text(0) } else { "" })
+            app_save(mut app, bi)
+            app.tree.refresh(path)
+            app_lsp_attach(mut app, bi)
+        }
+    }
+}
+
+priv fn wb_prompt_fail(mut app: App, p: Prompt, message: str) {
+    app.prompt = .Some(Prompt { kind: p.kind.clone(), title: p.title.clone(), text: p.text.clone(), error: message.clone() })
+}
+
+/// Points buffers at `old` (or below it, for a folder) to `new`.
+priv fn wb_retarget_buffers(mut app: App, old: str, new: str) needs { std.sys.Fs } {
+    for bi in 0..app.bufs.len() {
+        let p = app.bufs[bi].path.clone()
+        if p == old {
+            app.bufs[bi].path = new.clone()
+        } else if p.starts_with("${old}/") {
+            app.bufs[bi].path = "${new}${p[old.len()..]}"
+        } else {
+            continue
+        }
+        app.bufs[bi].name = chrome_base_name(app.bufs[bi].path)
+        app.bufs[bi].stamp = project_file_stamp(app.bufs[bi].path)
+    }
+}
+
+// ---- explorer file operations -----------------------------------------------------------------
+
+priv fn wb_tree_op(mut app: App, move op: TreeOp, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let roots: Vec<str> = [app.root.clone()]
+    match move op {
+        .NewFile { dir } => app.prompt = .Some(Prompt { kind: .NewFile { dir: dir.clone() }, title: "New file in ${wb_rel_dir(app, dir)}" })
+        .NewFolder { dir } => app.prompt = .Some(Prompt { kind: .NewFolder { dir: dir.clone() }, title: "New folder in ${wb_rel_dir(app, dir)}" })
+        .Rename { path } => app.prompt = .Some(Prompt { kind: .Rename { path: path.clone() }, title: "Rename ${chrome_base_name(path)}", text: chrome_base_name(path) })
+        .Duplicate { path } => {
+            match try project_duplicate(roots.view_of(), path) {
+                .Ok(np) => {
+                    app.tree.refresh(np)
+                    if app.tree.reveal(np) is .Some(id) { app.tree_sel = .Some(id.index()) }
+                }
+                .Err(e) => app.notify(.Error, e.message()),
+            }
+        }
+        .Trash { path } => {
+            app.dialog = .Some(Dialog {
+                title: "Move ${chrome_base_name(path)} to the trash?"
+                body: "You can restore it from the system trash."
+                buttons: [
+                    DialogButton { label: "Cancel", kind: .Normal, msg: Msg.Wb(.DialogClose) },
+                    DialogButton { label: "Move to Trash", kind: .Primary, msg: Msg.Wb(.Tree(.TrashConfirmed { path: path.clone() })) },
+                ]
+            })
+        }
+        .TrashConfirmed { path } => {
+            let .Some(trash) = project_trash_dir() else {
+                app.notify(.Error, "No trash folder; nothing was deleted")
+                return
+            }
+            match try project_trash(roots.view_of(), path, trash, project_trash_now()) {
+                .Ok(_) => {
+                    wb_close_tabs_under(mut app, path, mut cmds)
+                    app.tree.refresh(path)
+                    app.flash("Moved ${chrome_base_name(path)} to the trash")
+                }
+                .Err(e) => app.notify(.Error, e.message()),
+            }
+        }
+        .CopyPath { path, relative } => {
+            let text = if relative { project_relative_path(roots.view_of(), path) } else { project_absolute_path(path) }
+            app.host.clipboard_write = .Some(text.clone())
+            app.flash("Copied ${text}")
+        }
+        .OpenSide { path } => {
+            app_run_command(mut app, .SplitRight, mut cmds)
+            let _ = app_open_path(mut app, path)
+            app_focus_editor(mut app, mut cmds)
+        }
+        .SearchIn { path } => {
+            let rel = std.path.relative(app.root, path)
+            app.search.include = if rel.is_empty() || rel == "." { "" } else { "${rel}/**" }
+            app.search.expanded = true
+            app.side = .Search
+            app.side_open = true
+            cmds.focus(view_search_field_id())
+        }
+        .Select(ix) => app.tree_sel = .Some(ix)
+        .CollapseAll => {
+            for i in 0..app.tree.nodes.len() {
+                if app.tree.nodes[i].is_dir && app.tree.nodes[i].expanded && app.tree.nodes[i].parent is .Some(_) {
+                    app.tree.collapse(ProjectNodeId.from_index(i))
+                }
+            }
+        }
+        .Refresh => app.tree.refresh_all()
+    }
+}
+
+priv fn wb_rel_dir(app: App, dir: str) -> str {
+    let r = std.path.relative(app.root, dir)
+    if r.is_empty() || r == "." { chrome_base_name(app.root) } else { r }
+}
+
+/// Closes editor tabs of clean buffers at or below `path` (after a delete).
+priv fn wb_close_tabs_under(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) {
+    let ids: Vec<u64> = []
+    for pi in 0..app.panes.len() {
+        for ti in 0..app.panes[pi].tabs.len() {
+            if wb_tab_buf(app, pi, ti) is .Some(bi) {
+                let p = app.bufs[bi].path
+                if (p == path || p.starts_with("${path}/")) && !app.bufs[bi].doc.is_dirty() { ids.push(app.panes[pi].tabs[ti].id) }
+            }
+        }
+    }
+    for id in ids {
+        if wb_find_tab(app, id) is .Some((p, t)) { app_close_tab(mut app, p, t, mut cmds) }
+    }
+}
+
+// ---- workspace trust --------------------------------------------------------------------------
+
+/// Grants (`true`) or revokes trust for the project and reloads what trust gates.
+pub fn wb_trust(mut app: App, grant: bool) needs { std.sys.Fs, std.sys.Env } {
+    let r = if grant { try trust_grant(app.root) } else { try trust_revoke(app.root) }
+    if r is .Err(e) {
+        app.notify(.Error, "Cannot update trust: ${e.kind}")
+        return
+    }
+    let had_tools = app.trust_gated.contains(TrustCap.Tools)
+    app_reload_settings(mut app)
+    let dirs = plugin_dirs(app.root)
+    app.plugins = plugin_discover(dirs.view_of())
+    app_apply_plugins(mut app)
+    app_load_themes(mut app)
+    app_apply_theme_setting(mut app)
+    app.trust_gated = trust_gated_caps(app.root)
+    if grant && had_tools { app_lsp_restart(mut app) }
+    app.notify(.Done, if grant { "Folder trusted: its run configurations, plugins and tools are enabled" } else { "Trust revoked for this folder" })
+}
+
+/// Plain-language names of the gated capabilities.
+pub fn wb_trust_caps_text(caps: [TrustCap]) -> str {
+    let names: Vec<str> = []
+    for c in caps {
+        names.push(match c {
+            .RunConfigs => "run configurations"
+            .Plugins => "plugins"
+            .Tools => "language servers and formatters"
+            .Shell => "a terminal shell"
+        })
+    }
+    std.text.join(names, ", ")
+}
+
+// ---- background jobs --------------------------------------------------------------------------
+
+/// Routes a finished background job to its owner.
+pub fn wb_job_done(mut app: App, move d: HostJobDone, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if app.jobs_running > 0 { app.jobs_running -= 1 }
+    if d.kind == "format" {
+        app_format_done(mut app, move d)
+    } else if d.kind == "http_request" {
+        app.log("---- HTTP response ----")
+        let out_s = std.text.from_utf8_lossy(d.stdout.view_of())
+        let err_s = d.stderr.clone()
+        for l in out_s.lines() { app.log(l) }
+        if !err_s.is_empty() {
+            for l in err_s.lines() { app.log("stderr: ${l}") }
+        }
+        app.panel = .Output
+        app.panel_open = true
+        app.flash("HTTP request finished")
+    } else if d.kind == "git_status" {
+        if app.git_status_job == .Some(d.id) { app.git_status_job = .None }
+        if d.end is .Exited && d.code == 0 {
+            app.git.status = git_parse_status(std.text.from_utf8_lossy(d.stdout.view_of()))
+            app.git.loaded = true
+        }
+    } else if d.kind.starts_with("git.") {
+        git_ui_job_done(mut app, move d, mut cmds)
+    } else if d.kind.starts_with("update.") {
+        updates_job_done(mut app, move d, mut cmds)
+    }
+}

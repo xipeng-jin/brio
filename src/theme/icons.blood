@@ -1,0 +1,1455 @@
+/// Crisp vector icons drawn as round-cap canvas strokes on a 24-unit grid (the Lucide/Feather
+/// vocabulary), because `View.icon` only lowers to Unicode fallbacks on Linux. Every mark is a
+/// stroke (canvas triangles are not antialiased on Linux), the stroke is 1.25 pt at 16 pt and
+/// scales with the box (never under 1.1 pt), and the busiest icon stays far under
+/// `ui.canvas.CTX_STROKES`. Icons draw through `View.canvas_static`, so memos can capture them.
+///
+/// File-type icons follow Winc: a glyph colored per language with no paper outline (stroked
+/// monograms such as `RS`, `GO`, `PY`, or a symbol such as `{}`, `#`, `>_`), and outline folders
+/// in the caller's muted ink.
+namespace brio
+
+priv const ICON_GRID: f32 = 24.0
+priv const ICON_DEG: f32 = 0.017453292
+/// Monogram glyph boxes on the grid (two letters: 7.2 x 11.5 with a 1.8-unit gap).
+priv const MONO_H2: f32 = 11.5
+priv const MONO_W2: f32 = 7.2
+priv const MONO_GAP2: f32 = 1.8
+
+/// A toolbar, activity-bar, tree, or status icon.
+@derive(Eq, Show, Copy)
+pub enum Icon {
+    Files
+    Search
+    Git
+    Outline
+    /// A puzzle piece.
+    Extensions
+    Terminal
+    /// A gear.
+    Settings
+    /// An `x`.
+    Close
+    Plus
+    Minus
+    ChevronRight
+    ChevronDown
+    ChevronUp
+    ChevronLeft
+    ArrowLeft
+    ArrowRight
+    ArrowUp
+    ArrowDown
+    SplitRight
+    SplitDown
+    Refresh
+    /// A horizontal ellipsis.
+    More
+    Check
+    Sun
+    Moon
+    Play
+    Stop
+    Branch
+    Commit
+    Sync
+    /// An arrow up into a bar.
+    Push
+    /// An arrow down onto a bar.
+    Pull
+    /// A cloud with a down arrow.
+    Fetch
+    Graph
+    Diff
+    Folder
+    FolderOpen
+    File
+    NewFile
+    NewFolder
+    CollapseAll
+    /// A crosshair.
+    Locate
+    Filter
+    Replace
+    ReplaceAll
+    /// A circled `x`.
+    Error
+    /// A triangle with `!`.
+    Warning
+    /// A circled `i`.
+    Info
+    Bell
+    Pin
+    Trash
+    /// An undo arrow.
+    Discard
+    /// An eye (preview).
+    Eye
+    List
+    Tree
+    Lightbulb
+    ColorPalette
+    /// A clock with a back arrow.
+    History
+    PanelBottom
+    SidebarLeft
+    Maximize
+    Keyboard
+    Globe
+    /// A box (module).
+    Cube
+    /// Two stacked racks (remote).
+    Server
+    /// An arrow into a tray (update).
+    Download
+    Copy
+    /// A pencil.
+    Edit
+    Lock
+    Home
+    Image
+    WordWrap
+    /// `Aa`.
+    CaseSensitive
+    /// `.*`.
+    Regex
+    /// `ab` over a bracket.
+    WholeWord
+    Star
+    /// A small filled circle (a dirty tab).
+    Dot
+    /// A square with `+`.
+    Stage
+    /// A square with `-`.
+    Unstage
+    Hash
+    /// Double right chevrons (`»`, revert hunk).
+    ChevronsRight
+    /// Stacked up and down chevrons (`⇕`, expand unchanged lines).
+    UnfoldVertical
+    /// Expand all unchanged diff regions.
+    ExpandAll
+    /// Single-column unified diff layout.
+    SingleColumn
+    /// Arrow out of a rounded box (open source file).
+    OpenExternal
+    /// Stacked inward chevrons (collapse all files in combined diff).
+    FoldFiles
+    /// Stacked outward chevrons (expand all files in combined diff).
+    UnfoldFiles
+}
+
+/// Every `Icon`, in declaration order.
+pub const ICONS: [Icon; 87] = [
+    .Files, .Search, .Git, .Outline, .Extensions, .Terminal, .Settings, .Close, .Plus, .Minus,
+    .ChevronRight, .ChevronDown, .ChevronUp, .ChevronLeft, .ArrowLeft, .ArrowRight, .ArrowUp, .ArrowDown, .SplitRight, .SplitDown,
+    .Refresh, .More, .Check, .Sun, .Moon, .Play, .Stop, .Branch, .Commit, .Sync,
+    .Push, .Pull, .Fetch, .Graph, .Diff, .Folder, .FolderOpen, .File, .NewFile, .NewFolder,
+    .CollapseAll, .Locate, .Filter, .Replace, .ReplaceAll, .Error, .Warning, .Info, .Bell, .Pin,
+    .Trash, .Discard, .Eye, .List, .Tree, .Lightbulb, .ColorPalette, .History, .PanelBottom, .SidebarLeft,
+    .Maximize, .Keyboard, .Globe, .Cube, .Server, .Download, .Copy, .Edit, .Lock, .Home,
+    .Image, .WordWrap, .CaseSensitive, .Regex, .WholeWord, .Star, .Dot, .Stage, .Unstage, .Hash,
+    .ChevronsRight, .UnfoldVertical, .ExpandAll, .SingleColumn, .OpenExternal, .FoldFiles, .UnfoldFiles,
+]
+
+/// What a file is, for its icon: a language (stroked monogram or mark) or a symbol family.
+@derive(Eq, Show, Copy)
+pub enum FileKind {
+    /// Unknown: a plain paper outline.
+    Plain
+    /// Prose and logs: paper with lines.
+    Text
+    /// `.blood`: a blood drop.
+    Blood
+    Rust
+    Go
+    Python
+    TypeScript
+    JavaScript
+    C
+    Cpp
+    CSharp
+    /// A steaming cup.
+    Java
+    Kotlin
+    Ruby
+    Swift
+    /// A lightning bolt.
+    Zig
+    Lua
+    Php
+    Tex
+    /// `<>`.
+    Html
+    /// `</>`.
+    Xml
+    Css
+    /// Other programming languages: `</>`.
+    Code
+    /// `{}`.
+    Json
+    Yaml
+    /// `[=]`.
+    Toml
+    /// `#`.
+    Markdown
+    /// `>_`.
+    Shell
+    /// A database cylinder.
+    Sql
+    /// A grid (csv, tsv, spreadsheets).
+    Table
+    Image
+    /// A storage box.
+    Archive
+    /// A padlock (`*.lock`, `go.sum`, `package-lock.json`).
+    Lockfile
+    /// A key (`.env`).
+    Env
+    /// A package cube (`Cargo.toml`, `go.mod`, `package.json`, `package.blood`).
+    Manifest
+    Docker
+    /// A branch (`.gitignore`, `.gitattributes`).
+    Git
+    /// A ribbon badge.
+    License
+    /// A circled `i`.
+    Readme
+    /// A gear (`Makefile`, `.ini`, `.editorconfig`).
+    Config
+}
+
+/// Every `FileKind`, in declaration order.
+pub const FILE_KINDS: [FileKind; 40] = [
+    .Plain, .Text, .Blood, .Rust, .Go, .Python, .TypeScript, .JavaScript, .C, .Cpp,
+    .CSharp, .Java, .Kotlin, .Ruby, .Swift, .Zig, .Lua, .Php, .Tex, .Html,
+    .Xml, .Css, .Code, .Json, .Yaml, .Toml, .Markdown, .Shell, .Sql, .Table,
+    .Image, .Archive, .Lockfile, .Env, .Manifest, .Docker, .Git, .License, .Readme, .Config,
+]
+
+// ---- drawing into a View ----------------------------------------------------------------------
+
+/// The stroke width, in points, for an icon drawn in a `size`-point box: 1.25 at 16, never under 1.1.
+pub fn icon_stroke_width(size: f32) -> f32 {
+    std.num.max<f32>(1.1, 1.25 * size / 16.0)
+}
+
+/// Draws `icon` in a `size` x `size` box in `color`.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => icon.paint(mut c, 0.0, 0.0, size, color) }
+}
+
+/// Draws a chevron rotated `deg` degrees clockwise from right (`0.0` = right, `90.0` = down),
+/// used for smoothly animated fold indicators.
+pub fn icon_chevron_rotated<Msg>(mut v: ui.View<Msg>, key: str, deg: f32, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let p = IconPen.new(0.0, 0.0, size, color)
+        p.chevron(mut c, deg)
+    }
+}
+
+/// Draws Winc's crisp rounded-square hunk stage checkbox glyph (outline + optional checkmark).
+pub fn icon_checkbox_glyph<Msg>(mut v: ui.View<Msg>, key: str, checked: bool, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let p = IconPen.new(0.0, 0.0, size, color)
+        p.rrect(mut c, 2.5, 2.5, 19.0, 19.0, 4.0)
+        if checked {
+            p.path3(mut c, 6.5, 12.2, 10.5, 16.2, 17.5, 8.2)
+        }
+    }
+}
+
+/// Draws Winc's partial/mixed hunk stage checkbox glyph (outline + horizontal dash `[-]`).
+pub fn icon_checkbox_mixed<Msg>(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let p = IconPen.new(0.0, 0.0, size, color)
+        p.rrect(mut c, 2.5, 2.5, 19.0, 19.0, 4.0)
+        p.line(mut c, 7.0, 12.0, 17.0, 12.0)
+    }
+}
+
+/// `icon` with a node style: pair it with `icon_hover_style()` to dim the icon and brighten it
+/// while its clickable parent is hovered, on the paint-only path (no redraw).
+pub fn icon_styled<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, color: ui.Color, style: ui.StyleId) {
+    v.canvas_static_styled(key, ui.Size { w: size, h: size }, style) { mut c => icon.paint(mut c, 0.0, 0.0, size, color) }
+}
+
+/// An icon node style at 70% opacity that rises to 100% while the nearest interactive ancestor
+/// is hovered or pressed. Intern it once per frame (`v.style(icon_hover_style())`), not per row.
+pub fn icon_hover_style() -> ui.Style {
+    ui.Style { inherit_hover: true, opacity: 0.7, hover_opacity: .Some(1.0) }
+}
+
+/// The icon for the file or folder `name`: an outline folder in `muted` (tilted flap when
+/// `open`), or the file's kind glyph in its language color for the `dark` or light theme.
+pub fn file_icon<Msg>(mut v: ui.View<Msg>, key: str, name: str, is_dir: bool, open: bool, dark: bool, size: f32, muted: ui.Color) {
+    if is_dir {
+        icon(mut v, key, if open { Icon.FolderOpen } else { Icon.Folder }, size, muted)
+    } else {
+        file_kind_icon(mut v, key, file_kind(name), dark, size)
+    }
+}
+
+/// The glyph of an already classified file (cache `file_kind` per row to skip the name scan).
+pub fn file_kind_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: FileKind, dark: bool, size: f32) {
+    let color = file_kind_color(kind, dark)
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => kind.paint(mut c, 0.0, 0.0, size, color) }
+}
+
+// ---- painting into a canvas -------------------------------------------------------------------
+
+/// Strokes `icon` into `c` in the `size`-point box whose top-left corner is `(x, y)`, so several
+/// icons can share one canvas. Emits at most 40 strokes.
+pub fn Icon.paint(icon: Icon, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, color: ui.Color) {
+    let p = IconPen.new(x, y, size, color)
+    match icon {
+        .Files => {
+            p.doc(mut c, 8.0, 2.0, 12.0, 16.0, 4.5)
+            p.line(mut c, 4.0, 7.0, 4.0, 20.0)
+            p.arc(mut c, 6.0, 20.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 6.0, 22.0, 15.0, 22.0)
+        }
+        .Search => {
+            p.circle(mut c, 10.5, 10.5, 7.0)
+            p.line(mut c, 15.6, 15.6, 20.5, 20.5)
+        }
+        .Git => {
+            p.circle(mut c, 6.0, 6.0, 3.0)
+            p.line(mut c, 6.0, 9.0, 6.0, 21.0)
+            p.circle(mut c, 18.0, 18.0, 3.0)
+            p.arc(mut c, 15.0, 9.0, 9.0, 90.0, 180.0)
+        }
+        .Outline => {
+            p.line(mut c, 8.0, 6.0, 21.0, 6.0)
+            p.line(mut c, 12.0, 12.0, 21.0, 12.0)
+            p.line(mut c, 12.0, 18.0, 21.0, 18.0)
+            p.line(mut c, 3.5, 6.0, 3.5, 16.0)
+            p.arc(mut c, 5.5, 10.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 5.5, 12.0, 8.0, 12.0)
+            p.arc(mut c, 5.5, 16.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 5.5, 18.0, 8.0, 18.0)
+        }
+        .Extensions => p.puzzle(mut c)
+        .Terminal => {
+            p.path3(mut c, 4.0, 17.0, 10.0, 11.0, 4.0, 5.0)
+            p.line(mut c, 12.0, 19.0, 20.0, 19.0)
+        }
+        .Settings => p.gear(mut c, 7.0, 9.6, 3.0)
+        .Close => {
+            p.line(mut c, 6.0, 6.0, 18.0, 18.0)
+            p.line(mut c, 18.0, 6.0, 6.0, 18.0)
+        }
+        .Plus => {
+            p.line(mut c, 5.0, 12.0, 19.0, 12.0)
+            p.line(mut c, 12.0, 5.0, 12.0, 19.0)
+        }
+        .Minus => p.line(mut c, 5.0, 12.0, 19.0, 12.0)
+        .ChevronRight => p.chevron(mut c, 0.0)
+        .ChevronDown => p.chevron(mut c, 90.0)
+        .ChevronLeft => p.chevron(mut c, 180.0)
+        .ChevronUp => p.chevron(mut c, 270.0)
+        .ArrowRight => p.arrow(mut c, 0.0)
+        .ArrowDown => p.arrow(mut c, 90.0)
+        .ArrowLeft => p.arrow(mut c, 180.0)
+        .ArrowUp => p.arrow(mut c, 270.0)
+        .SplitRight => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+            p.line(mut c, 12.0, 3.0, 12.0, 21.0)
+        }
+        .SplitDown => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+            p.line(mut c, 3.0, 12.0, 21.0, 12.0)
+        }
+        .Refresh => {
+            p.arc(mut c, 12.0, 12.0, 8.0, 0.0, 300.0)
+            p.arc_head(mut c, 12.0, 12.0, 8.0, 300.0, 1.0)
+        }
+        .More => {
+            p.disc(mut c, 5.0, 12.0, 3.0)
+            p.disc(mut c, 12.0, 12.0, 3.0)
+            p.disc(mut c, 19.0, 12.0, 3.0)
+        }
+        .Check => p.path3(mut c, 4.0, 12.5, 9.5, 18.0, 20.0, 6.5)
+        .Sun => {
+            p.circle(mut c, 12.0, 12.0, 4.0)
+            for i in 0..8 {
+                let a = i.to_f32() * 45.0 * ICON_DEG
+                let cs = std.f32.cos(a)
+                let sn = std.f32.sin(a)
+                p.line(mut c, 12.0 + 7.0 * cs, 12.0 + 7.0 * sn, 12.0 + 9.5 * cs, 12.0 + 9.5 * sn)
+            }
+        }
+        .Moon => {
+            p.arc(mut c, 12.0, 12.0, 8.5, 0.0, 270.0)
+            p.arc(mut c, 18.75, 5.25, 6.97, 75.5, 194.5)
+        }
+        .Play => {
+            p.line(mut c, 7.5, 4.5, 20.0, 12.0)
+            p.line(mut c, 20.0, 12.0, 7.5, 19.5)
+            p.line(mut c, 7.5, 19.5, 7.5, 4.5)
+        }
+        .Stop => p.rrect(mut c, 5.0, 5.0, 14.0, 14.0, 2.5)
+        .Branch => p.branch(mut c)
+        .Commit => {
+            p.circle(mut c, 12.0, 12.0, 3.5)
+            p.line(mut c, 2.5, 12.0, 8.5, 12.0)
+            p.line(mut c, 15.5, 12.0, 21.5, 12.0)
+        }
+        .Sync => {
+            p.arc(mut c, 12.0, 12.0, 8.0, 195.0, 320.0)
+            p.arc_head(mut c, 12.0, 12.0, 8.0, 320.0, 1.0)
+            p.arc(mut c, 12.0, 12.0, 8.0, 15.0, 140.0)
+            p.arc_head(mut c, 12.0, 12.0, 8.0, 140.0, 1.0)
+        }
+        .Push => {
+            p.line(mut c, 5.0, 4.0, 19.0, 4.0)
+            p.line(mut c, 12.0, 8.5, 12.0, 20.0)
+            p.path3(mut c, 7.0, 13.5, 12.0, 8.5, 17.0, 13.5)
+        }
+        .Pull => {
+            p.line(mut c, 12.0, 4.0, 12.0, 15.5)
+            p.path3(mut c, 7.0, 10.5, 12.0, 15.5, 17.0, 10.5)
+            p.line(mut c, 5.0, 20.0, 19.0, 20.0)
+        }
+        .Fetch => {
+            p.arc(mut c, 9.3, 10.3, 7.0, 135.0, 340.0)
+            p.line(mut c, 15.88, 7.91, 17.5, 8.0)
+            p.arc(mut c, 17.5, 12.5, 4.5, 270.0, 410.0)
+            p.line(mut c, 12.0, 12.5, 12.0, 21.0)
+            p.path3(mut c, 8.5, 17.5, 12.0, 21.0, 15.5, 17.5)
+        }
+        .Graph => {
+            p.circle(mut c, 6.0, 5.5, 2.5)
+            p.circle(mut c, 6.0, 18.5, 2.5)
+            p.circle(mut c, 18.0, 12.0, 2.5)
+            p.line(mut c, 6.0, 8.0, 6.0, 16.0)
+            p.quad(mut c, 6.0, 8.0, 6.0, 12.0, 15.5, 12.0)
+        }
+        .Diff => {
+            p.line(mut c, 12.0, 4.0, 12.0, 13.0)
+            p.line(mut c, 7.5, 8.5, 16.5, 8.5)
+            p.line(mut c, 7.5, 18.5, 16.5, 18.5)
+        }
+        .Folder => p.folder(mut c)
+        .FolderOpen => p.folder_open(mut c)
+        .File => p.doc(mut c, 5.0, 2.0, 14.0, 20.0, 5.0)
+        .NewFile => {
+            p.doc(mut c, 5.0, 2.0, 14.0, 20.0, 5.0)
+            p.line(mut c, 12.0, 11.5, 12.0, 17.5)
+            p.line(mut c, 9.0, 14.5, 15.0, 14.5)
+        }
+        .NewFolder => {
+            p.folder(mut c)
+            p.line(mut c, 12.0, 10.5, 12.0, 16.5)
+            p.line(mut c, 9.0, 13.5, 15.0, 13.5)
+        }
+        .CollapseAll => {
+            p.path3(mut c, 7.0, 3.5, 12.0, 8.5, 17.0, 3.5)
+            p.path3(mut c, 7.0, 20.5, 12.0, 15.5, 17.0, 20.5)
+        }
+        .Locate => {
+            p.circle(mut c, 12.0, 12.0, 7.0)
+            p.circle(mut c, 12.0, 12.0, 2.5)
+            p.line(mut c, 12.0, 2.0, 12.0, 5.0)
+            p.line(mut c, 12.0, 19.0, 12.0, 22.0)
+            p.line(mut c, 2.0, 12.0, 5.0, 12.0)
+            p.line(mut c, 19.0, 12.0, 22.0, 12.0)
+        }
+        .Filter => {
+            p.line(mut c, 3.0, 4.5, 21.0, 4.5)
+            p.line(mut c, 21.0, 4.5, 14.0, 12.5)
+            p.line(mut c, 14.0, 12.5, 14.0, 19.0)
+            p.line(mut c, 14.0, 19.0, 10.0, 21.0)
+            p.line(mut c, 10.0, 21.0, 10.0, 12.5)
+            p.line(mut c, 10.0, 12.5, 3.0, 4.5)
+        }
+        .Replace => {
+            p.rrect(mut c, 3.0, 3.0, 7.5, 7.5, 1.5)
+            p.rrect(mut c, 13.5, 13.5, 7.5, 7.5, 1.5)
+            p.quad(mut c, 13.5, 6.75, 17.25, 6.75, 17.25, 10.5)
+            p.head(mut c, 17.25, 10.5, 0.0, 1.0, 2.6)
+        }
+        .ReplaceAll => {
+            p.rrect(mut c, 3.0, 3.0, 7.5, 7.5, 1.5)
+            p.rrect(mut c, 13.5, 13.5, 7.5, 7.5, 1.5)
+            p.quad(mut c, 13.5, 6.75, 17.25, 6.75, 17.25, 10.5)
+            p.head(mut c, 17.25, 10.5, 0.0, 1.0, 2.6)
+            p.quad(mut c, 6.75, 13.5, 6.75, 17.25, 10.5, 17.25)
+            p.head(mut c, 10.5, 17.25, 1.0, 0.0, 2.6)
+        }
+        .Error => {
+            p.circle(mut c, 12.0, 12.0, 9.0)
+            p.line(mut c, 9.0, 9.0, 15.0, 15.0)
+            p.line(mut c, 15.0, 9.0, 9.0, 15.0)
+        }
+        .Warning => {
+            p.line(mut c, 12.0, 3.5, 21.2, 20.0)
+            p.line(mut c, 21.2, 20.0, 2.8, 20.0)
+            p.line(mut c, 2.8, 20.0, 12.0, 3.5)
+            p.line(mut c, 12.0, 9.5, 12.0, 13.8)
+            p.dot(mut c, 12.0, 16.9)
+        }
+        .Info => p.info(mut c, 9.0)
+        .Bell => {
+            p.arc(mut c, 12.0, 8.5, 6.0, 180.0, 360.0)
+            p.line(mut c, 6.0, 8.5, 6.0, 12.5)
+            p.quad(mut c, 6.0, 12.5, 6.0, 15.2, 3.8, 17.0)
+            p.line(mut c, 3.8, 17.0, 20.2, 17.0)
+            p.quad(mut c, 20.2, 17.0, 18.0, 15.2, 18.0, 12.5)
+            p.line(mut c, 18.0, 12.5, 18.0, 8.5)
+            p.arc(mut c, 12.0, 20.0, 2.0, 30.0, 150.0)
+        }
+        .Pin => {
+            p.line(mut c, 12.0, 17.0, 12.0, 22.0)
+            p.line(mut c, 8.5, 3.0, 15.5, 3.0)
+            p.line(mut c, 9.5, 3.0, 9.5, 9.5)
+            p.line(mut c, 14.5, 3.0, 14.5, 9.5)
+            p.quad(mut c, 9.5, 9.5, 9.5, 12.5, 5.5, 14.5)
+            p.line(mut c, 5.5, 14.5, 5.5, 17.0)
+            p.line(mut c, 5.5, 17.0, 18.5, 17.0)
+            p.line(mut c, 18.5, 17.0, 18.5, 14.5)
+            p.quad(mut c, 18.5, 14.5, 14.5, 12.5, 14.5, 9.5)
+        }
+        .Trash => {
+            p.line(mut c, 3.0, 6.0, 21.0, 6.0)
+            p.line(mut c, 5.5, 6.0, 5.5, 19.5)
+            p.arc(mut c, 7.5, 19.5, 2.0, 90.0, 180.0)
+            p.line(mut c, 7.5, 21.5, 16.5, 21.5)
+            p.arc(mut c, 16.5, 19.5, 2.0, 0.0, 90.0)
+            p.line(mut c, 18.5, 19.5, 18.5, 6.0)
+            p.line(mut c, 9.0, 6.0, 9.0, 4.0)
+            p.arc(mut c, 10.5, 4.0, 1.5, 180.0, 270.0)
+            p.line(mut c, 10.5, 2.5, 13.5, 2.5)
+            p.arc(mut c, 13.5, 4.0, 1.5, 270.0, 360.0)
+            p.line(mut c, 15.0, 4.0, 15.0, 6.0)
+            p.line(mut c, 10.0, 10.5, 10.0, 17.0)
+            p.line(mut c, 14.0, 10.5, 14.0, 17.0)
+        }
+        .Discard => {
+            p.path3(mut c, 9.0, 4.0, 4.0, 9.0, 9.0, 14.0)
+            p.line(mut c, 4.0, 9.0, 14.5, 9.0)
+            p.arc(mut c, 14.5, 14.5, 5.5, 270.0, 450.0)
+            p.line(mut c, 14.5, 20.0, 11.0, 20.0)
+        }
+        .Eye => {
+            p.cubic(mut c, 2.0, 12.0, 5.0, 5.5, 19.0, 5.5, 22.0, 12.0)
+            p.cubic(mut c, 2.0, 12.0, 5.0, 18.5, 19.0, 18.5, 22.0, 12.0)
+            p.circle(mut c, 12.0, 12.0, 3.0)
+        }
+        .List => {
+            p.line(mut c, 8.5, 6.0, 21.0, 6.0)
+            p.line(mut c, 8.5, 12.0, 21.0, 12.0)
+            p.line(mut c, 8.5, 18.0, 21.0, 18.0)
+            p.dot(mut c, 3.5, 6.0)
+            p.dot(mut c, 3.5, 12.0)
+            p.dot(mut c, 3.5, 18.0)
+        }
+        .Tree => {
+            p.rrect(mut c, 3.0, 3.0, 6.0, 5.0, 1.5)
+            p.line(mut c, 6.0, 8.0, 6.0, 16.5)
+            p.arc(mut c, 8.0, 16.5, 2.0, 90.0, 180.0)
+            p.line(mut c, 8.0, 18.5, 12.0, 18.5)
+            p.line(mut c, 6.0, 12.0, 12.0, 12.0)
+            p.rrect(mut c, 12.0, 9.5, 9.0, 5.0, 1.5)
+            p.rrect(mut c, 12.0, 16.0, 9.0, 5.0, 1.5)
+        }
+        .Lightbulb => {
+            p.arc(mut c, 12.0, 9.0, 6.5, 145.0, 395.0)
+            p.quad(mut c, 6.68, 12.73, 9.0, 14.5, 9.0, 16.3)
+            p.quad(mut c, 17.32, 12.73, 15.0, 14.5, 15.0, 16.3)
+            p.line(mut c, 9.0, 16.3, 15.0, 16.3)
+            p.line(mut c, 9.5, 19.0, 14.5, 19.0)
+            p.line(mut c, 10.5, 21.5, 13.5, 21.5)
+        }
+        .ColorPalette => {
+            p.arc(mut c, 12.0, 12.0, 9.0, 90.0, 370.0)
+            p.quad(mut c, 20.86, 13.56, 20.0, 16.3, 16.5, 16.3)
+            p.line(mut c, 16.5, 16.3, 15.0, 16.3)
+            p.quad(mut c, 15.0, 16.3, 12.6, 16.6, 13.6, 18.8)
+            p.quad(mut c, 13.6, 18.8, 14.4, 21.0, 12.0, 21.0)
+            p.disc(mut c, 7.5, 11.0, 2.4)
+            p.disc(mut c, 10.0, 7.0, 2.4)
+            p.disc(mut c, 14.8, 7.0, 2.4)
+            p.disc(mut c, 17.2, 10.8, 2.4)
+        }
+        .History => {
+            p.arc(mut c, 12.0, 12.0, 9.0, 210.0, 540.0)
+            p.arc_head(mut c, 12.0, 12.0, 9.0, 210.0, -1.0)
+            p.line(mut c, 12.0, 7.5, 12.0, 12.0)
+            p.line(mut c, 12.0, 12.0, 15.5, 14.0)
+        }
+        .PanelBottom => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+            p.line(mut c, 3.0, 15.0, 21.0, 15.0)
+        }
+        .SidebarLeft => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+            p.line(mut c, 9.0, 3.0, 9.0, 21.0)
+        }
+        .Maximize => {
+            p.line(mut c, 3.0, 8.0, 3.0, 5.0)
+            p.arc(mut c, 5.0, 5.0, 2.0, 180.0, 270.0)
+            p.line(mut c, 5.0, 3.0, 8.0, 3.0)
+            p.line(mut c, 16.0, 3.0, 19.0, 3.0)
+            p.arc(mut c, 19.0, 5.0, 2.0, 270.0, 360.0)
+            p.line(mut c, 21.0, 5.0, 21.0, 8.0)
+            p.line(mut c, 21.0, 16.0, 21.0, 19.0)
+            p.arc(mut c, 19.0, 19.0, 2.0, 0.0, 90.0)
+            p.line(mut c, 19.0, 21.0, 16.0, 21.0)
+            p.line(mut c, 8.0, 21.0, 5.0, 21.0)
+            p.arc(mut c, 5.0, 19.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 3.0, 19.0, 3.0, 16.0)
+        }
+        .Keyboard => {
+            p.rrect(mut c, 2.0, 5.0, 20.0, 14.0, 2.5)
+            p.dot(mut c, 6.0, 9.0)
+            p.dot(mut c, 10.0, 9.0)
+            p.dot(mut c, 14.0, 9.0)
+            p.dot(mut c, 18.0, 9.0)
+            p.dot(mut c, 8.0, 12.5)
+            p.dot(mut c, 12.0, 12.5)
+            p.dot(mut c, 16.0, 12.5)
+            p.line(mut c, 8.0, 15.8, 16.0, 15.8)
+        }
+        .Globe => {
+            p.circle(mut c, 12.0, 12.0, 9.0)
+            p.cubic(mut c, 12.0, 3.0, 7.5, 6.5, 7.5, 17.5, 12.0, 21.0)
+            p.cubic(mut c, 12.0, 3.0, 16.5, 6.5, 16.5, 17.5, 12.0, 21.0)
+            p.line(mut c, 3.0, 12.0, 21.0, 12.0)
+        }
+        .Cube => p.cube(mut c)
+        .Server => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 7.5, 2.0)
+            p.rrect(mut c, 3.0, 13.5, 18.0, 7.5, 2.0)
+            p.dot(mut c, 7.0, 6.75)
+            p.dot(mut c, 7.0, 17.25)
+        }
+        .Download => {
+            p.line(mut c, 12.0, 3.0, 12.0, 15.0)
+            p.path3(mut c, 7.0, 10.0, 12.0, 15.0, 17.0, 10.0)
+            p.line(mut c, 3.0, 15.0, 3.0, 19.0)
+            p.arc(mut c, 5.0, 19.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 5.0, 21.0, 19.0, 21.0)
+            p.arc(mut c, 19.0, 19.0, 2.0, 0.0, 90.0)
+            p.line(mut c, 21.0, 19.0, 21.0, 15.0)
+        }
+        .Copy => {
+            p.rrect(mut c, 9.0, 9.0, 12.0, 12.0, 2.0)
+            p.arc(mut c, 5.0, 5.0, 2.0, 180.0, 270.0)
+            p.line(mut c, 5.0, 3.0, 13.0, 3.0)
+            p.arc(mut c, 13.0, 5.0, 2.0, 270.0, 360.0)
+            p.line(mut c, 15.0, 5.0, 15.0, 6.0)
+            p.line(mut c, 3.0, 5.0, 3.0, 13.0)
+            p.arc(mut c, 5.0, 13.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 5.0, 15.0, 6.0, 15.0)
+        }
+        .Edit => {
+            p.line(mut c, 4.2, 15.8, 16.5, 3.5)
+            p.line(mut c, 8.2, 19.8, 20.5, 7.5)
+            p.arc(mut c, 18.5, 5.5, 2.83, 225.0, 405.0)
+            p.line(mut c, 4.2, 15.8, 3.0, 21.0)
+            p.line(mut c, 3.0, 21.0, 8.2, 19.8)
+            p.line(mut c, 14.5, 5.5, 18.5, 9.5)
+        }
+        .Lock => p.lock(mut c)
+        .Home => {
+            p.line(mut c, 3.0, 10.5, 12.0, 3.0)
+            p.line(mut c, 12.0, 3.0, 21.0, 10.5)
+            p.line(mut c, 5.0, 8.83, 5.0, 19.5)
+            p.arc(mut c, 7.0, 19.5, 2.0, 90.0, 180.0)
+            p.line(mut c, 7.0, 21.5, 17.0, 21.5)
+            p.arc(mut c, 17.0, 19.5, 2.0, 0.0, 90.0)
+            p.line(mut c, 19.0, 19.5, 19.0, 8.83)
+            p.line(mut c, 10.0, 21.5, 10.0, 15.5)
+            p.line(mut c, 10.0, 15.5, 14.0, 15.5)
+            p.line(mut c, 14.0, 15.5, 14.0, 21.5)
+        }
+        .Image => p.picture(mut c)
+        .WordWrap => {
+            p.line(mut c, 3.0, 6.0, 21.0, 6.0)
+            p.line(mut c, 3.0, 12.0, 17.5, 12.0)
+            p.arc(mut c, 17.5, 15.0, 3.0, 270.0, 450.0)
+            p.line(mut c, 17.5, 18.0, 13.0, 18.0)
+            p.path3(mut c, 15.0, 16.0, 13.0, 18.0, 15.0, 20.0)
+            p.line(mut c, 3.0, 18.0, 9.0, 18.0)
+        }
+        .CaseSensitive => {
+            p.path3(mut c, 2.5, 17.0, 7.0, 7.0, 11.5, 17.0)
+            p.line(mut c, 4.3, 13.3, 9.7, 13.3)
+            p.circle(mut c, 17.0, 14.0, 3.0)
+            p.line(mut c, 20.0, 11.0, 20.0, 17.0)
+        }
+        .Regex => {
+            p.line(mut c, 17.0, 3.0, 17.0, 13.0)
+            p.line(mut c, 12.7, 5.5, 21.3, 10.5)
+            p.line(mut c, 12.7, 10.5, 21.3, 5.5)
+            p.disc(mut c, 6.0, 18.0, 4.0)
+        }
+        .WholeWord => {
+            p.circle(mut c, 6.5, 11.0, 2.75)
+            p.line(mut c, 9.25, 8.25, 9.25, 13.75)
+            p.circle(mut c, 16.5, 11.0, 2.75)
+            p.line(mut c, 13.75, 5.0, 13.75, 13.75)
+            p.line(mut c, 2.5, 17.0, 2.5, 19.0)
+            p.line(mut c, 2.5, 19.0, 21.5, 19.0)
+            p.line(mut c, 21.5, 19.0, 21.5, 17.0)
+        }
+        .Star => p.star(mut c)
+        .Dot => p.disc(mut c, 12.0, 12.0, 8.0)
+        .Stage => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 3.0)
+            p.line(mut c, 8.0, 12.0, 16.0, 12.0)
+            p.line(mut c, 12.0, 8.0, 12.0, 16.0)
+        }
+        .Unstage => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 3.0)
+            p.line(mut c, 8.0, 12.0, 16.0, 12.0)
+        }
+        .Hash => p.hash(mut c)
+        .ChevronsRight => {
+            p.path3(mut c, 5.5, 6.5, 11.0, 12.0, 5.5, 17.5)
+            p.path3(mut c, 12.5, 6.5, 18.0, 12.0, 12.5, 17.5)
+        }
+        .UnfoldVertical => {
+            p.path3(mut c, 7.5, 9.0, 12.0, 4.5, 16.5, 9.0)
+            p.path3(mut c, 7.5, 15.0, 12.0, 19.5, 16.5, 15.0)
+        }
+        .ExpandAll => {
+            p.path3(mut c, 7.0, 8.5, 12.0, 3.5, 17.0, 8.5)
+            p.line(mut c, 5.0, 12.0, 19.0, 12.0)
+            p.path3(mut c, 7.0, 15.5, 12.0, 20.5, 17.0, 15.5)
+        }
+        .SingleColumn => {
+            p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+            p.line(mut c, 7.0, 9.0, 17.0, 9.0)
+            p.line(mut c, 7.0, 15.0, 17.0, 15.0)
+        }
+        .OpenExternal => {
+            p.rrect(mut c, 3.5, 3.5, 17.0, 17.0, 2.5)
+            p.line(mut c, 9.0, 15.0, 16.0, 8.0)
+            p.path3(mut c, 10.5, 8.0, 16.0, 8.0, 16.0, 13.5)
+        }
+        .FoldFiles => {
+            p.path3(mut c, 7.0, 5.0, 12.0, 9.5, 17.0, 5.0)
+            p.path3(mut c, 7.0, 19.0, 12.0, 14.5, 17.0, 19.0)
+        }
+        .UnfoldFiles => {
+            p.path3(mut c, 7.0, 9.5, 12.0, 5.0, 17.0, 9.5)
+            p.path3(mut c, 7.0, 14.5, 12.0, 19.0, 17.0, 14.5)
+        }
+    }
+}
+
+/// Strokes the glyph of `kind` into `c` in the `size`-point box at `(x, y)`, in `color`
+/// (normally `file_kind_color`). Emits at most 40 strokes.
+pub fn FileKind.paint(kind: FileKind, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, color: ui.Color) {
+    let p = IconPen.new(x, y, size, color)
+    match kind {
+        .Plain => p.doc(mut c, 5.0, 2.0, 14.0, 20.0, 5.0)
+        .Text => {
+            p.doc(mut c, 5.0, 2.0, 14.0, 20.0, 5.0)
+            p.line(mut c, 8.5, 12.5, 15.5, 12.5)
+            p.line(mut c, 8.5, 16.5, 13.5, 16.5)
+        }
+        .Blood => {
+            p.line(mut c, 12.0, 3.0, 6.97, 11.22)
+            p.line(mut c, 12.0, 3.0, 17.03, 11.22)
+            p.arc(mut c, 12.0, 14.5, 6.0, 326.9, 573.1)
+            p.arc(mut c, 12.0, 14.5, 3.0, 100.0, 165.0)
+        }
+        .Rust => p.monogram(mut c, "RS")
+        .Go => p.monogram(mut c, "GO")
+        .Python => p.monogram(mut c, "PY")
+        .TypeScript => p.monogram(mut c, "TS")
+        .JavaScript => p.monogram(mut c, "JS")
+        .C => p.monogram(mut c, "C")
+        .Cpp => p.monogram(mut c, "C++")
+        .CSharp => p.monogram(mut c, "C#")
+        .Java => {
+            p.line(mut c, 5.0, 10.0, 17.0, 10.0)
+            p.quad(mut c, 5.0, 10.0, 5.0, 19.0, 11.0, 19.0)
+            p.quad(mut c, 17.0, 10.0, 17.0, 19.0, 11.0, 19.0)
+            p.arc(mut c, 17.5, 13.0, 2.5, 270.0, 450.0)
+            p.cubic(mut c, 9.0, 2.5, 10.5, 4.0, 7.5, 5.5, 9.0, 7.0)
+            p.cubic(mut c, 13.0, 2.5, 14.5, 4.0, 11.5, 5.5, 13.0, 7.0)
+            p.line(mut c, 4.0, 21.5, 18.0, 21.5)
+        }
+        .Kotlin => p.monogram(mut c, "KT")
+        .Ruby => p.monogram(mut c, "RB")
+        .Swift => p.monogram(mut c, "SW")
+        .Zig => {
+            p.line(mut c, 13.0, 2.5, 4.0, 13.5)
+            p.line(mut c, 4.0, 13.5, 11.5, 13.5)
+            p.line(mut c, 11.5, 13.5, 10.5, 21.5)
+            p.line(mut c, 10.5, 21.5, 20.0, 10.5)
+            p.line(mut c, 20.0, 10.5, 12.5, 10.5)
+            p.line(mut c, 12.5, 10.5, 13.0, 2.5)
+        }
+        .Lua => {
+            p.circle(mut c, 11.0, 13.0, 7.5)
+            p.circle(mut c, 14.0, 10.0, 2.0)
+            p.circle(mut c, 20.0, 4.0, 1.6)
+        }
+        .Php => p.monogram(mut c, "PHP")
+        .Tex => p.monogram(mut c, "TEX")
+        .Html => {
+            p.path3(mut c, 8.5, 6.5, 3.0, 12.0, 8.5, 17.5)
+            p.path3(mut c, 15.5, 6.5, 21.0, 12.0, 15.5, 17.5)
+        }
+        .Xml | .Code => {
+            p.path3(mut c, 7.5, 7.0, 2.5, 12.0, 7.5, 17.0)
+            p.path3(mut c, 16.5, 7.0, 21.5, 12.0, 16.5, 17.0)
+            p.line(mut c, 14.0, 5.0, 10.0, 19.0)
+        }
+        .Css => p.monogram(mut c, "CSS")
+        .Json => {
+            p.brace(mut c, 7.0, 1.0)
+            p.brace(mut c, 17.0, -1.0)
+        }
+        .Yaml => p.monogram(mut c, "YML")
+        .Toml => {
+            p.path3(mut c, 8.0, 5.0, 5.0, 5.0, 5.0, 19.0)
+            p.line(mut c, 5.0, 19.0, 8.0, 19.0)
+            p.path3(mut c, 16.0, 5.0, 19.0, 5.0, 19.0, 19.0)
+            p.line(mut c, 19.0, 19.0, 16.0, 19.0)
+            p.line(mut c, 9.5, 10.0, 14.5, 10.0)
+            p.line(mut c, 9.5, 14.0, 14.5, 14.0)
+        }
+        .Markdown => p.hash(mut c)
+        .Shell => {
+            p.path3(mut c, 4.0, 7.0, 9.5, 12.0, 4.0, 17.0)
+            p.line(mut c, 12.0, 17.5, 20.0, 17.5)
+        }
+        .Sql => {
+            p.half_ellipse(mut c, 12.0, 5.5, 8.0, 2.8, -1.0)
+            p.half_ellipse(mut c, 12.0, 5.5, 8.0, 2.8, 1.0)
+            p.line(mut c, 4.0, 5.5, 4.0, 18.5)
+            p.line(mut c, 20.0, 5.5, 20.0, 18.5)
+            p.half_ellipse(mut c, 12.0, 12.0, 8.0, 2.8, 1.0)
+            p.half_ellipse(mut c, 12.0, 18.5, 8.0, 2.8, 1.0)
+        }
+        .Table => {
+            p.rrect(mut c, 3.0, 3.5, 18.0, 17.0, 2.0)
+            p.line(mut c, 3.0, 9.5, 21.0, 9.5)
+            p.line(mut c, 3.0, 15.0, 21.0, 15.0)
+            p.line(mut c, 12.0, 3.5, 12.0, 20.5)
+        }
+        .Image => p.picture(mut c)
+        .Archive => {
+            p.rrect(mut c, 2.5, 3.5, 19.0, 5.0, 1.2)
+            p.line(mut c, 4.5, 8.5, 4.5, 19.0)
+            p.arc(mut c, 6.5, 19.0, 2.0, 90.0, 180.0)
+            p.line(mut c, 6.5, 21.0, 17.5, 21.0)
+            p.arc(mut c, 17.5, 19.0, 2.0, 0.0, 90.0)
+            p.line(mut c, 19.5, 19.0, 19.5, 8.5)
+            p.line(mut c, 10.0, 12.5, 14.0, 12.5)
+        }
+        .Lockfile => p.lock(mut c)
+        .Env => {
+            p.circle(mut c, 8.0, 16.0, 4.5)
+            p.line(mut c, 11.2, 12.8, 20.0, 4.0)
+            p.line(mut c, 17.0, 7.0, 19.5, 9.5)
+            p.line(mut c, 14.5, 9.5, 16.5, 11.5)
+        }
+        .Manifest => p.cube(mut c)
+        .Docker => {
+            p.line(mut c, 8.2, 8.5, 8.2, 5.0)
+            p.line(mut c, 8.2, 5.0, 11.8, 5.0)
+            p.line(mut c, 11.8, 5.0, 11.8, 8.5)
+            p.line(mut c, 4.5, 12.0, 4.5, 8.5)
+            p.line(mut c, 4.5, 8.5, 15.5, 8.5)
+            p.line(mut c, 15.5, 8.5, 15.5, 12.0)
+            p.line(mut c, 8.2, 8.5, 8.2, 12.0)
+            p.line(mut c, 11.8, 8.5, 11.8, 12.0)
+            p.line(mut c, 2.5, 12.0, 20.0, 12.0)
+            p.cubic(mut c, 2.5, 12.0, 3.0, 18.0, 8.5, 20.0, 13.0, 19.5)
+            p.quad(mut c, 13.0, 19.5, 19.5, 18.5, 20.0, 12.0)
+            p.quad(mut c, 20.0, 12.0, 20.5, 10.0, 22.0, 9.5)
+        }
+        .Git => p.branch(mut c)
+        .License => {
+            p.circle(mut c, 12.0, 9.0, 5.5)
+            p.line(mut c, 8.8, 13.4, 7.5, 21.0)
+            p.line(mut c, 7.5, 21.0, 12.0, 18.5)
+            p.line(mut c, 12.0, 18.5, 16.5, 21.0)
+            p.line(mut c, 16.5, 21.0, 15.2, 13.4)
+        }
+        .Readme => p.info(mut c, 8.5)
+        .Config => p.gear(mut c, 6.0, 8.4, 2.6)
+    }
+}
+
+// ---- shared shapes --------------------------------------------------------------------------
+
+priv fn IconPen.chevron(p: IconPen, mut c: ui.canvas.Ctx, deg: f32) {
+    p.turned(deg).path3(mut c, 9.0, 6.0, 15.0, 12.0, 9.0, 18.0)
+}
+
+priv fn IconPen.arrow(p: IconPen, mut c: ui.canvas.Ctx, deg: f32) {
+    let q = p.turned(deg)
+    q.line(mut c, 5.0, 12.0, 19.0, 12.0)
+    q.path3(mut c, 13.0, 6.0, 19.0, 12.0, 13.0, 18.0)
+}
+
+priv fn IconPen.branch(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.line(mut c, 6.0, 3.0, 6.0, 15.0)
+    p.circle(mut c, 6.0, 18.0, 3.0)
+    p.circle(mut c, 18.0, 6.0, 3.0)
+    p.arc(mut c, 9.0, 9.0, 9.0, 0.0, 90.0)
+}
+
+priv fn IconPen.info(p: IconPen, mut c: ui.canvas.Ctx, r: f32) {
+    p.circle(mut c, 12.0, 12.0, r)
+    p.line(mut c, 12.0, 11.0, 12.0, 16.5)
+    p.dot(mut c, 12.0, 7.8)
+}
+
+priv fn IconPen.lock(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.rrect(mut c, 4.5, 11.0, 15.0, 10.0, 2.0)
+    p.line(mut c, 8.0, 11.0, 8.0, 7.5)
+    p.arc(mut c, 12.0, 7.5, 4.0, 180.0, 360.0)
+    p.line(mut c, 16.0, 7.5, 16.0, 11.0)
+}
+
+priv fn IconPen.cube(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.line(mut c, 12.0, 2.5, 20.5, 7.25)
+    p.line(mut c, 20.5, 7.25, 20.5, 16.75)
+    p.line(mut c, 20.5, 16.75, 12.0, 21.5)
+    p.line(mut c, 12.0, 21.5, 3.5, 16.75)
+    p.line(mut c, 3.5, 16.75, 3.5, 7.25)
+    p.line(mut c, 3.5, 7.25, 12.0, 2.5)
+    p.line(mut c, 3.5, 7.25, 12.0, 12.0)
+    p.line(mut c, 12.0, 12.0, 20.5, 7.25)
+    p.line(mut c, 12.0, 12.0, 12.0, 21.5)
+}
+
+priv fn IconPen.picture(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.rrect(mut c, 3.0, 3.0, 18.0, 18.0, 2.0)
+    p.circle(mut c, 9.0, 9.0, 2.0)
+    p.line(mut c, 21.0, 15.0, 16.0, 10.0)
+    p.line(mut c, 16.0, 10.0, 5.0, 21.0)
+}
+
+priv fn IconPen.hash(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.line(mut c, 4.0, 9.0, 20.0, 9.0)
+    p.line(mut c, 4.0, 15.0, 20.0, 15.0)
+    p.line(mut c, 10.0, 3.0, 8.0, 21.0)
+    p.line(mut c, 16.0, 3.0, 14.0, 21.0)
+}
+
+priv fn IconPen.puzzle(p: IconPen, mut c: ui.canvas.Ctx) {
+    // A 14-unit body (3..17 x 7..21); each knob is a 2.6-unit circle whose centre sits 1.2 units
+    // outside the edge, so it meets the edge 2.3 units either side of its centre.
+    p.line(mut c, 5.0, 7.0, 7.7, 7.0)
+    p.arc(mut c, 10.0, 5.8, 2.6, 152.5, 387.5)
+    p.line(mut c, 12.3, 7.0, 15.0, 7.0)
+    p.arc(mut c, 15.0, 9.0, 2.0, 270.0, 360.0)
+    p.line(mut c, 17.0, 9.0, 17.0, 11.7)
+    p.arc(mut c, 18.2, 14.0, 2.6, 242.5, 477.5)
+    p.line(mut c, 17.0, 16.3, 17.0, 19.0)
+    p.arc(mut c, 15.0, 19.0, 2.0, 0.0, 90.0)
+    p.line(mut c, 15.0, 21.0, 5.0, 21.0)
+    p.arc(mut c, 5.0, 19.0, 2.0, 90.0, 180.0)
+    p.line(mut c, 3.0, 19.0, 3.0, 9.0)
+    p.arc(mut c, 5.0, 9.0, 2.0, 180.0, 270.0)
+}
+
+priv fn IconPen.star(p: IconPen, mut c: ui.canvas.Ctx) {
+    let cx: f32 = 12.0
+    let cy: f32 = 12.6
+    for i in 0..10 {
+        let r0: f32 = if i % 2 == 0 { 10.0 } else { 4.4 }
+        let r1: f32 = if i % 2 == 0 { 4.4 } else { 10.0 }
+        let a0 = (i.to_f32() * 36.0 - 90.0) * ICON_DEG
+        let a1 = ((i + 1).to_f32() * 36.0 - 90.0) * ICON_DEG
+        p.line(mut c, cx + r0 * std.f32.cos(a0), cy + r0 * std.f32.sin(a0), cx + r1 * std.f32.cos(a1), cy + r1 * std.f32.sin(a1))
+    }
+}
+
+// ---- the pen -------------------------------------------------------------------------------
+
+/// The 24-unit grid mapped onto one canvas box: `k` points per unit from `(ox, oy)`, an optional
+/// rotation about the grid centre (`rot` radians, with its cosine and sine), and the ink.
+@derive(Copy)
+priv struct IconPen {
+    priv k: f32
+    priv ox: f32
+    priv oy: f32
+    priv rot: f32
+    priv cs: f32
+    priv sn: f32
+    priv width: f32
+    priv ink: ui.Color
+}
+
+priv fn IconPen.new(x: f32, y: f32, size: f32, ink: ui.Color) -> IconPen {
+    IconPen { k: size / ICON_GRID, ox: x, oy: y, rot: 0.0, cs: 1.0, sn: 0.0, width: icon_stroke_width(size), ink }
+}
+
+/// `p` rotated `deg` degrees clockwise about the grid centre.
+priv fn IconPen.turned(p: IconPen, deg: f32) -> IconPen {
+    let r = deg * ICON_DEG
+    IconPen { rot: r, cs: std.f32.cos(r), sn: std.f32.sin(r), ..p }
+}
+
+priv fn IconPen.at(p: IconPen, x: f32, y: f32) -> ui.canvas.Pt {
+    let dx = x - 12.0
+    let dy = y - 12.0
+    let rx = 12.0 + dx * p.cs - dy * p.sn
+    let ry = 12.0 + dx * p.sn + dy * p.cs
+    ui.canvas.Pt.new(p.ox + rx * p.k, p.oy + ry * p.k)
+}
+
+priv fn IconPen.style(p: IconPen) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: p.width, ink: p.ink, caps: ui.CAP_ROUND }
+}
+
+priv fn IconPen.line(p: IconPen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(p.at(x0, y0), p.at(x1, y1), p.style())
+}
+
+/// Two joined segments `(x0, y0)` -> `(x1, y1)` -> `(x2, y2)`; round caps make the joint round.
+priv fn IconPen.path3(p: IconPen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    p.line(mut c, x0, y0, x1, y1)
+    p.line(mut c, x1, y1, x2, y2)
+}
+
+priv fn IconPen.quad(p: IconPen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    c.quad_bezier(p.at(x0, y0), p.at(cx, cy), p.at(x1, y1), p.style())
+}
+
+priv fn IconPen.cubic(p: IconPen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32) {
+    c.cubic_bezier(p.at(x0, y0), p.at(c1x, c1y), p.at(c2x, c2y), p.at(x1, y1), p.style())
+}
+
+/// An arc from `d0` to `d1` degrees (0 points right, 90 points down).
+priv fn IconPen.arc(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, d0: f32, d1: f32) {
+    c.arc(p.at(cx, cy), r * p.k, d0 * ICON_DEG + p.rot, d1 * ICON_DEG + p.rot, p.style())
+}
+
+priv fn IconPen.circle(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32) {
+    p.arc(mut c, cx, cy, r, 0.0, 360.0)
+}
+
+/// A filled disc `d` units across (never thinner than the stroke): one fat round-cap stroke.
+priv fn IconPen.disc(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32, d: f32) {
+    let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(d * p.k, p.width), ..p.style() }
+    c.line(p.at(cx - 0.01, cy), p.at(cx + 0.01, cy), st)
+}
+
+/// A dot one stroke across, slightly enlarged so it reads beside full strokes.
+priv fn IconPen.dot(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32) {
+    p.disc(mut c, cx, cy, p.width * 1.15 / p.k)
+}
+
+priv fn IconPen.rrect(p: IconPen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let xr = x + w
+    let yb = y + h
+    p.line(mut c, x + r, y, xr - r, y)
+    p.arc(mut c, xr - r, y + r, r, 270.0, 360.0)
+    p.line(mut c, xr, y + r, xr, yb - r)
+    p.arc(mut c, xr - r, yb - r, r, 0.0, 90.0)
+    p.line(mut c, xr - r, yb, x + r, yb)
+    p.arc(mut c, x + r, yb - r, r, 90.0, 180.0)
+    p.line(mut c, x, yb - r, x, y + r)
+    p.arc(mut c, x + r, y + r, r, 180.0, 270.0)
+}
+
+/// An arrowhead at `(ex, ey)` pointing along `(dx, dy)`, its two arms `len` units long.
+priv fn IconPen.head(p: IconPen, mut c: ui.canvas.Ctx, ex: f32, ey: f32, dx: f32, dy: f32, len: f32) {
+    let n = std.f32.sqrt(dx * dx + dy * dy)
+    if !(n > 0.0) { return }
+    let bx = -dx / n * len
+    let by = -dy / n * len
+    let cs: f32 = 0.7071
+    p.line(mut c, ex, ey, ex + bx * cs - by * cs, ey + bx * cs + by * cs)
+    p.line(mut c, ex, ey, ex + bx * cs + by * cs, ey - bx * cs + by * cs)
+}
+
+/// An arrowhead on the arc point at `deg`, pointing along increasing angles (`dir` 1) or
+/// decreasing ones (`dir` -1).
+priv fn IconPen.arc_head(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, deg: f32, dir: f32) {
+    let a = deg * ICON_DEG
+    let cs = std.f32.cos(a)
+    let sn = std.f32.sin(a)
+    p.head(mut c, cx + r * cs, cy + r * sn, -sn * dir, cs * dir, 3.6)
+}
+
+/// A paper sheet with rounded corners and a `fold`-unit dog-ear at its top right.
+priv fn IconPen.doc(p: IconPen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, fold: f32) {
+    let xr = x + w
+    let yb = y + h
+    let r: f32 = 2.0
+    p.line(mut c, x + r, y, xr - fold, y)
+    p.line(mut c, xr - fold, y, xr, y + fold)
+    p.line(mut c, xr, y + fold, xr, yb - r)
+    p.arc(mut c, xr - r, yb - r, r, 0.0, 90.0)
+    p.line(mut c, xr - r, yb, x + r, yb)
+    p.arc(mut c, x + r, yb - r, r, 90.0, 180.0)
+    p.line(mut c, x, yb - r, x, y + r)
+    p.arc(mut c, x + r, y + r, r, 180.0, 270.0)
+    p.path3(mut c, xr - fold, y, xr - fold, y + fold, xr, y + fold)
+}
+
+/// The back of a folder (4..20 tall): a tab on its top left, rounded corners.
+priv fn IconPen.folder(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.arc(mut c, 4.0, 6.0, 2.0, 180.0, 270.0)
+    p.line(mut c, 4.0, 4.0, 9.2, 4.0)
+    p.line(mut c, 9.2, 4.0, 11.5, 7.0)
+    p.line(mut c, 11.5, 7.0, 20.0, 7.0)
+    p.arc(mut c, 20.0, 9.0, 2.0, 270.0, 360.0)
+    p.line(mut c, 22.0, 9.0, 22.0, 18.0)
+    p.arc(mut c, 20.0, 18.0, 2.0, 0.0, 90.0)
+    p.line(mut c, 20.0, 20.0, 4.0, 20.0)
+    p.arc(mut c, 4.0, 18.0, 2.0, 90.0, 180.0)
+    p.line(mut c, 2.0, 18.0, 2.0, 6.0)
+}
+
+/// An open folder: the back with its front flap tilted forward.
+priv fn IconPen.folder_open(p: IconPen, mut c: ui.canvas.Ctx) {
+    p.arc(mut c, 4.0, 6.0, 2.0, 180.0, 270.0)
+    p.line(mut c, 4.0, 4.0, 9.2, 4.0)
+    p.line(mut c, 9.2, 4.0, 11.5, 7.0)
+    p.line(mut c, 11.5, 7.0, 18.0, 7.0)
+    p.arc(mut c, 18.0, 9.0, 2.0, 270.0, 360.0)
+    p.line(mut c, 20.0, 9.0, 20.0, 11.0)
+    p.line(mut c, 2.0, 6.0, 2.0, 18.0)
+    p.arc(mut c, 4.0, 18.0, 2.0, 90.0, 180.0)
+    p.line(mut c, 4.0, 20.0, 18.6, 20.0)
+    p.line(mut c, 7.4, 11.0, 21.6, 11.0)
+    p.line(mut c, 21.6, 11.0, 18.6, 20.0)
+    p.line(mut c, 7.4, 11.0, 4.2, 19.6)
+}
+
+/// A gear of six teeth between radii `r_in` and `r_out` around a `hub`-radius ring (eight teeth
+/// clog into a blob at 12-14 pt).
+priv fn IconPen.gear(p: IconPen, mut c: ui.canvas.Ctx, r_in: f32, r_out: f32, hub: f32) {
+    let cx: f32 = 12.0
+    let cy: f32 = 12.0
+    let pitch: f32 = 60.0
+    let half_in: f32 = 16.0
+    let half_out: f32 = 11.0
+    for i in 0..6 {
+        let t = i.to_f32() * pitch - 90.0
+        let a0 = (t - half_in) * ICON_DEG
+        let a1 = (t - half_out) * ICON_DEG
+        let a2 = (t + half_out) * ICON_DEG
+        let a3 = (t + half_in) * ICON_DEG
+        p.line(mut c, cx + r_in * std.f32.cos(a0), cy + r_in * std.f32.sin(a0), cx + r_out * std.f32.cos(a1), cy + r_out * std.f32.sin(a1))
+        p.arc(mut c, cx, cy, r_out, t - half_out, t + half_out)
+        p.line(mut c, cx + r_out * std.f32.cos(a2), cy + r_out * std.f32.sin(a2), cx + r_in * std.f32.cos(a3), cy + r_in * std.f32.sin(a3))
+        p.arc(mut c, cx, cy, r_in, t + half_in, t + pitch - half_in)
+    }
+    p.circle(mut c, cx, cy, hub)
+}
+
+/// Half an ellipse: the lower half for `dir` 1, the upper half for `dir` -1.
+priv fn IconPen.half_ellipse(p: IconPen, mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, dir: f32) {
+    let k: f32 = 0.5523
+    let ey = cy + ry * dir
+    p.cubic(mut c, cx - rx, cy, cx - rx, cy + k * ry * dir, cx - k * rx, ey, cx, ey)
+    p.cubic(mut c, cx, ey, cx + k * rx, ey, cx + rx, cy + k * ry * dir, cx + rx, cy)
+}
+
+/// A curly brace whose spine is at `x` and whose ends point toward `dir` (1 opens right: `{`).
+priv fn IconPen.brace(p: IconPen, mut c: ui.canvas.Ctx, x: f32, dir: f32) {
+    let e = x + 2.5 * dir
+    let tip = x - 2.0 * dir
+    p.quad(mut c, e, 4.5, x, 4.5, x, 7.0)
+    p.line(mut c, x, 7.0, x, 10.0)
+    p.quad(mut c, x, 10.0, x, 12.0, tip, 12.0)
+    p.quad(mut c, tip, 12.0, x, 12.0, x, 14.0)
+    p.line(mut c, x, 14.0, x, 17.0)
+    p.quad(mut c, x, 17.0, x, 19.5, e, 19.5)
+}
+
+/// Up to three stroked capitals (plus narrower `+` and `#`) centred on the grid; the letter box
+/// shrinks with the number of letters.
+priv fn IconPen.monogram(p: IconPen, mut c: ui.canvas.Ctx, text: str) {
+    let n = text.len()
+    if n == 0 { return }
+    let letters: u64 = 0
+    for i in 0..n {
+        if !monogram_narrow(text.byte(i)) { letters += 1 }
+    }
+    let (w, h, gap): (f32, f32, f32) = if letters <= 1 && n == 1 { (9.0, 12.5, 0.0) }
+        else if letters <= 1 { (7.5, 11.5, 1.2) }
+        else if letters == 2 { (MONO_W2, MONO_H2, MONO_GAP2) }
+        else { (5.6, 10.0, 1.1) }
+    let total: f32 = 0.0
+    for i in 0..n {
+        total += monogram_width(text.byte(i), w)
+        if i + 1 < n { total += gap }
+    }
+    let x: f32 = 12.0 - total * 0.5
+    let y: f32 = 12.0 - h * 0.5
+    for i in 0..n {
+        let ch = text.byte(i)
+        let cw = monogram_width(ch, w)
+        p.letter(mut c, ch, x, y, cw, h)
+        x += cw + gap
+    }
+}
+
+priv fn monogram_narrow(ch: u8) -> bool { ch == '+' || ch == '#' }
+
+/// The box width of `ch` in a monogram whose letters are `w` units wide.
+priv fn monogram_width(ch: u8, w: f32) -> f32 {
+    if ch == '+' { 4.6 } else if ch == '#' { 5.6 } else { w }
+}
+
+/// One stroked capital in the box `(x, y, w, h)`; unknown bytes draw nothing.
+priv fn IconPen.letter(p: IconPen, mut c: ui.canvas.Ctx, ch: u8, x: f32, y: f32, w: f32, h: f32) {
+    let xr = x + w
+    let yb = y + h
+    let xm = x + w * 0.5
+    let ym = y + h * 0.5
+    match ch {
+        'A' => {
+            p.path3(mut c, x, yb, xm, y, xr, yb)
+            p.line(mut c, x + w * 0.22, y + h * 0.64, xr - w * 0.22, y + h * 0.64)
+        }
+        'B' => {
+            let mid = y + h * 0.47
+            let ru = (mid - y) * 0.5
+            let rl = (yb - mid) * 0.5
+            let xu = xr - w * 0.08 - ru
+            p.line(mut c, x, y, x, yb)
+            p.line(mut c, x, y, xu, y)
+            p.arc(mut c, xu, y + ru, ru, 270.0, 450.0)
+            p.line(mut c, xu, mid, x, mid)
+            p.line(mut c, x, mid, xr - rl, mid)
+            p.arc(mut c, xr - rl, mid + rl, rl, 270.0, 450.0)
+            p.line(mut c, xr - rl, yb, x, yb)
+        }
+        'C' => {
+            let r = std.num.min<f32>(w, h) * 0.5
+            p.arc(mut c, xm, y + r, r, 180.0, 320.0)
+            p.line(mut c, x, y + r, x, yb - r)
+            p.arc(mut c, xm, yb - r, r, 40.0, 180.0)
+        }
+        'E' => {
+            p.line(mut c, x, y, x, yb)
+            p.line(mut c, x, y, xr, y)
+            p.line(mut c, x, ym, xr - w * 0.15, ym)
+            p.line(mut c, x, yb, xr, yb)
+        }
+        'G' => {
+            let r = std.num.min<f32>(w, h) * 0.5
+            let bar = y + h * 0.56
+            p.arc(mut c, xm, y + r, r, 180.0, 320.0)
+            p.line(mut c, x, y + r, x, yb - r)
+            p.arc(mut c, xm, yb - r, r, 0.0, 180.0)
+            p.line(mut c, xr, yb - r, xr, bar)
+            p.line(mut c, xm + w * 0.05, bar, xr, bar)
+        }
+        'H' => {
+            p.line(mut c, x, y, x, yb)
+            p.line(mut c, xr, y, xr, yb)
+            p.line(mut c, x, ym, xr, ym)
+        }
+        'J' => {
+            let r = w * 0.5
+            p.line(mut c, x + w * 0.3, y, xr, y)
+            p.line(mut c, xr, y, xr, yb - r)
+            p.arc(mut c, xm, yb - r, r, 0.0, 165.0)
+        }
+        'K' => {
+            p.line(mut c, x, y, x, yb)
+            p.line(mut c, xr, y, x, y + h * 0.62)
+            p.line(mut c, x + w * 0.36, y + h * 0.43, xr, yb)
+        }
+        'L' => p.path3(mut c, x, y, x, yb, xr, yb)
+        'M' => {
+            p.line(mut c, x, yb, x, y)
+            p.path3(mut c, x, y, xm, y + h * 0.6, xr, y)
+            p.line(mut c, xr, y, xr, yb)
+        }
+        'O' => p.rrect(mut c, x, y, w, h, std.num.min<f32>(w, h) * 0.5)
+        'P' | 'R' => {
+            let r = h * 0.27
+            p.line(mut c, x, y, x, yb)
+            p.line(mut c, x, y, xr - r, y)
+            p.arc(mut c, xr - r, y + r, r, 270.0, 450.0)
+            p.line(mut c, xr - r, y + 2.0 * r, x, y + 2.0 * r)
+            if ch == 'R' { p.line(mut c, x + w * 0.45, y + 2.0 * r, xr, yb) }
+        }
+        'S' => {
+            let r = std.num.min<f32>(h * 0.25, w * 0.5)
+            p.arc(mut c, xm, y + r, r, 90.0, 330.0)
+            p.arc(mut c, xm, yb - r, r, 270.0, 510.0)
+        }
+        'T' => {
+            p.line(mut c, x, y, xr, y)
+            p.line(mut c, xm, y, xm, yb)
+        }
+        'W' => {
+            p.path3(mut c, x, y, x + w * 0.25, yb, xm, y + h * 0.35)
+            p.path3(mut c, xm, y + h * 0.35, x + w * 0.75, yb, xr, y)
+        }
+        'X' => {
+            p.line(mut c, x, y, xr, yb)
+            p.line(mut c, xr, y, x, yb)
+        }
+        'Y' => {
+            p.path3(mut c, x, y, xm, ym, xr, y)
+            p.line(mut c, xm, ym, xm, yb)
+        }
+        '+' => {
+            let a = w * 0.5
+            p.line(mut c, xm - a, ym, xm + a, ym)
+            p.line(mut c, xm, ym - a, xm, ym + a)
+        }
+        '#' => {
+            p.line(mut c, x, y + h * 0.36, xr, y + h * 0.36)
+            p.line(mut c, x, y + h * 0.64, xr, y + h * 0.64)
+            p.line(mut c, x + w * 0.38, y + h * 0.12, x + w * 0.26, y + h * 0.88)
+            p.line(mut c, x + w * 0.74, y + h * 0.12, x + w * 0.62, y + h * 0.88)
+        }
+        _ => {}
+    }
+}
+
+// ---- file kinds ---------------------------------------------------------------------------
+
+/// The language color of `kind` for a `dark` or light theme (Winc's per-language table; Blood
+/// is a deep crimson).
+pub fn file_kind_color(kind: FileKind, dark: bool) -> ui.Color {
+    let (d, l): (u32, u32) = match kind {
+        .Plain | .Text | .Code | .Config => (0x9AA0AA, 0x5F6570),
+        .Blood => (0xE06C75, 0xB3263A),
+        .Rust => (0xE79A6C, 0xB4551E),
+        .Go => (0x6CC4DC, 0x1C7F99),
+        .Python => (0x6CA6E0, 0x2F6FB0),
+        .TypeScript => (0x6C9FE0, 0x2D62B0),
+        .JavaScript => (0xE6C35C, 0x9A7A0E),
+        .C | .Cpp => (0x8FA6D6, 0x4A65A0),
+        .CSharp => (0xA98BD9, 0x6A4BA8),
+        .Java => (0xD9876C, 0xA44A2C),
+        .Kotlin => (0xB48CE6, 0x7446B8),
+        .Ruby => (0xE5707A, 0xB02A37),
+        .Swift => (0xF08A5D, 0xC2501F),
+        .Zig => (0xF7A41D, 0xC4770B),
+        .Lua => (0x7A8CE0, 0x3F4FB0),
+        .Php => (0x9A9BD9, 0x5B5DA8),
+        .Tex => (0x6FB3A8, 0x2C7A6E),
+        .Html | .Xml => (0xE68C66, 0xB04F24),
+        .Css => (0x72A8E0, 0x2F68A8),
+        .Json => (0xE0BD6A, 0x93700F),
+        .Yaml => (0xE57373, 0xB23A3A),
+        .Toml | .Manifest => (0xD89A6A, 0x9A5A25),
+        .Markdown => (0x8FB3D9, 0x44709E),
+        .Shell => (0x8CCB84, 0x3D7F35),
+        .Sql => (0xE0A86C, 0xA86A1F),
+        .Table => (0x7CC47F, 0x2E7D32),
+        .Image => (0xC28CE0, 0x8048A8),
+        .Archive => (0xC9A26B, 0x8A6A2E),
+        .Lockfile => (0x80858F, 0x8A8F99),
+        .Env => (0xD6B85A, 0x8F7514),
+        .Docker => (0x5AA9E6, 0x1D63B8),
+        .Git => (0xF0806A, 0xC4442E),
+        .License => (0xE0BD6A, 0x93700F),
+        .Readme => (0x6CA6E0, 0x2F6FB0),
+    }
+    ui.Color.from_rgb(if dark { d } else { l }, 1.0)
+}
+
+/// Classifies the file `name` (a basename or a path, any case) by well-known file names
+/// (`Cargo.toml`, `Makefile`, `.gitignore`, `LICENSE`, `README.md`, `.env.local`, ...) and then
+/// by extension. Allocates nothing for basenames of 23 bytes or less.
+pub fn file_kind(name: str) -> FileKind {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    let base = std.text.ascii_lower_str(name[start..].clone())
+    if file_kind_by_name(base) is .Some(k) { return k }
+    let dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '.' { dot = .Some(i) }
+    }
+    let .Some(d) = dot else { return .Plain }
+    if d == 0 {
+        // A dotfile with no other extension: `.eslintrc`, `.npmrc`.
+        return if base.ends_with("rc") { .Config } else { .Plain }
+    }
+    file_kind_by_extension(base[d + 1..])
+}
+
+priv fn file_kind_by_name(base: str) -> Option<FileKind> {
+    let k: FileKind = match base {
+        "cargo.toml" | "go.mod" | "go.work" | "package.json" | "package.blood" | "workspace.blood"
+            | "pyproject.toml" | "setup.cfg" | "pom.xml" | "build.gradle" | "build.gradle.kts"
+            | "settings.gradle" | "composer.json" | "gemfile" | "deno.json" | "pubspec.yaml"
+            | "build.zig.zon" | "mix.exs" | "project.json" => .Manifest,
+        "go.sum" | "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "bun.lockb" => .Lockfile,
+        "makefile" | "gnumakefile" | "justfile" | "cmakelists.txt" | "meson.build" | "tsconfig.json"
+            | "jsconfig.json" | "rustfmt.toml" | ".rustfmt.toml" | "clippy.toml" | ".editorconfig"
+            | ".clang-format" | ".prettierrc" | ".npmrc" => .Config,
+        "dockerfile" | "containerfile" | ".dockerignore" | "docker-compose.yml" | "docker-compose.yaml"
+            | "compose.yml" | "compose.yaml" => .Docker,
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" | ".mailmap" | ".git-blame-ignore-revs" => .Git,
+        ".env" => .Env,
+        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".bash_aliases" | "pkgbuild" => .Shell,
+        "rakefile" => .Ruby,
+        "build.zig" => .Zig,
+        _ => {
+            if base.starts_with("license") || base.starts_with("licence") || base.starts_with("copying")
+                || base.starts_with("unlicense") {
+                return .Some(.License)
+            }
+            if base.starts_with("readme") { return .Some(.Readme) }
+            if base.starts_with(".env.") || base.ends_with(".env") { return .Some(.Env) }
+            if base.starts_with("dockerfile.") || base.ends_with(".dockerfile") { return .Some(.Docker) }
+            return .None
+        }
+    }
+    .Some(k)
+}
+
+priv fn file_kind_by_extension(ext: str) -> FileKind {
+    match ext {
+        "blood" => .Blood,
+        "rs" => .Rust,
+        "go" => .Go,
+        "py" | "pyi" | "pyw" | "pyx" => .Python,
+        "ts" | "tsx" | "mts" | "cts" => .TypeScript,
+        "js" | "jsx" | "mjs" | "cjs" => .JavaScript,
+        "c" | "h" => .C,
+        "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ipp" | "inl" => .Cpp,
+        "cs" | "csx" => .CSharp,
+        "java" | "class" => .Java,
+        "kt" | "kts" => .Kotlin,
+        "rb" | "rake" | "gemspec" | "erb" => .Ruby,
+        "swift" => .Swift,
+        "zig" | "zon" => .Zig,
+        "lua" | "luau" => .Lua,
+        "php" | "phtml" => .Php,
+        "tex" | "sty" | "cls" | "bib" | "ltx" | "dtx" => .Tex,
+        "html" | "htm" | "xhtml" => .Html,
+        "xml" | "xsd" | "xsl" | "xslt" | "plist" | "csproj" | "fsproj" | "vcxproj" | "svelte" | "vue" => .Xml,
+        "css" | "scss" | "sass" | "less" | "styl" => .Css,
+        "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj" | "cljs" | "scala" | "dart" | "r" | "jl" | "nim"
+            | "sol" | "elm" | "fs" | "fsx" | "pl" | "pm" | "d" | "v" | "sv" | "vhd" | "asm" | "s" | "wat"
+            | "proto" | "graphql" | "gql" | "astro" | "m" | "mm" | "f90" | "ada" | "cr" | "gd" | "odin" => .Code,
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "ipynb" | "webmanifest" => .Json,
+        "yaml" | "yml" => .Yaml,
+        "toml" => .Toml,
+        "md" | "markdown" | "mdx" | "rst" | "adoc" | "org" => .Markdown,
+        "sh" | "bash" | "zsh" | "fish" | "ksh" | "ps1" | "psm1" | "bat" | "cmd" | "nu" | "command" => .Shell,
+        "sql" | "sqlite" | "sqlite3" | "db" | "duckdb" | "psql" => .Sql,
+        "csv" | "tsv" | "xls" | "xlsx" | "ods" | "parquet" => .Table,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "icns" | "svg" | "tif" | "tiff" | "avif"
+            | "heic" | "qoi" | "ppm" | "pgm" | "psd" => .Image,
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "zst" | "7z" | "rar" | "lz4" | "br" | "jar"
+            | "war" | "whl" | "deb" | "rpm" | "apk" | "dmg" | "iso" | "crate" => .Archive,
+        "lock" | "lockb" => .Lockfile,
+        "env" => .Env,
+        "ini" | "cfg" | "conf" | "config" | "properties" | "service" | "desktop" | "editorconfig" | "mk"
+            | "cmake" | "gradle" | "nix" | "hcl" | "tf" => .Config,
+        "dockerfile" => .Docker,
+        "txt" | "text" | "log" | "out" | "pdf" | "rtf" | "nfo" => .Text,
+        _ => .Plain,
+    }
+}

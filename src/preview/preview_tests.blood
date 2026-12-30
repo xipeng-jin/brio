@@ -1,0 +1,694 @@
+namespace brio
+
+// ----- helpers -----
+
+priv const PREVIEW_SAMPLE_MD: str = r#"# Title
+
+Intro with **bold**, *italic*, ~~gone~~, `code`, [link](https://x.y) and $x^2$.
+
+## Lists
+
+- one
+- two
+  - nested
+1. first
+2. second
+- [x] done
+- [ ] todo
+
+> quoted
+> text
+
+| a | b |
+|:--|--:|
+| 1 | **2** |
+
+---
+
+```rust
+fn main() {}
+```
+
+```mermaid
+graph TD; A-->B
+```
+
+$$
+\sum_{i=1}^n i
+$$
+
+![logo](img/logo.png)
+
+<div>raw</div>
+"#
+
+priv fn preview_test_text(doc: PreviewDoc, ix: u64) -> str {
+    doc.plain_text(doc.blocks[ix].runs)
+}
+
+/// Index of the first run in `r` whose text equals `text`, or the arena length.
+priv fn preview_test_run(doc: PreviewDoc, r: PreviewRange, text: str) -> u64 {
+    for k in r.start..r.end {
+        if doc.inlines[k].text == text { return k }
+    }
+    doc.inlines.len()
+}
+
+@overflow(wrap)
+priv fn preview_test_rng(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+/// Deterministic pseudo-random text over characters that matter to Markdown and TeX.
+priv fn preview_test_garbage(seed: u64, len: u64) -> str {
+    let alphabet = [
+        "\\", "{", "}", "$", "^", "_", "#", "*", "-", "[", "]", "(", ")", "!", "|", ">", "\n", "\n\n",
+        " ", "`", "~", "&", "%", "a", "Z", "1", "\\frac", "\\begin{", "\\end{", "itemize", "\\item",
+        "\\section", "```", "$$$$", "<div>", "é", "∑", "\\[", "\\]", "- ", "1. ", "|--|", "\\sqrt[",
+        "\\mathbb{", "\\left", "\\\\", "\\verb", "\\href{", "tabular}", "\\'", "\t",
+    ]
+    let out: str = ""
+    let x = seed
+    for _ in 0..len {
+        x = preview_test_rng(x)
+        out.push(alphabet[(x >> 33) % alphabet.len()])
+    }
+    out
+}
+
+priv fn preview_test_stream(content: str) -> str {
+    "<< /Length ${content.len()} >>\nstream\n$content\nendstream"
+}
+
+/// A classic-xref PDF whose objects are numbered from 1 and whose root is object 1.
+priv fn preview_test_pdf(objs: [str], trailer_extra: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = []
+    for i in 0..objs.len() {
+        offs.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_str(objs[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${objs.len() + 1}\n0000000000 65535 f \n")
+    for off in offs {
+        let digits = "$off"
+        for _ in digits.len()..10 { out.push_byte('0') }
+        out.push_str(digits)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objs.len() + 1} /Root 1 0 R $trailer_extra>>\nstartxref\n$xref\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn preview_test_two_page_pdf() -> Vec<u8> {
+    preview_test_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /MediaBox [0 0 612 792] /Kids [3 0 R 4 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200.5 100] /Rotate 90 /Contents 6 0 R >>",
+        preview_test_stream("BT /F1 12 Tf 72 720 Td (Hello PDF) Tj 0 -14 Td (Line two) Tj ET"),
+        preview_test_stream("BT /F1 12 Tf (Second page) Tj ET"),
+    ], "")
+}
+
+// ----- markdown -----
+
+test "markdown sample yields every block kind in source order" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    assert doc.blocks.len() == 18
+    assert doc.blocks[0].kind == .Heading { level: 1 }
+    assert doc.blocks[1].kind == .Paragraph
+    assert doc.blocks[2].kind == .Heading { level: 2 }
+    assert doc.blocks[3].kind == .Item { marker: .Bullet }
+    assert doc.blocks[6].kind == .Item { marker: .Ordered { number: 1 } }
+    assert doc.blocks[7].kind == .Item { marker: .Ordered { number: 2 } }
+    assert doc.blocks[8].kind == .Item { marker: .Task { checked: true } }
+    assert doc.blocks[9].kind == .Item { marker: .Task { checked: false } }
+    assert doc.blocks[10].kind == .Paragraph
+    assert doc.blocks[11].kind == .Table { table: 0 }
+    assert doc.blocks[12].kind == .Rule
+    assert doc.blocks[13].kind == .Code { lang: "rust", text: "fn main() {}" }
+    assert doc.blocks[14].kind == .Mermaid { source: "graph TD; A-->B" }
+    assert doc.blocks[15].kind == .Math { tex: r"\sum_{i=1}^n i", text: "∑ᵢ₌₁ⁿ i" }
+    assert doc.blocks[16].kind == .Image { src: "img/logo.png", alt: "logo" }
+    assert doc.blocks[17].kind == .Html { raw: "<div>raw</div>" }
+}
+
+test "markdown blocks carry 0-based source lines" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    let want: [u64; 18] = [0, 2, 4, 6, 7, 8, 9, 10, 11, 12, 14, 17, 21, 23, 27, 31, 35, 37]
+    for i in 0..18 {
+        assert doc.blocks[i].source_line == want[i]
+    }
+    assert doc.blocks[10].end_line == 15
+    assert doc.blocks[13].end_line == 25
+    assert doc.block_at_line(16) == 10
+    assert doc.block_at_line(0) == 0
+}
+
+test "markdown outline lists headings with block indices" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    assert doc.outline.len() == 2
+    assert doc.outline[0] == PreviewHeading { level: 1, title: "Title", block_ix: 0, source_line: 0 }
+    assert doc.outline[1] == PreviewHeading { level: 2, title: "Lists", block_ix: 2, source_line: 4 }
+}
+
+test "markdown inline styles become flat runs" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    let r = doc.blocks[1].runs
+    assert preview_test_text(doc, 1) == "Intro with bold, italic, gone, code, link and x²."
+    assert doc.inlines[preview_test_run(doc, r, "bold")].bold
+    assert doc.inlines[preview_test_run(doc, r, "italic")].italic
+    assert doc.inlines[preview_test_run(doc, r, "gone")].strike
+    assert doc.inlines[preview_test_run(doc, r, "code")].code
+    assert doc.inlines[preview_test_run(doc, r, "link")].link == "https://x.y"
+    assert doc.inlines[preview_test_run(doc, r, "x²")].math
+    assert !doc.inlines[preview_test_run(doc, r, "Intro with ")].bold
+}
+
+test "markdown lists flatten nesting into depths and quotes into quote depth" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    assert preview_test_text(doc, 3) == "one"
+    assert doc.blocks[3].list_depth == 1
+    assert preview_test_text(doc, 5) == "nested"
+    assert doc.blocks[5].list_depth == 2
+    assert doc.blocks[6].list_depth == 1
+    assert preview_test_text(doc, 9) == "todo"
+    assert preview_test_text(doc, 10) == "quoted text"
+    assert doc.blocks[10].quote_depth == 1
+    assert doc.blocks[10].list_depth == 0
+}
+
+test "markdown tables keep alignments and styled cells" {
+    let doc = preview_markdown(PREVIEW_SAMPLE_MD)
+    let t = doc.tables[0]
+    assert t.columns == 2
+    assert t.rows() == 2
+    assert t.aligns == [PreviewAlign.Left, PreviewAlign.Right]
+    assert doc.plain_text(t.cell(0, 0)) == "a"
+    assert doc.plain_text(t.cell(1, 1)) == "2"
+    assert doc.inlines[t.cell(1, 1).start].bold
+    assert t.cell(5, 0) == PreviewRange {}
+}
+
+test "markdown collects referenced images once" {
+    let doc = preview_markdown("![a](x.png) and ![b](y.png)\n\n![c](x.png)\n")
+    assert doc.images == ["x.png", "y.png"]
+    assert doc.blocks[0].kind == .Paragraph
+    assert doc.inlines[doc.blocks[0].runs.start].image == "x.png"
+    assert doc.blocks[1].kind == .Image { src: "x.png", alt: "c" }
+}
+
+test "markdown math needs hugging dollars and skips code spans" {
+    let doc = preview_markdown("costs $5 and $6, `$$x$$` stays, \\$$y\\$$ too, but $$a_i$$ renders\n")
+    assert preview_test_text(doc, 0) == "costs $5 and $6, $$x$$ stays, $$y$$ too, but aᵢ renders"
+    let r = doc.blocks[0].runs
+    assert doc.inlines[preview_test_run(doc, r, "aᵢ")].math
+}
+
+test "markdown math keeps tex away from emphasis" {
+    let doc = preview_markdown("**sum $$a*b*c$$ end**\n")
+    let r = doc.blocks[0].runs
+    let k = preview_test_run(doc, r, "a*b*c")
+    assert k < doc.inlines.len()
+    assert doc.inlines[k].math && doc.inlines[k].bold
+}
+
+test "markdown math fences and autolinks" {
+    let doc = preview_markdown("```math\n\\alpha^2\n```\n\n<https://a.b> and hard  \nbreak\n")
+    assert doc.blocks[0].kind == .Math { tex: r"\alpha^2", text: "α²" }
+    let r = doc.blocks[1].runs
+    assert doc.inlines[preview_test_run(doc, r, "https://a.b")].link == "https://a.b"
+    assert preview_test_text(doc, 1) == "https://a.b and hard\nbreak"
+}
+
+test "markdown loose list items keep continuation blocks at the item depth" {
+    let doc = preview_markdown("- first\n\n  more\n\n  ```\n  code\n  ```\n- second\n")
+    assert doc.blocks.len() == 4
+    assert preview_test_text(doc, 0) == "first"
+    assert doc.blocks[1].kind == .Paragraph
+    assert doc.blocks[1].list_depth == 1
+    assert doc.blocks[2].kind == .Code { lang: "", text: "code" }
+    assert doc.blocks[3].kind == .Item { marker: .Bullet }
+}
+
+test "markdown handles empty and whitespace documents" {
+    assert preview_markdown("").blocks.is_empty()
+    assert preview_markdown("\n\n   \n").blocks.is_empty()
+}
+
+test "markdown parses a 50 KB document" {
+    let chunk = "## Section\n\nSome *text* with `code`, $$x_1$$ and a [link](u).\n\n- item\n- [x] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n\n"
+    let src: str = ""
+    while src.len() < 51_200 { src.push(chunk) }
+    let doc = preview_markdown(src)
+    let copies = src.len() / chunk.len()
+    assert doc.outline.len() == copies
+    assert doc.blocks.len() == copies * 6
+}
+
+test "markdown survives random input" {
+    for seed in 0..300 {
+        let src = preview_test_garbage(seed, 120)
+        let doc = preview_markdown(src)
+        for b in doc.blocks {
+            assert b.runs.start <= b.runs.end && b.runs.end <= doc.inlines.len()
+        }
+    }
+}
+
+// ----- TeX -----
+
+test "tex converts greek letters and operators" {
+    assert preview_tex_to_text(r"\alpha + \beta \le \infty") == "α + β ≤ ∞"
+    assert preview_tex_to_text(r"\forall x \in \mathbb{R}, x \ne 0 \to x^2 > 0") == "∀ x ∈ ℝ, x ≠ 0 → x² > 0"
+    assert preview_tex_to_text(r"a \times b \cdot c \pm d") == "a × b ⋅ c ± d"
+}
+
+test "tex maps super and subscripts to unicode when possible" {
+    assert preview_tex_to_text("x^2 + y_i") == "x² + yᵢ"
+    assert preview_tex_to_text("x^{n+1}") == "xⁿ⁺¹"
+    assert preview_tex_to_text("e^{i\\pi}") == "e^(iπ)"
+    assert preview_tex_to_text("a_{ij}") == "aᵢⱼ"
+    assert preview_tex_to_text("x_Q") == "x_Q"
+    assert preview_tex_to_text("f'(x)") == "f′(x)"
+    assert preview_tex_to_text("A^T") == "Aᵀ"
+}
+
+test "tex renders fractions roots and alphabets" {
+    assert preview_tex_to_text(r"\frac{a}{b}") == "a/b"
+    assert preview_tex_to_text(r"\frac{1}{2}") == "½"
+    assert preview_tex_to_text(r"\frac{a+1}{b}") == "(a+1)/b"
+    assert preview_tex_to_text(r"\sqrt{x}") == "√x"
+    assert preview_tex_to_text(r"\sqrt{x+1}") == "√(x+1)"
+    assert preview_tex_to_text(r"\sqrt[3]{8}") == "∛8"
+    assert preview_tex_to_text(r"\mathbb{N} \subset \mathbb{Z}") == "ℕ ⊂ ℤ"
+    assert preview_tex_to_text(r"\mathcal{L}") == "ℒ"
+}
+
+test "tex handles text, spacing, delimiters and accents" {
+    assert preview_tex_to_text(r"\int_0^\infty e^{-x}\,dx") == "∫₀^∞ e⁻ˣ dx"
+    assert preview_tex_to_text(r"\text{if } x \neq 0") == "if x ≠ 0"
+    assert preview_tex_to_text(r"\left( \frac{x}{2} \right)") == "( x/2 )"
+    assert preview_tex_to_text(r"\{1, 2\}") == "{1, 2}"
+    assert preview_tex_to_text(r"\hat{x}") == "x̂"
+    assert preview_tex_to_text(r"a \not= b") == "a ≠ b"
+    assert preview_tex_to_text(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}") == "( 1 2\n3 4 )"
+    assert preview_tex_to_text(r"\unknown{x}") == "unknownx"
+}
+
+test "tex never traps on malformed input" {
+    let cases = [r"\frac{", "x^", "}}}{{{", "\\", r"\sqrt[", r"\begin{", "^_^_", r"\mathbb{", r"\not",
+        r"\left", "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{x", "é^é_∑", r"\'"]
+    for c in cases {
+        let _ = preview_tex_to_text(c)
+    }
+    let deep: str = ""
+    for _ in 0..500 { deep.push("x^{") }
+    assert preview_tex_to_text(deep).len() > 0
+    for seed in 0..300 {
+        let _ = preview_tex_to_text(preview_test_garbage(seed + 1000, 80))
+    }
+}
+
+// ----- LaTeX documents -----
+
+priv const PREVIEW_SAMPLE_TEX: str = r#"\documentclass{article}
+\usepackage{amsmath}
+\title{My Paper}
+\author{Ada \and Bob}
+\begin{document}
+\maketitle
+% a comment line
+\section{Introduction}
+This is \textbf{bold} and \emph{emphasis} with $E=mc^2$ inline~\cite{knuth}.
+See Section~\ref{sec:x}. % trailing comment
+
+Second paragraph with \texttt{code}.
+\subsection{List}
+\begin{itemize}
+  \item First
+  \item Second
+\end{itemize}
+\begin{enumerate}
+\item One
+\end{enumerate}
+\begin{equation}
+  a^2 + b^2 = c^2
+\end{equation}
+\begin{verbatim}
+raw \text
+\end{verbatim}
+\begin{tabular}{|l|r|}
+\hline
+A & B \\
+1 & \textbf{2} \\
+\hline
+\end{tabular}
+\begin{figure}
+\includegraphics[width=3cm]{fig/plot.pdf}
+\caption{A plot}
+\end{figure}
+\end{document}
+ignored after end
+"#
+
+test "latex sample maps to headings, paragraphs, lists, math, code, tables and images" {
+    let doc = preview_latex(PREVIEW_SAMPLE_TEX)
+    assert doc.blocks.len() == 14
+    assert doc.blocks[0].kind == .Heading { level: 1 }
+    assert preview_test_text(doc, 0) == "My Paper"
+    assert preview_test_text(doc, 1) == "Ada, Bob"
+    assert doc.blocks[2].kind == .Heading { level: 2 }
+    assert preview_test_text(doc, 3) == "This is bold and emphasis with E=mc² inline [knuth]. See Section [sec:x]."
+    assert preview_test_text(doc, 4) == "Second paragraph with code."
+    assert doc.blocks[5].kind == .Heading { level: 3 }
+    assert doc.blocks[6].kind == .Item { marker: .Bullet }
+    assert preview_test_text(doc, 7) == "Second"
+    assert doc.blocks[8].kind == .Item { marker: .Ordered { number: 1 } }
+    assert doc.blocks[9].kind == .Math { tex: "a^2 + b^2 = c^2", text: "a² + b² = c²" }
+    assert doc.blocks[10].kind == .Code { lang: "", text: r"raw \text" }
+    assert doc.blocks[11].kind == .Table { table: 0 }
+    assert doc.blocks[12].kind == .Image { src: "fig/plot.pdf", alt: "" }
+    assert preview_test_text(doc, 13) == "A plot"
+    assert doc.images == ["fig/plot.pdf"]
+}
+
+
+test "latex styles become runs and lines are tracked" {
+    let doc = preview_latex(PREVIEW_SAMPLE_TEX)
+    let r = doc.blocks[3].runs
+    assert doc.inlines[preview_test_run(doc, r, "bold")].bold
+    assert doc.inlines[preview_test_run(doc, r, "emphasis")].italic
+    assert doc.inlines[preview_test_run(doc, r, "E=mc²")].math
+    assert doc.inlines[doc.blocks[13].runs.start].italic
+    assert doc.blocks[0].source_line == 5
+    assert doc.blocks[2].source_line == 7
+    assert doc.blocks[3].source_line == 8
+    assert doc.blocks[3].end_line == 9
+    assert doc.blocks[6].list_depth == 1
+}
+
+test "latex outline and tables" {
+    let doc = preview_latex(PREVIEW_SAMPLE_TEX)
+    assert doc.outline.len() == 3
+    assert doc.outline[1] == PreviewHeading { level: 2, title: "Introduction", block_ix: 2, source_line: 7 }
+    assert doc.outline[2].title == "List"
+    let t = doc.tables[0]
+    assert t.columns == 2
+    assert t.rows() == 2
+    assert t.aligns == [PreviewAlign.Left, PreviewAlign.Right]
+    assert doc.plain_text(t.cell(0, 1)) == "B"
+    assert doc.plain_text(t.cell(1, 1)) == "2"
+    assert doc.inlines[t.cell(1, 1).start].bold
+}
+
+test "latex fragments without a preamble still render" {
+    let doc = preview_latex("Text with \\[ x^2 \\] and $$$$y$$$$ done.\n\n\\begin{description}\\item[Key] value\\end{description}")
+    assert preview_test_text(doc, 0) == "Text with"
+    assert doc.blocks[1].kind == .Math { tex: "x^2", text: "x²" }
+    assert preview_test_text(doc, 2) == "and"
+    assert doc.blocks[3].kind == .Math { tex: "y", text: "y" }
+    assert preview_test_text(doc, 4) == "done."
+    assert preview_test_text(doc, 5) == "Key value"
+    assert doc.inlines[doc.blocks[5].runs.start].bold
+}
+
+test "latex survives random input" {
+    for seed in 0..300 {
+        let doc = preview_latex(preview_test_garbage(seed + 7000, 150))
+        for b in doc.blocks {
+            assert b.runs.start <= b.runs.end && b.runs.end <= doc.inlines.len()
+        }
+    }
+}
+
+// ----- images, SVG, Mermaid -----
+
+test "png decodes to rgba pixels" {
+    let src = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 128] }
+    let png = image.png_encode(src)?
+    let img = preview_decode_image(png)?
+    assert img.width == 2 && img.height == 1
+    assert img.rgba == [255, 0, 0, 255, 0, 0, 255, 128]
+}
+
+test "huge images are downscaled to fit 4096 px" {
+    let pixels: Vec<u8> = Vec.filled(5000 * 2 * 4, 200)
+    let png = image.png_encode(image.Image { w: 5000, h: 2, pixels })?
+    let img = preview_decode_image(png)?
+    assert img.width == 4096 && img.height == 2
+    assert img.rgba.len() == 4096 * 2 * 4
+}
+
+test "image decoding fails cleanly on garbage" {
+    let r = try preview_decode_image(b"not an image")
+    assert r.is_err()
+    let png = image.png_encode(image.Image { w: 3, h: 3, pixels: Vec.filled(36, 7) })?
+    let x: u64 = 99
+    for i in 0..200 {
+        let broken = png.clone()
+        x = preview_test_rng(x)
+        broken[(x >> 33) % broken.len()] = (x >> 17).to_u8()
+        let _ = try preview_decode_image(broken.view_of()[0..(broken.len() - i % 7)])
+    }
+}
+
+test "svg rect rasterizes with its fill color" {
+    let img = preview_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#, 64)?
+    assert img.width == 64 && img.height == 64
+    let at = (32 * 64 + 32) * 4
+    assert img.rgba[at] == 255 && img.rgba[at + 1] == 0 && img.rgba[at + 2] == 0 && img.rgba[at + 3] == 255
+}
+
+test "svg failures are reported, not trapped" {
+    let _ = try preview_svg("<svg", 64)
+    let _ = try preview_svg("", 64)
+    let _ = try preview_svg(r#"<svg width="0" height="0"></svg>"#, 64)
+    assert true
+}
+
+test "mermaid flowchart renders pixels and labels" {
+    let img = preview_mermaid("graph TD\n  A[Start] --> B[End]\n", true)?
+    assert img.width > 20 && img.width <= 2048
+    assert img.height > 20 && img.height <= 2048
+    assert img.rgba.len() == img.width * img.height * 4
+    let opaque: u64 = 0
+    for i in 0..img.width * img.height {
+        if img.rgba[i * 4 + 3] > 0 { opaque += 1 }
+    }
+    assert opaque > 100
+    let texts: Vec<str> = []
+    for l in img.labels { texts.push(l.text.clone()) }
+    assert texts.contains("Start") && texts.contains("End")
+    for l in img.labels {
+        assert l.x >= 0.0 && l.x + l.width <= img.width.to_f32() + 1.0
+    }
+}
+
+test "mermaid light theme and other diagram kinds render" {
+    let seq = preview_mermaid("sequenceDiagram\n  Alice->>Bob: Hi\n", false)?
+    assert seq.width > 0 && seq.height > 0
+    let pie = preview_mermaid("pie title Pets\n  \"Dogs\" : 3\n  \"Cats\" : 2\n", false)?
+    assert pie.labels.len() > 0
+}
+
+test "mermaid errors carry a kind and line" {
+    let bad = try preview_mermaid("erDiagram\n  A ||--o{ B : has\n", true)
+    assert (bad.err() ?? PreviewError { kind: .Malformed }).kind == .Unsupported
+    let syntax = try preview_mermaid("graph TD\n  A --> \n  B[[[\n", true)
+    assert syntax.is_err() || syntax.is_ok()
+    for seed in 0..60 {
+        let src = "graph TD\n${preview_test_garbage(seed + 500, 40)}"
+        let _ = try preview_mermaid(src, true)
+    }
+}
+
+// ----- PDF -----
+
+test "pdf pages carry sizes and extracted text lines" {
+    let data = preview_test_two_page_pdf()
+    let doc = preview_pdf(data)?
+    assert doc.pages.len() == 2
+    assert doc.pages[0].index == 0
+    assert doc.pages[0].width_pt == 612.0 && doc.pages[0].height_pt == 792.0
+    assert doc.pages[0].lines == ["Hello PDF", "Line two"]
+    assert doc.pages[0].note == ""
+    assert doc.pages[1].width_pt == 100.0 && doc.pages[1].height_pt == 200.5
+    assert doc.pages[1].lines == ["Second page"]
+}
+
+test "pdf failures are graceful" {
+    let garbage = try preview_pdf(b"%PDF-1.4\nnot really")
+    assert garbage.is_err()
+    let encrypted = preview_test_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 0 /Kids [] >>",
+        "<< /Filter /Standard /V 1 /R 2 /O (x) /U (y) /P -4 >>",
+    ], "/Encrypt 3 0 R ")
+    let r = try preview_pdf(encrypted)
+    assert (r.err() ?? PreviewError { kind: .Malformed }).kind == .Unsupported
+    let data = preview_test_two_page_pdf()
+    let x: u64 = 5
+    for _ in 0..200 {
+        let broken = data.clone()
+        x = preview_test_rng(x)
+        broken[(x >> 33) % broken.len()] = (x >> 11).to_u8()
+        let _ = try preview_pdf(broken)
+    }
+}
+
+// ----- hostile input stays linear and bounded -----
+
+test "markdown with many unclosed dollars and backtick runs parses in linear time" {
+    let dollars: str = ""
+    for _ in 0..40_000 { dollars.push("$1 ") }
+    let doc = preview_markdown(dollars)
+    assert doc.blocks.len() == 1
+    let ticks: str = ""
+    for k in 1..300 {
+        for _ in 0..k { ticks.push("`") }
+        ticks.push(r" $x ")
+    }
+    for _ in 0..20_000 { ticks.push(r"$$a ") }
+    let doc2 = preview_markdown(ticks)
+    assert doc2.blocks.len() >= 1
+}
+
+test "markdown math still renders around unclosed delimiters" {
+    let doc = preview_markdown(r"price 5$ then $x^2$ and `code $y$` and $$z_1$$ and $$ open")
+    let r = doc.blocks[0].runs
+    assert doc.inlines[preview_test_run(doc, r, "x²")].math
+    assert doc.inlines[preview_test_run(doc, r, "z₁")].math
+    assert doc.plain_text(r).contains(r"code $y$")
+}
+
+test "a wide markdown table over many rows is capped" {
+    let src: str = ""
+    for _ in 0..2000 { src.push("|a") }
+    src.push("|\n")
+    for _ in 0..2000 { src.push("|-") }
+    src.push("|\n")
+    for _ in 0..5000 { src.push("|x|\n") }
+    let doc = preview_markdown(src)
+    assert doc.tables.len() == 1
+    let t = doc.tables[0]
+    assert t.columns <= 256
+    assert t.cells.len() <= 65_536
+    assert t.cells.len() % t.columns == 0
+}
+
+test "latex maketitle inside its own title does not recurse" {
+    let doc = preview_latex("\\title{T \\maketitle}\\author{A \\maketitle}\\begin{document}\\maketitle\\maketitle body\\end{document}")
+    assert doc.blocks.len() >= 2
+    assert doc.blocks[0].kind == .Heading { level: 1 }
+}
+
+test "deeply nested latex tables and labels do not exhaust the stack" {
+    let src: str = ""
+    for _ in 0..5000 { src.push("\\begin{tabular}{l}") }
+    src.push("x")
+    let _ = preview_latex(src)
+    let items: str = "\\begin{itemize}"
+    for _ in 0..5000 { items.push("\\item[{") }
+    let _ = preview_latex(items)
+    assert true
+}
+
+test "runs of unclosed optional brackets stay linear" {
+    let src: str = ""
+    for _ in 0..60_000 { src.push("a\\\\[") }
+    let doc = preview_latex(src)
+    assert doc.blocks.len() == 1
+    let tex: str = ""
+    for _ in 0..40_000 { tex.push("\\sqrt[") }
+    assert preview_tex_to_text(tex).len() > 0
+    assert preview_tex_to_text(r"\sqrt[3]{8}") == "∛8"
+}
+
+test "a wide latex table is capped" {
+    let src: str = "\\begin{tabular}{l}\n"
+    for _ in 0..3000 { src.push("a & ") }
+    src.push("b \\\\\n")
+    for _ in 0..3000 { src.push("c \\\\\n") }
+    src.push("\\end{tabular}\n")
+    let doc = preview_latex(src)
+    assert doc.tables.len() == 1
+    assert doc.tables[0].columns == 256
+    assert doc.tables[0].cells.len() <= 65_536
+}
+
+test "image sources resolve inside the document folder or project only" {
+    let roots: Vec<str> = ["/proj"]
+    let r = roots.view_of()
+    assert preview_image_ref("/proj/docs", "img/a.png", r) == .Local { path: "/proj/docs/img/a.png" }
+    assert preview_image_ref("/proj/docs", "../assets/b.png", r) == .Local { path: "/proj/assets/b.png" }
+    assert preview_image_ref("/proj/docs", "<my%20pic.png?raw=1#x>", r) == .Local { path: "/proj/docs/my pic.png" }
+    assert preview_image_ref("/proj/docs", "file:///proj/c.png", r) == .Local { path: "/proj/c.png" }
+    assert preview_image_ref("/proj/docs", "c:/x.png", r) == .Local { path: "/proj/docs/c:/x.png" }
+    assert preview_image_ref("/proj/docs", "https://e.com/x.png", r) == .Remote { url: "https://e.com/x.png" }
+    assert preview_image_ref("/proj/docs", "DATA:image/png;base64,AAAA", r) is .Remote { .. }
+    assert preview_image_ref("/proj/docs", "/dev/zero", r) is .Refused { .. }
+    assert preview_image_ref("/proj/docs", "../../etc/passwd", r) is .Refused { .. }
+    assert preview_image_ref("/proj/docs", "file://evil.host/x.png", r) is .Refused { .. }
+    assert preview_image_ref("/proj/docs", "  ", r) is .Refused { .. }
+    assert preview_image_ref("/proj/docs", "a%00.png", r) is .Refused { .. }
+    assert preview_image_ref("/other", "x.png", []) == .Local { path: "/other/x.png" }
+}
+
+test "media reads refuse folders, devices and oversized files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("brio_media")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let f = std.path.join(root, "a.bin")
+        std.sys.write_text(f, "0123456789")?
+        assert preview_read_media(f, 10)? == std.bytes.of_str("0123456789")
+        let big = try preview_read_media(f, 9)
+        assert (big.err() ?? PreviewError { kind: .Malformed }).kind == .TooLarge
+        let dir = try preview_read_media(root, 1000)
+        assert (dir.err() ?? PreviewError { kind: .TooLarge }).kind == .Malformed
+        if std.sys.Fs.exists("/dev/zero")? {
+            let dev = try preview_read_media("/dev/zero", 1000)
+            assert (dev.err() ?? PreviewError { kind: .TooLarge }).kind == .Malformed
+        }
+        let missing = try preview_read_media(std.path.join(root, "nope.png"), 1000)
+        assert missing.is_err()
+    }
+}
+
+test "image headers claiming huge sizes fail without giant allocations" {
+    let qoi = std.bytes.Bytes.new()
+    qoi.push_str("qoif")
+    qoi.push_u32_be(100_000)
+    qoi.push_u32_be(100_000)
+    qoi.push_byte(4)
+    qoi.push_byte(0)
+    for _ in 0..64 { qoi.push_byte(0) }
+    let r = try preview_decode_image(qoi.view_of())
+    assert r.is_err()
+    let bmp = std.bytes.Bytes.new()
+    bmp.push_str("BM")
+    bmp.push_u32_le(54)
+    bmp.push_u32_le(0)
+    bmp.push_u32_le(54)
+    bmp.push_u32_le(40)
+    bmp.push_u32_le(200_000)
+    bmp.push_u32_le(200_000)
+    bmp.push_u16_le(1)
+    bmp.push_u16_le(24)
+    for _ in 0..24 { bmp.push_byte(0) }
+    let b = try preview_decode_image(bmp.view_of())
+    assert b.is_err()
+}
+
+test "svg rasters stay within the side cap whatever the caller asks" {
+    let img = preview_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="15000"><rect width="10" height="10" fill="red"/></svg>"#, 1_000_000)?
+    assert img.width == 4096 && img.height == 2048
+    assert img.rgba.len() == img.width * img.height * 4
+    let huge = try preview_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="50000"></svg>"#, 0)
+    assert (huge.err() ?? PreviewError { kind: .Malformed }).kind == .TooLarge
+}

@@ -1,0 +1,2870 @@
+/// Self-contained Vim modal editing engine operating directly on `Doc` and `EditorView`.
+/// Handles Normal, Insert, Visual, VisualLine, VisualBlock, CommandLine (`:`), and Search (`/`, `?`)
+/// modes, returning high-level `VimAction`s when an Ex command or search needs workbench action.
+namespace brio
+
+/// Active Vim modal editing mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum VimMode {
+    Normal
+    Insert
+    Visual
+    VisualLine
+    VisualBlock
+    CommandLine
+    SearchFwd
+    SearchBwd
+}
+
+/// Pending operator awaiting a motion, text object, or doubled line key.
+@derive(Copy, Eq, Show)
+pub enum VimOp {
+    Delete
+    Change
+    Yank
+    Indent
+    Outdent
+    Lowercase
+    Uppercase
+    ToggleCase
+}
+
+/// Stored register text with its charwise/linewise paste semantics.
+@derive(Eq, Show)
+pub struct VimRegister {
+    pub text: str
+    pub linewise: bool = false
+}
+
+/// Named buffer mark (0-based line and byte column).
+@derive(Copy, Eq, Show)
+pub struct VimMark {
+    pub name: u8
+    pub line: u64
+    pub col: u64
+}
+
+/// Result returned to the workbench after handling one key event.
+@derive(Eq, Show)
+pub enum VimAction {
+    Handled
+    PassThrough
+    Save
+    Quit
+    SaveQuit
+    ForceQuit
+    OpenFile { path: str }
+    GotoLine { line: u64 }
+    Message { text: str }
+    SearchNext { pattern: str, backward: bool }
+    ClearHighlight
+    SortLines
+}
+
+/// Complete per-editor Vim modal editing state.
+pub struct VimState {
+    pub enabled: bool = false
+    pub mode: VimMode = .Normal
+    pub count: u64 = 0
+    pub pending_op: Option<VimOp> = .None
+    pub pending_prefix: u8 = 0
+    pub pending_surround: u8 = 0
+    pub selected_reg: u8 = 0
+    pub cmd_buf: str = ""
+    pub last_search: str = ""
+    pub last_search_bwd: bool = false
+    pub last_find_char: u8 = 0
+    pub last_find_kind: u8 = 0
+    pub registers: Map<u8, VimRegister>
+    pub marks: Vec<VimMark>
+    pub recording_macro: u8 = 0
+    pub macro_buf: Vec<str>
+    pub macros: Map<u8, Vec<str>>
+    pub last_change: Vec<str>
+    pub visual_anchor: u64 = 0
+    pub relative_numbers: bool = true
+    pub status_msg: str = ""
+    priv op_count: u64 = 0
+    priv surround_obj: u8 = 0
+    priv change_buf: Vec<str> = []
+    priv insert_change: bool = false
+    priv last_macro: u8 = 0
+    priv replay_depth: u64 = 0
+    priv visual_head: u64 = 0
+}
+
+/// Maximum nested macro/dot replay depth to guard against self-recursive macros.
+priv const VIM_MAX_REPLAY_DEPTH: u64 = 8
+
+/// Constructs a fresh `VimState` in Normal mode (disabled by default until toggled on).
+pub fn VimState.new() -> VimState {
+    VimState {
+        registers: Map.new()
+        marks: []
+        macro_buf: []
+        macros: Map.new()
+        last_change: []
+    }
+}
+
+/// Status bar badge text for the current mode.
+pub fn vim_mode_badge(v: VimState) -> str {
+    match v.mode {
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual => "VISUAL"
+        .VisualLine => "V-LINE"
+        .VisualBlock => "V-BLOCK"
+        .CommandLine => ":${v.cmd_buf}"
+        .SearchFwd => "/${v.cmd_buf}"
+        .SearchBwd => "?${v.cmd_buf}"
+    }
+}
+
+/// Formats pending register, count, operator, and prefix keys for the status bar.
+pub fn vim_pending_keys(v: VimState) -> str {
+    let out: str = ""
+    if v.selected_reg != 0 {
+        out.push("\"")
+        vim_push_ascii(mut out, v.selected_reg)
+    }
+    if v.op_count > 0 { std.text.push_u64(mut out, v.op_count) }
+    if v.pending_op is .Some(op) {
+        match op {
+            .Delete => out.push("d")
+            .Change => out.push("c")
+            .Yank => out.push("y")
+            .Indent => out.push(">")
+            .Outdent => out.push("<")
+            .Lowercase => out.push("gu")
+            .Uppercase => out.push("gU")
+            .ToggleCase => out.push("g~")
+        }
+    }
+    if v.count > 0 { std.text.push_u64(mut out, v.count) }
+    if v.pending_prefix != 0 {
+        if v.pending_prefix == 'd' {
+            out.push("ds")
+        } else if v.pending_prefix == 'c' {
+            out.push("cs")
+        } else if v.pending_prefix == 'y' {
+            out.push("ys")
+        } else {
+            vim_push_ascii(mut out, v.pending_prefix)
+        }
+    }
+    if v.pending_surround != 0 {
+        if v.pending_surround != 'm' { vim_push_ascii(mut out, v.pending_surround) }
+    }
+    if v.surround_obj != 0 { vim_push_ascii(mut out, v.surround_obj) }
+    out
+}
+
+// ---- byte, UTF-8, and string helpers ------------------------------------------------------
+
+priv fn vim_push_ascii(mut s: str, b: u8) {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    s.push(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+priv fn vim_ascii_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn vim_substr(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else if to < a { a } else { to }
+    let out: str = ""
+    out.push(s[a..b])
+    out
+}
+
+priv fn vim_is_cont(b: u8) -> bool { b >= 0x80 && b < 0xC0 }
+
+priv fn vim_char_start(d: Doc, off: u64) -> u64 {
+    let n = d.len()
+    let p = if off > n { n } else { off }
+    while p > 0 && p < n && vim_is_cont(d.byte_at(p)) { p -= 1 }
+    p
+}
+
+priv fn vim_prev_char(d: Doc, off: u64) -> u64 {
+    if off == 0 { return 0 }
+    let p = off - 1
+    while p > 0 && vim_is_cont(d.byte_at(p)) { p -= 1 }
+    p
+}
+
+priv fn vim_next_char(d: Doc, off: u64) -> u64 {
+    let n = d.len()
+    if off >= n { return n }
+    let p = off + 1
+    while p < n && vim_is_cont(d.byte_at(p)) { p += 1 }
+    p
+}
+
+priv fn vim_clamp_normal(d: Doc, off: u64) -> u64 {
+    let n = d.len()
+    if n == 0 { return 0 }
+    let o = if off > n { n } else { off }
+    let line = d.line_of(o)
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    if le <= ls { return ls }
+    if o >= le { return vim_prev_char(d, le) }
+    vim_char_start(d, o)
+}
+
+priv fn vim_pop_utf8_char(mut s: str) {
+    let n = s.len()
+    if n == 0 { return }
+    let p = n - 1
+    while p > 0 && vim_is_cont(s.byte(p)) { p -= 1 }
+    s = vim_substr(s, 0, p)
+}
+
+priv fn vim_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn vim_is_horiz_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn vim_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn vim_is_lower_alpha(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn vim_is_upper_alpha(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn vim_is_alpha(b: u8) -> bool { vim_is_lower_alpha(b) || vim_is_upper_alpha(b) }
+
+priv fn vim_to_lower(b: u8) -> u8 { if vim_is_upper_alpha(b) { b + 32 } else { b } }
+
+priv fn vim_to_upper(b: u8) -> u8 { if vim_is_lower_alpha(b) { b - 32 } else { b } }
+
+priv fn vim_toggle_byte_case(b: u8) -> u8 {
+    if vim_is_lower_alpha(b) { b - 32 } else if vim_is_upper_alpha(b) { b + 32 } else { b }
+}
+
+priv fn vim_word_class(b: u8, big: bool) -> u8 {
+    if vim_is_space_byte(b) { return 0 }
+    if big { return 1 }
+    if editor_is_word_byte(b) { 1 } else { 2 }
+}
+
+priv fn vim_is_blank_line(d: Doc, line: u64) -> bool {
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    let p = ls
+    while p < le {
+        if !vim_is_horiz_space(d.byte_at(p)) { return false }
+        p += 1
+    }
+    true
+}
+
+priv fn vim_first_nonblank(d: Doc, line: u64) -> u64 {
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    let ie = editor_line_indent_end(d, line)
+    if ie >= le && le > ls { vim_prev_char(d, le) } else { ie }
+}
+
+priv fn vim_tab_size(cfg: EditorConfig) -> u64 {
+    if cfg.tab_size == 0 { 4 } else { cfg.tab_size }
+}
+
+priv fn vim_repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count { out.push_str(s) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- key extraction and macro/dot token encoding ------------------------------------------
+
+priv fn vim_is_ctrl(mods: ui.Mods) -> bool { mods.ctrl && !mods.opt }
+
+priv fn vim_is_escape(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Escape { return true }
+    if vim_is_ctrl(mods) && key is .Char { ch } && ch == '[' { return true }
+    false
+}
+
+/// Extracts an ASCII byte for Normal/Visual command dispatch (ignoring Ctrl/Cmd/Alt chords).
+priv fn vim_plain_ascii(key: ui.KeyIn, mods: ui.Mods, text: str) -> Option<u8> {
+    if mods.ctrl || mods.cmd || mods.opt { return .None }
+    if text.len() == 1 && text.byte(0) < 128 { return .Some(text.byte(0)) }
+    match key {
+        .Space => .Some(' ')
+        .Char { ch } => {
+            if ch < 128 {
+                let b = ch.to_u8()
+                if mods.shift && vim_is_lower_alpha(b) { .Some(b - 32) } else { .Some(b) }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Extracts the printable UTF-8 text carried by a key event (for Insert, CommandLine, `r<ch>`).
+priv fn vim_plain_text(key: ui.KeyIn, mods: ui.Mods, text: str) -> str {
+    if mods.ctrl || mods.cmd || mods.opt { return "" }
+    if !text.is_empty() { return text.clone() }
+    match key {
+        .Space => " "
+        .Char { ch } => {
+            if ch < 128 {
+                let b = ch.to_u8()
+                vim_ascii_str(if mods.shift && vim_is_lower_alpha(b) { b - 32 } else { b })
+            } else {
+                let buf = std.bytes.Bytes.new()
+                vim_push_scalar_utf8(mut buf, ch)
+                std.text.from_utf8_lossy(buf.view_of())
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn vim_push_scalar_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        buf.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000 {
+        buf.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFF {
+        buf.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Extracts the lowercase ASCII key of a Ctrl chord.
+priv fn vim_ctrl_ascii(key: ui.KeyIn, mods: ui.Mods, text: str) -> Option<u8> {
+    if !vim_is_ctrl(mods) { return .None }
+    match key {
+        .Char { ch } => if ch < 128 { .Some(vim_to_lower(ch.to_u8())) } else { .None }
+        _ => if text.len() == 1 && text.byte(0) < 128 { .Some(vim_to_lower(text.byte(0))) } else { .None }
+    }
+}
+
+/// Encodes one key event as a replayable token for `macro_buf` and `last_change`.
+priv fn vim_encode_key(key: ui.KeyIn, mods: ui.Mods, text: str) -> str {
+    if vim_ctrl_ascii(key, mods, text) is .Some(c) {
+        let out: str = "<C-"
+        vim_push_ascii(mut out, c)
+        out.push(">")
+        return out
+    }
+    match key {
+        .Escape => "<Esc>"
+        .Enter => "<CR>"
+        .Backspace => "<BS>"
+        .Tab => "<Tab>"
+        .Delete => "<Del>"
+        .Left => "<Left>"
+        .Right => "<Right>"
+        .Up => "<Up>"
+        .Down => "<Down>"
+        .Home => "<Home>"
+        .End => "<End>"
+        .PageUp => "<PageUp>"
+        .PageDown => "<PageDown>"
+        .Space => " "
+        .Char { .. } => vim_plain_text(key, mods, text)
+        .Insert | .F { .. } | .Hotkey { .. } => ""
+    }
+}
+
+/// Decodes a token produced by `vim_encode_key` back into `(key, mods, text)`.
+priv fn vim_decode_key(tok: str) -> (ui.KeyIn, ui.Mods, str) {
+    let none = ui.Mods {}
+    if tok == "<Esc>" { return (.Escape, none, "") }
+    if tok == "<CR>" { return (.Enter, none, "") }
+    if tok == "<BS>" { return (.Backspace, none, "") }
+    if tok == "<Tab>" { return (.Tab, none, "") }
+    if tok == "<Del>" { return (.Delete, none, "") }
+    if tok == "<Left>" { return (.Left, none, "") }
+    if tok == "<Right>" { return (.Right, none, "") }
+    if tok == "<Up>" { return (.Up, none, "") }
+    if tok == "<Down>" { return (.Down, none, "") }
+    if tok == "<Home>" { return (.Home, none, "") }
+    if tok == "<End>" { return (.End, none, "") }
+    if tok == "<PageUp>" { return (.PageUp, none, "") }
+    if tok == "<PageDown>" { return (.PageDown, none, "") }
+    if tok.len() == 5 && tok.starts_with("<C-") && tok.ends_with(">") {
+        let c = tok.byte(3)
+        return (.Char { ch: c.to_u32() }, ui.Mods { ctrl: true }, "")
+    }
+    if tok == " " { return (.Space, none, " ") }
+    if tok.len() == 1 && tok.byte(0) < 128 {
+        let b = tok.byte(0)
+        return (.Char { ch: b.to_u32() }, none, tok.clone())
+    }
+    if !tok.is_empty() {
+        let dec = std.text.decode_char(tok, 0)
+        return (.Char { ch: dec.c }, none, tok.clone())
+    }
+    (.Escape, none, "")
+}
+
+// ---- document edit helpers ----------------------------------------------------------------
+
+priv fn vim_replace_range(mut doc: Doc, mut view: EditorView, from: u64, to: u64, text: str, after_caret: u64) {
+    let before = view.sels.clone()
+    let bytes = std.bytes.of_str(text)
+    let ch: Vec<DocChange> = [DocChange { from, to, text: move bytes }]
+    let after: Vec<DocSel> = [DocSel.caret(after_caret)]
+    doc.edit(ch.view_of(), before.view_of(), after.view_of(), .Other, 0)
+    view.set_caret(after_caret)
+    view.clamp(doc.len())
+}
+
+priv fn vim_apply_edits(mut doc: Doc, mut view: EditorView, move changes: Vec<DocChange>, after_caret: u64) {
+    if doc.read_only { return }
+    if changes.len() == 0 {
+        view.set_caret(after_caret)
+        view.clamp(doc.len())
+        return
+    }
+    let before = view.sels.clone()
+    let after: Vec<DocSel> = [DocSel.caret(after_caret)]
+    doc.edit(changes.view_of(), before.view_of(), after.view_of(), .Other, 0)
+    view.set_caret(after_caret)
+    view.clamp(doc.len())
+}
+
+// ---- registers and marks ------------------------------------------------------------------
+
+priv fn vim_reg_write(mut v: VimState, text: str, linewise: bool, is_yank: bool) {
+    let target = v.selected_reg
+    v.selected_reg = 0
+    if target == '_' { return }
+    let entry = VimRegister { text: text.clone(), linewise }
+    if target == 0 || target == '"' {
+        v.registers.insert('"', VimRegister { text: text.clone(), linewise })
+        if is_yank {
+            v.registers.insert('0', entry)
+        } else if linewise {
+            v.registers.insert('1', entry)
+        }
+        return
+    }
+    if vim_is_upper_alpha(target) {
+        let low = vim_to_lower(target)
+        let combined: str = ""
+        let lw = linewise
+        if v.registers.lookup(low) is .Some(prev) {
+            combined.push(prev.text)
+            if prev.linewise || linewise { lw = true }
+        }
+        combined.push(text)
+        v.registers.insert(low, VimRegister { text: combined.clone(), linewise: lw })
+        v.registers.insert('"', VimRegister { text: combined, linewise: lw })
+    } else {
+        v.registers.insert(target, VimRegister { text: text.clone(), linewise })
+        v.registers.insert('"', entry)
+    }
+}
+
+priv fn vim_reg_read(mut v: VimState) -> Option<VimRegister> {
+    let key: u8 = if v.selected_reg == 0 { '"' } else { vim_to_lower(v.selected_reg) }
+    v.selected_reg = 0
+    if key == '_' { return .None }
+    v.registers.lookup(key)
+}
+
+priv fn vim_set_mark(mut v: VimState, doc: Doc, caret: u64, name: u8) {
+    let line = doc.line_of(caret)
+    let col = caret - doc.line_start(line)
+    for i in 0..v.marks.len() {
+        if v.marks[i].name == name {
+            v.marks[i] = VimMark { name, line, col }
+            return
+        }
+    }
+    v.marks.push(VimMark { name, line, col })
+}
+
+priv fn vim_get_mark(v: VimState, doc: Doc, name: u8, linewise: bool) -> Option<u64> {
+    for i in 0..v.marks.len() {
+        if v.marks[i].name == name {
+            let max_line = doc.line_count() - 1
+            let line = if v.marks[i].line > max_line { max_line } else { v.marks[i].line }
+            if linewise { return .Some(vim_first_nonblank(doc, line)) }
+            let ls = doc.line_start(line)
+            let le = doc.line_end(line)
+            let off = ls + v.marks[i].col
+            return .Some(if off >= le && le > ls { vim_prev_char(doc, le) } else if off > le { le } else { vim_char_start(doc, off) })
+        }
+    }
+    .None
+}
+
+// ---- motions and text objects -------------------------------------------------------------
+
+/// A resolved byte span `[from, to)` for operators, text objects, and visual actions.
+@derive(Copy, Eq)
+priv struct VimSpan {
+    priv from: u64
+    priv to: u64
+    priv linewise: bool
+}
+
+priv fn vim_effective_count(v: VimState) -> u64 {
+    let a = if v.op_count > 0 { v.op_count } else { 1 }
+    let b = if v.count > 0 { v.count } else { 1 }
+    a * b
+}
+
+priv fn vim_clear_pending(mut v: VimState) {
+    v.count = 0
+    v.op_count = 0
+    v.pending_op = .None
+    v.pending_prefix = 0
+    v.pending_surround = 0
+    v.surround_obj = 0
+}
+
+priv fn vim_motion_w(d: Doc, start: u64, count: u64, big: bool, for_op: bool, for_change: bool) -> u64 {
+    let n = d.len()
+    if n == 0 { return 0 }
+    let p = start
+    for step in 0..count {
+        if p >= n { break }
+        let line0 = d.line_of(p)
+        let le0 = d.line_end(line0)
+        let last_step = step + 1 == count
+        let c0 = vim_word_class(d.byte_at(p), big)
+        if c0 != 0 {
+            while p < n && vim_word_class(d.byte_at(p), big) == c0 {
+                p = vim_next_char(d, p)
+            }
+            if for_change && last_step { return p }
+        }
+        // Skip whitespace; for operators (`dw`), do not swallow the newline into the next line.
+        while p < n && vim_word_class(d.byte_at(p), big) == 0 {
+            let b = d.byte_at(p)
+            if for_op && last_step && (b == '\n' || b == '\r') {
+                return if p > le0 { le0 } else { p }
+            }
+            p = vim_next_char(d, p)
+            if b == '\n' && p < n && (d.byte_at(p) == '\n' || d.byte_at(p) == '\r') {
+                // Stop on blank line, matching Vim `w`.
+                break
+            }
+        }
+    }
+    if !for_op { vim_clamp_normal(d, p) } else { p }
+}
+
+priv fn vim_motion_b(d: Doc, start: u64, count: u64, big: bool) -> u64 {
+    let n = d.len()
+    if n == 0 { return 0 }
+    let p = if start > n { n } else { start }
+    for _ in 0..count {
+        if p == 0 { break }
+        p = vim_prev_char(d, p)
+        while p > 0 && vim_word_class(d.byte_at(p), big) == 0 {
+            if d.byte_at(p) == '\n' && p > 0 && d.byte_at(p - 1) == '\n' { break }
+            p = vim_prev_char(d, p)
+        }
+        let c = vim_word_class(d.byte_at(p), big)
+        if c != 0 {
+            while p > 0 {
+                let prev = vim_prev_char(d, p)
+                if vim_word_class(d.byte_at(prev), big) != c { break }
+                p = prev
+            }
+        }
+    }
+    p
+}
+
+priv fn vim_motion_e(d: Doc, start: u64, count: u64, big: bool) -> u64 {
+    let n = d.len()
+    if n == 0 { return 0 }
+    let p = start
+    for _ in 0..count {
+        if p >= n { break }
+        let next = vim_next_char(d, p)
+        if next >= n { break }
+        p = next
+        while p < n && vim_word_class(d.byte_at(p), big) == 0 {
+            p = vim_next_char(d, p)
+        }
+        if p >= n { break }
+        let c = vim_word_class(d.byte_at(p), big)
+        while true {
+            let nx = vim_next_char(d, p)
+            if nx >= n || vim_word_class(d.byte_at(nx), big) != c { break }
+            p = nx
+        }
+    }
+    vim_clamp_normal(d, p)
+}
+
+priv fn vim_move_vertical(d: Doc, mut view: EditorView, caret: u64, delta: i64, tab: u64) -> u64 {
+    let cur_line = d.line_of(caret)
+    let max_line = d.line_count() - 1
+    let target_i = cur_line.to_i64() + delta
+    let target = if target_i < 0 { 0u64 } else if target_i.to_u64() > max_line { max_line } else { target_i.to_u64() }
+    let col = view.goal_col ?? editor_col_of(d, caret, tab)
+    view.goal_col = .Some(col)
+    let off = editor_offset_at(d, target, col, tab)
+    vim_clamp_normal(d, off)
+}
+
+priv fn vim_find_char_on_line(d: Doc, caret: u64, kind: u8, ch: u8, count: u64) -> Option<u64> {
+    let line = d.line_of(caret)
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    if le <= ls { return .None }
+    let forward = kind == 'f' || kind == 't'
+    let till = kind == 't' || kind == 'T'
+    let found: Option<u64> = .None
+    if forward {
+        let p = vim_next_char(d, caret)
+        if till && p < le && d.byte_at(p) == ch { p = vim_next_char(d, p) }
+        let left = count
+        while p < le {
+            if d.byte_at(p) == ch {
+                left -= 1
+                if left == 0 {
+                    found = .Some(if till { vim_prev_char(d, p) } else { p })
+                    break
+                }
+            }
+            p = vim_next_char(d, p)
+        }
+    } else {
+        let p = caret
+        if p <= ls { return .None }
+        p = vim_prev_char(d, p)
+        if till && p > ls && d.byte_at(p) == ch { p = vim_prev_char(d, p) }
+        let left = count
+        while true {
+            if d.byte_at(p) == ch {
+                left -= 1
+                if left == 0 {
+                    found = .Some(if till { vim_next_char(d, p) } else { p })
+                    break
+                }
+            }
+            if p <= ls { break }
+            p = vim_prev_char(d, p)
+        }
+    }
+    found
+}
+
+priv fn vim_flip_find_kind(kind: u8) -> u8 {
+    if kind == 'f' { 'F' }
+    else if kind == 'F' { 'f' }
+    else if kind == 't' { 'T' }
+    else if kind == 'T' { 't' }
+    else { 0 }
+}
+
+priv fn vim_motion_para_prev(d: Doc, caret: u64, count: u64) -> u64 {
+    let line = d.line_of(caret)
+    for _ in 0..count {
+        if line == 0 { return 0 }
+        line -= 1
+        while line > 0 && vim_is_blank_line(d, line) { line -= 1 }
+        while line > 0 && !vim_is_blank_line(d, line) { line -= 1 }
+    }
+    d.line_start(line)
+}
+
+priv fn vim_motion_para_next(d: Doc, caret: u64, count: u64) -> u64 {
+    let max_line = d.line_count() - 1
+    let line = d.line_of(caret)
+    for _ in 0..count {
+        if line >= max_line { return vim_clamp_normal(d, d.line_end(max_line)) }
+        while line < max_line && vim_is_blank_line(d, line) { line += 1 }
+        while line < max_line && !vim_is_blank_line(d, line) { line += 1 }
+    }
+    d.line_start(line)
+}
+
+priv fn vim_is_bracket(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+priv fn vim_motion_match_bracket(d: Doc, caret: u64) -> Option<u64> {
+    let line = d.line_of(caret)
+    let le = d.line_end(line)
+    let at = caret
+    if at < le && !vim_is_bracket(d.byte_at(at)) {
+        // Vim `%` scans forward on the current line to find the next bracket.
+        let p = at
+        while p < le && !vim_is_bracket(d.byte_at(p)) { p += 1 }
+        if p >= le { return .None }
+        at = p
+    }
+    if at >= d.len() || !vim_is_bracket(d.byte_at(at)) { return .None }
+    if editor_match_bracket(d, at) is .Some((_, partner)) {
+        return .Some(partner)
+    }
+    .None
+}
+
+priv fn vim_find_quote_pair(d: Doc, caret: u64, q: u8) -> Option<(u64, u64)> {
+    let line = d.line_of(caret)
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    let positions: Vec<u64> = []
+    let p = ls
+    while p < le {
+        let b = d.byte_at(p)
+        if b == '\\' && p + 1 < le {
+            p += 2
+            continue
+        }
+        if b == q { positions.push(p) }
+        p += 1
+    }
+    let m = positions.len()
+    if m < 2 { return .None }
+    // Prefer a pair enclosing `caret`; otherwise the first pair starting after `caret`.
+    let i: u64 = 0
+    while i + 1 < m {
+        let open = positions[i]
+        let close = positions[i + 1]
+        if caret >= open && caret <= close { return .Some((open, close)) }
+        i += 2
+    }
+    let j: u64 = 0
+    while j + 1 < m {
+        let open = positions[j]
+        let close = positions[j + 1]
+        if open >= caret { return .Some((open, close)) }
+        j += 2
+    }
+    .None
+}
+
+priv fn vim_find_delim_pair(d: Doc, caret: u64, open_b: u8, close_b: u8, count: u64) -> Option<(u64, u64)> {
+    let n = d.len()
+    if n == 0 { return .None }
+    let budget: u64 = 200_000
+    // Start search at caret; if caret isn't inside a pair, look forward on the current line.
+    let anchor = caret
+    let open_pos: Option<u64> = .None
+    if anchor < n && d.byte_at(anchor) == open_b && count == 1 {
+        open_pos = .Some(anchor)
+    } else {
+        let depth: i64 = 0
+        let left = count
+        let p = anchor
+        let steps: u64 = 0
+        if p < n && d.byte_at(p) == close_b {
+            // Cursor sits on closing delimiter: step left to find its opener.
+            if p == 0 { return .None }
+            p -= 1
+        }
+        while steps < budget {
+            if p < n {
+                let b = d.byte_at(p)
+                if b == close_b && p != anchor {
+                    depth += 1
+                } else if b == open_b {
+                    if depth == 0 {
+                        left -= 1
+                        if left == 0 {
+                            open_pos = .Some(p)
+                            break
+                        }
+                    } else {
+                        depth -= 1
+                    }
+                }
+            }
+            if p == 0 { break }
+            p -= 1
+            steps += 1
+        }
+        if open_pos is .None {
+            // Fallback: scan forward on the same line for an opening delimiter.
+            let line = d.line_of(anchor)
+            let le = d.line_end(line)
+            let q = anchor
+            while q < le {
+                if d.byte_at(q) == open_b {
+                    open_pos = .Some(q)
+                    break
+                }
+                q += 1
+            }
+        }
+    }
+    let .Some(op) = open_pos else { return .None }
+    let depth: i64 = 0
+    let p = op
+    let steps: u64 = 0
+    while p < n && steps < budget {
+        let b = d.byte_at(p)
+        if b == open_b {
+            depth += 1
+        } else if b == close_b {
+            depth -= 1
+            if depth == 0 { return .Some((op, p)) }
+        }
+        p += 1
+        steps += 1
+    }
+    .None
+}
+
+priv fn vim_text_object_word(d: Doc, caret: u64, inner: bool, big: bool) -> Option<VimSpan> {
+    let n = d.len()
+    if n == 0 { return .None }
+    let pos = if caret >= n { vim_prev_char(d, n) } else { caret }
+    let line = d.line_of(pos)
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    if le <= ls { return .None }
+    let cls = vim_word_class(d.byte_at(pos), big)
+    let a = pos
+    while a > ls {
+        let prev = vim_prev_char(d, a)
+        if vim_word_class(d.byte_at(prev), big) != cls { break }
+        a = prev
+    }
+    let b = vim_next_char(d, pos)
+    while b < le && vim_word_class(d.byte_at(b), big) == cls {
+        b = vim_next_char(d, b)
+    }
+    if !inner && cls != 0 {
+        let b2 = b
+        while b2 < le && vim_is_horiz_space(d.byte_at(b2)) { b2 += 1 }
+        if b2 > b {
+            b = b2
+        } else {
+            while a > ls && vim_is_horiz_space(d.byte_at(a - 1)) { a -= 1 }
+        }
+    }
+    .Some(VimSpan { from: a, to: b, linewise: false })
+}
+
+priv fn vim_text_object_para(d: Doc, caret: u64, inner: bool) -> Option<VimSpan> {
+    let lc = d.line_count()
+    let line = d.line_of(caret)
+    let blank = vim_is_blank_line(d, line)
+    let first = line
+    while first > 0 && vim_is_blank_line(d, first - 1) == blank { first -= 1 }
+    let last = line
+    while last + 1 < lc && vim_is_blank_line(d, last + 1) == blank { last += 1 }
+    if !inner {
+        if last + 1 < lc && vim_is_blank_line(d, last + 1) != blank {
+            while last + 1 < lc && vim_is_blank_line(d, last + 1) != blank { last += 1 }
+        } else if first > 0 && vim_is_blank_line(d, first - 1) != blank {
+            while first > 0 && vim_is_blank_line(d, first - 1) != blank { first -= 1 }
+        }
+    }
+    .Some(VimSpan { from: d.line_start(first), to: d.line_end(last), linewise: true })
+}
+
+priv fn vim_text_object(d: Doc, caret: u64, inner: bool, obj: u8, count: u64) -> Option<VimSpan> {
+    if obj == 'w' { return vim_text_object_word(d, caret, inner, false) }
+    if obj == 'W' { return vim_text_object_word(d, caret, inner, true) }
+    if obj == 'p' { return vim_text_object_para(d, caret, inner) }
+    if obj == '"' || obj == '\'' || obj == '`' {
+        let .Some((op, cl)) = vim_find_quote_pair(d, caret, obj) else { return .None }
+        return if inner {
+            .Some(VimSpan { from: op + 1, to: cl, linewise: false })
+        } else {
+            .Some(VimSpan { from: op, to: cl + 1, linewise: false })
+        }
+    }
+    let (ob, cb): (u8, u8) = if obj == '(' || obj == ')' || obj == 'b' { ('(', ')') }
+        else if obj == '[' || obj == ']' { ('[', ']') }
+        else if obj == '{' || obj == '}' || obj == 'B' { ('{', '}') }
+        else if obj == '<' || obj == '>' { ('<', '>') }
+        else { return .None }
+    let .Some((op, cl)) = vim_find_delim_pair(d, caret, ob, cb, count) else { return .None }
+    if inner {
+        .Some(VimSpan { from: op + 1, to: cl, linewise: false })
+    } else {
+        .Some(VimSpan { from: op, to: cl + 1, linewise: false })
+    }
+}
+
+// ---- operators and single-key edits -------------------------------------------------------
+
+/// Expands a line range `[first_line, last_line]` into `(del_from, del_to, yanked_text, after_caret)`.
+priv fn vim_line_delete_bounds(d: Doc, first_line: u64, last_line: u64) -> (u64, u64, str, u64) {
+    let lc = d.line_count()
+    let ls = d.line_start(first_line)
+    let le = d.line_end(last_line)
+    let yanked = d.text_range(ls, le)
+    if last_line + 1 < lc {
+        let next_ls = d.line_start(last_line + 1)
+        return (ls, next_ls, yanked, ls)
+    }
+    if first_line > 0 {
+        let prev_le = d.line_end(first_line - 1)
+        let prev_ls = d.line_start(first_line - 1)
+        return (prev_le, d.len(), yanked, prev_ls)
+    }
+    (0, d.len(), yanked, 0)
+}
+
+priv fn vim_transform_ascii_case(text: str, mode: u8) -> str {
+    let n = text.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = text.byte(i)
+        let out_b = if mode == 'l' { vim_to_lower(b) }
+            else if mode == 'u' { vim_to_upper(b) }
+            else { vim_toggle_byte_case(b) }
+        buf.push_byte(out_b)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Applies `op` to `span`. Returns `true` if `doc` was mutated (for dot repeat).
+priv fn vim_apply_op(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, op: VimOp, span: VimSpan) -> bool {
+    let lo = if span.from <= span.to { span.from } else { span.to }
+    let hi = if span.from <= span.to { span.to } else { span.from }
+    let first_line = doc.line_of(lo)
+    let last_line = doc.line_of(if hi > lo && span.linewise { hi } else if hi > lo { hi - 1 } else { hi })
+    match op {
+        .Yank => {
+            if span.linewise {
+                let text = doc.text_range(doc.line_start(first_line), doc.line_end(last_line))
+                vim_reg_write(mut v, text, true, true)
+                view.set_caret(vim_clamp_normal(doc, doc.line_start(first_line)))
+            } else {
+                let text = doc.text_range(lo, hi)
+                vim_reg_write(mut v, text, false, true)
+                view.set_caret(vim_clamp_normal(doc, lo))
+            }
+            false
+        }
+        .Delete => {
+            if span.linewise {
+                let (df, dt, yanked, after) = vim_line_delete_bounds(doc, first_line, last_line)
+                vim_reg_write(mut v, yanked, true, false)
+                vim_replace_range(mut doc, mut view, df, dt, "", after)
+                let nl = doc.line_of(view.caret())
+                view.set_caret(vim_first_nonblank(doc, nl))
+            } else {
+                let yanked = doc.text_range(lo, hi)
+                vim_reg_write(mut v, yanked, false, false)
+                vim_replace_range(mut doc, mut view, lo, hi, "", lo)
+                view.set_caret(vim_clamp_normal(doc, view.caret()))
+            }
+            true
+        }
+        .Change => {
+            if span.linewise {
+                let ls = doc.line_start(first_line)
+                let le = doc.line_end(last_line)
+                let yanked = doc.text_range(ls, le)
+                vim_reg_write(mut v, yanked, true, false)
+                let ie = editor_line_indent_end(doc, first_line)
+                let indent = doc.text_range(ls, ie)
+                let after = ls + indent.len()
+                vim_replace_range(mut doc, mut view, ls, le, indent, after)
+            } else {
+                let yanked = doc.text_range(lo, hi)
+                vim_reg_write(mut v, yanked, false, false)
+                vim_replace_range(mut doc, mut view, lo, hi, "", lo)
+            }
+            doc.seal_undo()
+            v.mode = .Insert
+            true
+        }
+        .Indent | .Outdent => {
+            let outdent = op == .Outdent
+            view.set_sel(DocSel { anchor: doc.line_start(first_line), head: doc.line_end(last_line) })
+            editor_indent_lines(mut doc, mut view, outdent, cfg, 0)
+            view.set_caret(vim_first_nonblank(doc, first_line))
+            true
+        }
+        .Lowercase | .Uppercase | .ToggleCase => {
+            let mode: u8 = if op == .Lowercase { 'l' } else if op == .Uppercase { 'u' } else { 't' }
+            let a = if span.linewise { doc.line_start(first_line) } else { lo }
+            let b = if span.linewise { doc.line_end(last_line) } else { hi }
+            let orig = doc.text_range(a, b)
+            let rep = vim_transform_ascii_case(orig, mode)
+            vim_replace_range(mut doc, mut view, a, b, rep, a)
+            view.set_caret(vim_clamp_normal(doc, a))
+            true
+        }
+    }
+}
+
+priv fn vim_paste(mut v: VimState, mut doc: Doc, mut view: EditorView, after: bool, count: u64) -> bool {
+    let .Some(reg) = vim_reg_read(mut v) else { return false }
+    let nl = doc.newline()
+    let caret = view.caret()
+    let line = doc.line_of(caret)
+    if reg.linewise {
+        let block = std.bytes.Bytes.new()
+        for k in 0..count {
+            if k > 0 { block.push_str(nl) }
+            block.push_str(reg.text)
+        }
+        let body = std.text.from_utf8_lossy(block.view_of())
+        if after {
+            let le = doc.line_end(line)
+            let ins: str = ""
+            ins.push(nl)
+            ins.push(body)
+            vim_replace_range(mut doc, mut view, le, le, ins, le + nl.len())
+            let new_line = doc.line_of(view.caret())
+            view.set_caret(vim_first_nonblank(doc, new_line))
+        } else {
+            let ls = doc.line_start(line)
+            let ins: str = ""
+            ins.push(body)
+            ins.push(nl)
+            vim_replace_range(mut doc, mut view, ls, ls, ins, ls)
+            view.set_caret(vim_first_nonblank(doc, line))
+        }
+        return true
+    }
+    let body = vim_repeat_str(reg.text, count)
+    let le = doc.line_end(line)
+    let pos = if after && caret < le { vim_next_char(doc, caret) } else { caret }
+    vim_replace_range(mut doc, mut view, pos, pos, body, pos)
+    let final_pos = if body.len() > 0 { vim_prev_char(doc, pos + body.len()) } else { pos }
+    view.set_caret(vim_clamp_normal(doc, final_pos))
+    true
+}
+
+priv fn vim_open_line(mut doc: Doc, mut view: EditorView, below: bool) {
+    let caret = view.caret()
+    let line = doc.line_of(caret)
+    let ls = doc.line_start(line)
+    let le = doc.line_end(line)
+    let ie = editor_line_indent_end(doc, line)
+    let indent = doc.text_range(ls, ie)
+    let nl = doc.newline()
+    if below {
+        let ins: str = ""
+        ins.push(nl)
+        ins.push(indent)
+        let after = le + ins.len()
+        vim_replace_range(mut doc, mut view, le, le, ins, after)
+    } else {
+        let ins: str = ""
+        ins.push(indent)
+        ins.push(nl)
+        let after = ls + indent.len()
+        vim_replace_range(mut doc, mut view, ls, ls, ins, after)
+    }
+    doc.seal_undo()
+}
+
+priv fn vim_join_lines(mut doc: Doc, mut view: EditorView, first_line: u64, last_line: u64) -> bool {
+    let lc = doc.line_count()
+    let hi = if last_line >= lc { lc - 1 } else { last_line }
+    if first_line >= hi { return false }
+    let changes: Vec<DocChange> = []
+    let land_pos = doc.line_end(first_line)
+    for l in first_line..hi {
+        let le = doc.line_end(l)
+        let next_le = doc.line_end(l + 1)
+        let next_ie = editor_line_indent_end(doc, l + 1)
+        let need_space = le > doc.line_start(l) && next_ie < next_le && !vim_is_horiz_space(doc.byte_at(le - 1))
+        let rep: Vec<u8> = if need_space { [' '] } else { [] }
+        changes.push(DocChange { from: le, to: next_ie, text: move rep })
+    }
+    vim_apply_edits(mut doc, mut view, move changes, land_pos)
+    view.set_caret(vim_clamp_normal(doc, view.caret()))
+    true
+}
+
+priv fn vim_inc_dec(mut doc: Doc, mut view: EditorView, delta: i64) -> bool {
+    let caret = view.caret()
+    let line = doc.line_of(caret)
+    let ls = doc.line_start(line)
+    let le = doc.line_end(line)
+    if le <= ls { return false }
+    // Find number under cursor or next number on the current line.
+    let p = caret
+    let num_start: Option<u64> = .None
+    if p < le && vim_is_digit(d_byte(doc, p)) {
+        let a = p
+        while a > ls && vim_is_digit(doc.byte_at(a - 1)) { a -= 1 }
+        if a > ls && doc.byte_at(a - 1) == '-' { a -= 1 }
+        num_start = .Some(a)
+    } else if p < le && doc.byte_at(p) == '-' && p + 1 < le && vim_is_digit(doc.byte_at(p + 1)) {
+        num_start = .Some(p)
+    } else {
+        let q = p
+        while q < le {
+            let b = doc.byte_at(q)
+            if b == '-' && q + 1 < le && vim_is_digit(doc.byte_at(q + 1)) {
+                num_start = .Some(q)
+                break
+            }
+            if vim_is_digit(b) {
+                num_start = .Some(q)
+                break
+            }
+            q += 1
+        }
+    }
+    let .Some(a) = num_start else { return false }
+    let b = a
+    if doc.byte_at(b) == '-' { b += 1 }
+    while b < le && vim_is_digit(doc.byte_at(b)) { b += 1 }
+    let raw = doc.text_range(a, b)
+    let val = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    let next_val = val + delta
+    let rep: str = ""
+    std.text.push_i64(mut rep, next_val)
+    let land = if rep.len() > 0 { a + rep.len() - 1 } else { a }
+    vim_replace_range(mut doc, mut view, a, b, rep, land)
+    true
+}
+
+priv fn d_byte(d: Doc, off: u64) -> u8 { d.byte_at(off) }
+
+// ---- surround (ds, cs, ys) ----------------------------------------------------------------
+
+priv fn vim_surround_pair(ch: u8) -> (u8, u8) {
+    if ch == '(' || ch == ')' || ch == 'b' { ('(', ')') }
+    else if ch == '[' || ch == ']' { ('[', ']') }
+    else if ch == '{' || ch == '}' || ch == 'B' { ('{', '}') }
+    else if ch == '<' || ch == '>' { ('<', '>') }
+    else { (ch, ch) }
+}
+
+priv fn vim_find_surround(d: Doc, caret: u64, ch: u8) -> Option<(u64, u64)> {
+    let (ob, cb) = vim_surround_pair(ch)
+    if ob == cb {
+        vim_find_quote_pair(d, caret, ob)
+    } else {
+        vim_find_delim_pair(d, caret, ob, cb, 1)
+    }
+}
+
+priv fn vim_delete_surround(mut doc: Doc, mut view: EditorView, ch: u8) -> bool {
+    let .Some((op, cl)) = vim_find_surround(doc, view.caret(), ch) else { return false }
+    if cl <= op { return false }
+    let changes: Vec<DocChange> = [
+        DocChange { from: op, to: op + 1, text: [] },
+        DocChange { from: cl, to: cl + 1, text: [] },
+    ]
+    vim_apply_edits(mut doc, mut view, move changes, op)
+    view.set_caret(vim_clamp_normal(doc, op))
+    true
+}
+
+priv fn vim_change_surround(mut doc: Doc, mut view: EditorView, old_ch: u8, new_ch: u8) -> bool {
+    let .Some((op, cl)) = vim_find_surround(doc, view.caret(), old_ch) else { return false }
+    if cl <= op { return false }
+    let (nob, ncb) = vim_surround_pair(new_ch)
+    let changes: Vec<DocChange> = [
+        DocChange { from: op, to: op + 1, text: [nob] },
+        DocChange { from: cl, to: cl + 1, text: [ncb] },
+    ]
+    vim_apply_edits(mut doc, mut view, move changes, op)
+    true
+}
+
+priv fn vim_add_surround(mut doc: Doc, mut view: EditorView, kind: u8, obj: u8, ch: u8) -> bool {
+    let caret = view.caret()
+    let span_opt: Option<VimSpan> = if kind == 'i' || kind == 'a' {
+        vim_text_object(doc, caret, kind == 'i', obj, 1)
+    } else if kind == 's' {
+        let line = doc.line_of(caret)
+        let a = editor_line_indent_end(doc, line)
+        let b = doc.line_end(line)
+        while b > a && vim_is_horiz_space(doc.byte_at(b - 1)) { b -= 1 }
+        .Some(VimSpan { from: a, to: b, linewise: false })
+    } else {
+        // Motion target (`ysw"`, `yse"`, `ys$"`, etc.)
+        if obj == 'w' || obj == 'W' {
+            let to = vim_motion_w(doc, caret, 1, obj == 'W', true, true)
+            .Some(VimSpan { from: caret, to, linewise: false })
+        } else if obj == 'e' || obj == 'E' {
+            let e = vim_motion_e(doc, caret, 1, obj == 'E')
+            .Some(VimSpan { from: caret, to: vim_next_char(doc, e), linewise: false })
+        } else if obj == '$' {
+            let le = doc.line_end(doc.line_of(caret))
+            .Some(VimSpan { from: caret, to: le, linewise: false })
+        } else if obj == 'b' || obj == 'B' {
+            let to = vim_motion_b(doc, caret, 1, obj == 'B')
+            .Some(VimSpan { from: to, to: caret, linewise: false })
+        } else {
+            .None
+        }
+    }
+    let .Some(sp) = span_opt else { return false }
+    let lo = if sp.from <= sp.to { sp.from } else { sp.to }
+    let hi = if sp.from <= sp.to { sp.to } else { sp.from }
+    let (ob, cb) = vim_surround_pair(ch)
+    if lo == hi {
+        vim_replace_range(mut doc, mut view, lo, lo, "${vim_ascii_str(ob)}${vim_ascii_str(cb)}", lo)
+        return true
+    }
+    let changes: Vec<DocChange> = [
+        DocChange { from: lo, to: lo, text: [ob] },
+        DocChange { from: hi, to: hi, text: [cb] },
+    ]
+    vim_apply_edits(mut doc, mut view, move changes, lo)
+    true
+}
+
+// ---- search (`/`, `?`, `n`, `N`, `*`, `#`) -----------------------------------------------
+
+priv fn vim_word_under_cursor(d: Doc, caret: u64) -> Option<str> {
+    let n = d.len()
+    if n == 0 { return .None }
+    let line = d.line_of(caret)
+    let ls = d.line_start(line)
+    let le = d.line_end(line)
+    let p = caret
+    if p < le && !editor_is_word_byte(d.byte_at(p)) {
+        while p < le && !editor_is_word_byte(d.byte_at(p)) { p += 1 }
+    }
+    if p >= le || !editor_is_word_byte(d.byte_at(p)) { return .None }
+    let a = p
+    while a > ls && editor_is_word_byte(d.byte_at(a - 1)) { a -= 1 }
+    let b = p
+    while b < le && editor_is_word_byte(d.byte_at(b)) { b += 1 }
+    if b <= a { return .None }
+    .Some(d.text_range(a, b))
+}
+
+priv fn vim_collect_matches(hay: str, pattern: str, whole_word: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if pattern.is_empty() { return out }
+    let compiled = try regex.Matcher.compile(pattern, regex.CompileOptions { word: whole_word, budget: .Runtime })
+    match compiled {
+        .Ok(m) => {
+            let n = hay.len()
+            let from: u64 = 0
+            while from <= n {
+                let .Some(caps) = m.captures_at(hay, from) else { break }
+                let .Some((lo, hi)) = caps.group(0) else { break }
+                out.push((lo, hi))
+                if hi > lo {
+                    from = hi
+                } else {
+                    from = lo + 1
+                    while from < n && !hay.is_char_boundary(from) { from += 1 }
+                }
+            }
+        }
+        .Err(_) => {
+            let nb = std.bytes.of_str(pattern)
+            let hb: [u8] = hay
+            let n = hb.len()
+            let m = nb.len()
+            let p: u64 = 0
+            while p + m <= n {
+                let f = std.bytes.find(hb, p, n, nb.view_of())
+                if f >= n { break }
+                let ok = !whole_word || (
+                    (f == 0 || !editor_is_word_byte(hb[f - 1]))
+                    && (f + m >= n || !editor_is_word_byte(hb[f + m]))
+                )
+                if ok { out.push((f, f + m)) }
+                p = f + (if m > 0 { m } else { 1 })
+            }
+        }
+    }
+    out
+}
+
+priv fn vim_search_doc(d: Doc, caret: u64, pattern: str, backward: bool, whole_word: bool) -> Option<u64> {
+    if pattern.is_empty() { return .None }
+    let hay = d.to_text()
+    let matches = vim_collect_matches(hay, pattern, whole_word)
+    let m = matches.len()
+    if m == 0 { return .None }
+    if !backward {
+        for i in 0..m {
+            if matches[i].0 > caret { return .Some(matches[i].0) }
+        }
+        // Wrap around to start of document.
+        return .Some(matches[0].0)
+    }
+    let i = m
+    while i > 0 {
+        i -= 1
+        if matches[i].0 < caret { return .Some(matches[i].0) }
+    }
+    // Wrap around to last match in document.
+    .Some(matches[m - 1].0)
+}
+
+// ---- Ex command line (`:`) and `:s` / `:%s` substitute ------------------------------------
+
+/// Converts Vim-style `\1`..`\9` and `&` backreferences into `regex` `$1`..`$9` and `$0` templates.
+priv fn vim_normalize_sub_rep(rep: str) -> str {
+    let n = rep.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = rep.byte(i)
+        if b == '\\' && i + 1 < n {
+            let nx = rep.byte(i + 1)
+            if nx >= '0' && nx <= '9' {
+                out.push_byte('$')
+                out.push_byte(nx)
+                i += 2
+                continue
+            } else if nx == 'n' {
+                out.push_byte('\n')
+                i += 2
+                continue
+            } else if nx == 't' {
+                out.push_byte('\t')
+                i += 2
+                continue
+            } else if nx == '&' || nx == '\\' {
+                out.push_byte(nx)
+                i += 2
+                continue
+            }
+        } else if b == '&' {
+            out.push_str("$0")
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits a substitute body `pat/rep/flags` using delimiter `delim`, honoring `\<delim>` escapes.
+priv fn vim_split_sub_spec(body: str, delim: u8) -> Option<(str, str, str)> {
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == '\\' && i + 1 < n && body.byte(i + 1) == delim {
+            cur.push_byte(delim)
+            i += 2
+            continue
+        }
+        if b == delim && parts.len() < 2 {
+            parts.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    parts.push(std.text.from_utf8_lossy(cur.view_of()))
+    if parts.len() < 2 { return .None }
+    let flags: str = if parts.len() >= 3 { parts[2].clone() } else { "" }
+    .Some((parts[0].clone(), parts[1].clone(), flags))
+}
+
+priv fn vim_sub_line(line: str, pat: str, rep_raw: str, global: bool, icase: bool) -> (str, u64) {
+    if pat.is_empty() { return (line.clone(), 0) }
+    let full_pat: str = if icase { "(?i)${pat}" } else { pat.clone() }
+    let compiled = try regex.Matcher.compile(full_pat, regex.CompileOptions { budget: .Runtime })
+    match compiled {
+        .Ok(m) => {
+            let rep = vim_normalize_sub_rep(rep_raw)
+            let templated = rep.contains("$")
+            let n = line.len()
+            let lb: [u8] = line
+            let out = std.bytes.Bytes.with_capacity(n)
+            let prev: u64 = 0
+            let from: u64 = 0
+            let count: u64 = 0
+            while from <= n {
+                let .Some(caps) = m.captures_at(line, from) else { break }
+                let .Some((lo, hi)) = caps.group(0) else { break }
+                out.push_bytes(lb[prev..lo])
+                if templated {
+                    regex.expand_template_into(rep, line, caps, mut out)
+                } else {
+                    out.push_str(rep)
+                }
+                count += 1
+                prev = hi
+                if !global { break }
+                if hi > lo {
+                    from = hi
+                } else {
+                    if hi >= n { break }
+                    let nx = hi + 1
+                    while nx < n && !line.is_char_boundary(nx) { nx += 1 }
+                    out.push_bytes(lb[hi..nx])
+                    prev = nx
+                    from = nx
+                }
+            }
+            if count == 0 { return (line.clone(), 0) }
+            out.push_bytes(lb[prev..n])
+            (std.text.from_utf8_lossy(out.view_of()), count)
+        }
+        .Err(_) => {
+            // Literal fallback when `pat` is not a valid regex.
+            let lb: [u8] = line
+            let pb = std.bytes.of_str(pat)
+            let n = lb.len()
+            let m = pb.len()
+            let out = std.bytes.Bytes.with_capacity(n)
+            let prev: u64 = 0
+            let p: u64 = 0
+            let count: u64 = 0
+            while p + m <= n {
+                let f = std.bytes.find(lb, p, n, pb.view_of())
+                if f >= n { break }
+                out.push_bytes(lb[prev..f])
+                out.push_str(rep_raw)
+                count += 1
+                prev = f + m
+                p = prev
+                if !global { break }
+            }
+            if count == 0 { return (line.clone(), 0) }
+            out.push_bytes(lb[prev..n])
+            (std.text.from_utf8_lossy(out.view_of()), count)
+        }
+    }
+}
+
+priv fn vim_exec_substitute(mut v: VimState, mut doc: Doc, mut view: EditorView, spec: str, start_line: u64, end_line: u64) -> VimAction {
+    if spec.len() < 2 {
+        v.status_msg = "Invalid substitute command"
+        return .Message { text: v.status_msg.clone() }
+    }
+    let delim = spec.byte(0)
+    let body = vim_substr(spec, 1, spec.len())
+    let .Some((pat_raw, rep, flags)) = vim_split_sub_spec(body, delim) else {
+        v.status_msg = "Invalid substitute command"
+        return .Message { text: v.status_msg.clone() }
+    }
+    let pat = if pat_raw.is_empty() { v.last_search.clone() } else { pat_raw }
+    if pat.is_empty() {
+        v.status_msg = "No previous search pattern"
+        return .Message { text: v.status_msg.clone() }
+    }
+    let global = flags.contains("g")
+    let icase = flags.contains("i")
+    let max_line = doc.line_count() - 1
+    let lo = if start_line > max_line { max_line } else { start_line }
+    let hi = if end_line > max_line { max_line } else { end_line }
+    let changes: Vec<DocChange> = []
+    let total_subs: u64 = 0
+    let lines_touched: u64 = 0
+    let last_touched = lo
+    for l in lo..=hi {
+        let ls = doc.line_start(l)
+        let le = doc.line_end(l)
+        let text = doc.text_range(ls, le)
+        let (replaced, n) = vim_sub_line(text, pat, rep, global, icase)
+        if n > 0 {
+            changes.push(DocChange { from: ls, to: le, text: std.bytes.of_str(replaced) })
+            total_subs += n
+            lines_touched += 1
+            last_touched = l
+        }
+    }
+    if total_subs == 0 {
+        v.status_msg = "Pattern not found: ${pat}"
+        return .Message { text: v.status_msg.clone() }
+    }
+    vim_apply_edits(mut doc, mut view, move changes, doc.line_start(last_touched))
+    view.set_caret(vim_first_nonblank(doc, last_touched))
+    v.status_msg = "${total_subs} substitutions on ${lines_touched} lines"
+    .Message { text: v.status_msg.clone() }
+}
+
+priv fn vim_sort_lines(mut doc: Doc, mut view: EditorView, start_line: u64, end_line: u64) {
+    let max_line = doc.line_count() - 1
+    let lo = if start_line > max_line { max_line } else { start_line }
+    let hi = if end_line > max_line { max_line } else { end_line }
+    if lo >= hi { return }
+    let lines: Vec<str> = []
+    for l in lo..=hi { lines.push(doc.line_text(l)) }
+    lines.sort()
+    let nl = doc.newline()
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_str(nl) }
+        out.push_str(lines[i])
+    }
+    let from = doc.line_start(lo)
+    let to = doc.line_end(hi)
+    vim_replace_range(mut doc, mut view, from, to, std.text.from_utf8_lossy(out.view_of()), from)
+}
+
+priv fn vim_parse_line_addr(tok: str, cur_line: u64, max_line: u64) -> Option<u64> {
+    let t = tok.trim()
+    if t == "." { return .Some(cur_line) }
+    if t == "$" { return .Some(max_line) }
+    let n = std.num.parse_u64(t) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n == 0 { .Some(0) } else if n - 1 > max_line { .Some(max_line) } else { .Some(n - 1) }
+}
+
+priv fn vim_exec_ex(mut v: VimState, mut doc: Doc, mut view: EditorView, raw: str) -> VimAction {
+    let cmd = raw.trim()
+    if cmd.is_empty() { return .Handled }
+    if cmd == "w" || cmd == "write" { return .Save }
+    if cmd == "q" || cmd == "quit" { return .Quit }
+    if cmd == "wq" || cmd == "x" || cmd == "xit" { return .SaveQuit }
+    if cmd == "q!" || cmd == "quit!" { return .ForceQuit }
+    if cmd == "noh" || cmd == "nohlsearch" { return .ClearHighlight }
+    if cmd == "sort" {
+        vim_sort_lines(mut doc, mut view, 0, doc.line_count() - 1)
+        return .SortLines
+    }
+    if cmd == "set rnu" || cmd == "set relativenumber" {
+        v.relative_numbers = true
+        v.status_msg = "relativenumber"
+        return .Message { text: v.status_msg.clone() }
+    }
+    if cmd == "set nornu" || cmd == "set norelativenumber" {
+        v.relative_numbers = false
+        v.status_msg = "norelativenumber"
+        return .Message { text: v.status_msg.clone() }
+    }
+    if cmd.starts_with("e ") || cmd.starts_with("edit ") {
+        let sp = cmd.find(" ") catch { NotFound => cmd.len() }
+        let path = vim_substr(cmd, sp + 1, cmd.len()).trim()
+        if !path.is_empty() { return .OpenFile { path } }
+    }
+    // Pure line number `:<N>`
+    let all_digits = for i in 0..cmd.len() {
+        if !vim_is_digit(cmd.byte(i)) { break false }
+    } else {
+        true
+    }
+    if all_digits {
+        let line_1 = std.num.parse_u64(cmd) catch {
+            std.Malformed { .. } => 1u64
+            std.Overflow { .. } => doc.line_count()
+        }
+        let target = if line_1 == 0 { 0u64 } else if line_1 - 1 >= doc.line_count() { doc.line_count() - 1 } else { line_1 - 1 }
+        view.set_caret(vim_first_nonblank(doc, target))
+        editor_reveal(doc, mut view)
+        return .GotoLine { line: line_1 }
+    }
+    let cur_line = doc.line_of(view.caret())
+    let max_line = doc.line_count() - 1
+    // Whole-file substitute `:%s/...`
+    if cmd.starts_with("%s") && cmd.len() >= 3 && !vim_is_alpha(cmd.byte(2)) {
+        return vim_exec_substitute(mut v, mut doc, mut view, vim_substr(cmd, 2, cmd.len()), 0, max_line)
+    }
+    // Current-line substitute `:s/...`
+    if cmd.starts_with("s") && cmd.len() >= 2 && !vim_is_alpha(cmd.byte(1)) {
+        return vim_exec_substitute(mut v, mut doc, mut view, vim_substr(cmd, 1, cmd.len()), cur_line, cur_line)
+    }
+    // Visual-range or explicit range `:N,Ms/...` or `:N,Msort`
+    let comma = cmd.find(",") catch { NotFound => cmd.len() }
+    if comma < cmd.len() {
+        let lhs = vim_substr(cmd, 0, comma)
+        let rest = vim_substr(cmd, comma + 1, cmd.len())
+        if lhs == "'<" && rest.starts_with("'>") {
+            let lo = doc.line_of(view.primary().from())
+            let hi = doc.line_of(view.primary().to())
+            let after_rng = vim_substr(rest, 2, rest.len()).trim()
+            if after_rng == "sort" {
+                vim_sort_lines(mut doc, mut view, lo, hi)
+                return .SortLines
+            }
+            if after_rng.starts_with("s") && after_rng.len() >= 2 && !vim_is_alpha(after_rng.byte(1)) {
+                return vim_exec_substitute(mut v, mut doc, mut view, vim_substr(after_rng, 1, after_rng.len()), lo, hi)
+            }
+        }
+        // Scan end-of-range digits/./$
+        let k: u64 = 0
+        while k < rest.len() && (vim_is_digit(rest.byte(k)) || rest.byte(k) == '.' || rest.byte(k) == '$') { k += 1 }
+        if k > 0 {
+            let rhs = vim_substr(rest, 0, k)
+            let after_rng = vim_substr(rest, k, rest.len()).trim()
+            if vim_parse_line_addr(lhs, cur_line, max_line) is .Some(lo) && vim_parse_line_addr(rhs, cur_line, max_line) is .Some(hi) {
+                let a = if lo <= hi { lo } else { hi }
+                let b = if lo <= hi { hi } else { lo }
+                if after_rng == "sort" {
+                    vim_sort_lines(mut doc, mut view, a, b)
+                    return .SortLines
+                }
+                if after_rng.starts_with("s") && after_rng.len() >= 2 && !vim_is_alpha(after_rng.byte(1)) {
+                    return vim_exec_substitute(mut v, mut doc, mut view, vim_substr(after_rng, 1, after_rng.len()), a, b)
+                }
+            }
+        }
+    }
+    v.status_msg = "E492: Not an editor command: ${cmd}"
+    .Message { text: v.status_msg.clone() }
+}
+
+// ---- Visual mode helpers ------------------------------------------------------------------
+
+priv fn vim_sync_visual_sel(mut v: VimState, doc: Doc, mut view: EditorView, head: u64) {
+    let clamped = vim_clamp_normal(doc, head)
+    v.visual_head = clamped
+    match v.mode {
+        .Visual => {
+            let a = v.visual_anchor
+            if clamped >= a {
+                let hi = if clamped < doc.line_end(doc.line_of(clamped)) { vim_next_char(doc, clamped) } else { clamped }
+                view.set_sel(DocSel { anchor: a, head: hi })
+            } else {
+                let a_hi = if a < doc.line_end(doc.line_of(a)) { vim_next_char(doc, a) } else { a }
+                view.set_sel(DocSel { anchor: a_hi, head: clamped })
+            }
+        }
+        .VisualLine => {
+            let l0 = doc.line_of(v.visual_anchor)
+            let l1 = doc.line_of(clamped)
+            let lo = if l0 <= l1 { l0 } else { l1 }
+            let hi = if l0 <= l1 { l1 } else { l0 }
+            view.set_sel(DocSel { anchor: doc.line_start(lo), head: doc.line_end(hi) })
+        }
+        .VisualBlock => {
+            let l0 = doc.line_of(v.visual_anchor)
+            let l1 = doc.line_of(clamped)
+            let lo_l = if l0 <= l1 { l0 } else { l1 }
+            let hi_l = if l0 <= l1 { l1 } else { l0 }
+            let c0 = v.visual_anchor - doc.line_start(l0)
+            let c1 = clamped - doc.line_start(l1)
+            let lo_c = if c0 <= c1 { c0 } else { c1 }
+            let hi_c = if c0 <= c1 { c1 } else { c0 }
+            let sels: Vec<DocSel> = []
+            let prim = DocSel.caret(clamped)
+            for l in lo_l..=hi_l {
+                let ls = doc.line_start(l)
+                let le = doc.line_end(l)
+                let a = if ls + lo_c > le { le } else { vim_char_start(doc, ls + lo_c) }
+                let b0 = if ls + hi_c >= le { le } else { vim_next_char(doc, vim_char_start(doc, ls + hi_c)) }
+                let s = DocSel { anchor: a, head: b0 }
+                if l == l1 { prim = s } else { sels.push(s) }
+            }
+            sels.push(prim)
+            view.sels = sels
+            view.goal_col = .None
+            view.goals.clear()
+        }
+        _ => ()
+    }
+}
+
+priv fn vim_visual_span(v: VimState, doc: Doc) -> VimSpan {
+    let a = v.visual_anchor
+    let h = v.visual_head
+    match v.mode {
+        .VisualLine => {
+            let l0 = doc.line_of(a)
+            let l1 = doc.line_of(h)
+            let lo = if l0 <= l1 { l0 } else { l1 }
+            let hi = if l0 <= l1 { l1 } else { l0 }
+            VimSpan { from: doc.line_start(lo), to: doc.line_end(hi), linewise: true }
+        }
+        .Visual | .VisualBlock => {
+            let lo = if a <= h { a } else { h }
+            let hi0 = if a <= h { h } else { a }
+            let le = doc.line_end(doc.line_of(hi0))
+            let hi = if hi0 < le { vim_next_char(doc, hi0) } else { hi0 }
+            VimSpan { from: lo, to: hi, linewise: false }
+        }
+        _ => VimSpan { from: a, to: h, linewise: false }
+    }
+}
+
+priv fn vim_visual_block_op(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, op: VimOp) {
+    let l0 = doc.line_of(v.visual_anchor)
+    let l1 = doc.line_of(v.visual_head)
+    let lo_l = if l0 <= l1 { l0 } else { l1 }
+    let hi_l = if l0 <= l1 { l1 } else { l0 }
+    let c0 = v.visual_anchor - doc.line_start(l0)
+    let c1 = v.visual_head - doc.line_start(l1)
+    let lo_c = if c0 <= c1 { c0 } else { c1 }
+    let hi_c = if c0 <= c1 { c1 } else { c0 }
+    if op == .Indent || op == .Outdent {
+        view.set_sel(DocSel { anchor: doc.line_start(lo_l), head: doc.line_end(hi_l) })
+        editor_indent_lines(mut doc, mut view, op == .Outdent, cfg, 0)
+        v.mode = .Normal
+        view.set_caret(vim_first_nonblank(doc, lo_l))
+        return
+    }
+    let yanked = std.bytes.Bytes.new()
+    let changes: Vec<DocChange> = []
+    let nl = doc.newline()
+    for l in lo_l..=hi_l {
+        if l > lo_l { yanked.push_str(nl) }
+        let ls = doc.line_start(l)
+        let le = doc.line_end(l)
+        if ls + lo_c >= le { continue }
+        let a = vim_char_start(doc, ls + lo_c)
+        let b = if ls + hi_c >= le { le } else { vim_next_char(doc, vim_char_start(doc, ls + hi_c)) }
+        let slice = doc.text_range(a, b)
+        yanked.push_str(slice)
+        match op {
+            .Delete | .Change => changes.push(DocChange { from: a, to: b, text: [] })
+            .Lowercase => changes.push(DocChange { from: a, to: b, text: std.bytes.of_str(vim_transform_ascii_case(slice, 'l')) })
+            .Uppercase => changes.push(DocChange { from: a, to: b, text: std.bytes.of_str(vim_transform_ascii_case(slice, 'u')) })
+            .ToggleCase => changes.push(DocChange { from: a, to: b, text: std.bytes.of_str(vim_transform_ascii_case(slice, 't')) })
+            .Yank | .Indent | .Outdent => ()
+        }
+    }
+    let top_land = doc.line_start(lo_l) + lo_c
+    let top_le = doc.line_end(lo_l)
+    let land = if top_land > top_le { top_le } else { top_land }
+    match op {
+        .Yank => {
+            vim_reg_write(mut v, std.text.from_utf8_lossy(yanked.view_of()), false, true)
+            v.mode = .Normal
+            view.set_caret(vim_clamp_normal(doc, land))
+        }
+        .Delete => {
+            vim_reg_write(mut v, std.text.from_utf8_lossy(yanked.view_of()), false, false)
+            vim_apply_edits(mut doc, mut view, move changes, land)
+            v.mode = .Normal
+            view.set_caret(vim_clamp_normal(doc, view.caret()))
+        }
+        .Change => {
+            vim_reg_write(mut v, std.text.from_utf8_lossy(yanked.view_of()), false, false)
+            vim_apply_edits(mut doc, mut view, move changes, land)
+            doc.seal_undo()
+            v.mode = .Insert
+        }
+        .Lowercase | .Uppercase | .ToggleCase => {
+            vim_apply_edits(mut doc, mut view, move changes, land)
+            v.mode = .Normal
+            view.set_caret(vim_clamp_normal(doc, view.caret()))
+        }
+        .Indent | .Outdent => ()
+    }
+}
+
+// ---- replay engine (macros & dot repeat) --------------------------------------------------
+
+priv fn vim_replay_tokens(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, tokens: [str], times: u64) {
+    if v.replay_depth >= VIM_MAX_REPLAY_DEPTH || tokens.len() == 0 { return }
+    v.replay_depth += 1
+    for _ in 0..times {
+        for i in 0..tokens.len() {
+            let (k, m, t) = vim_decode_key(tokens[i])
+            let _ = vim_handle_key(mut v, mut doc, mut view, cfg, k, m, t)
+        }
+    }
+    v.replay_depth -= 1
+}
+
+priv fn vim_dot_repeat(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, override_count: u64) {
+    if v.last_change.is_empty() || v.replay_depth >= VIM_MAX_REPLAY_DEPTH { return }
+    let tokens: Vec<str> = []
+    if override_count > 0 {
+        // Replace any leading count digits in `last_change` with `override_count`.
+        let skip: u64 = 0
+        while skip < v.last_change.len() {
+            let tok = v.last_change[skip]
+            if tok.len() == 1 && vim_is_digit(tok.byte(0)) && (skip > 0 || tok.byte(0) != '0') {
+                skip += 1
+            } else {
+                break
+            }
+        }
+        let digits: str = ""
+        std.text.push_u64(mut digits, override_count)
+        for i in 0..digits.len() { tokens.push(vim_ascii_str(digits.byte(i))) }
+        for i in skip..v.last_change.len() { tokens.push(v.last_change[i].clone()) }
+    } else {
+        for i in 0..v.last_change.len() { tokens.push(v.last_change[i].clone()) }
+    }
+    vim_replay_tokens(mut v, mut doc, mut view, cfg, tokens.view_of(), 1)
+}
+
+// ---- mode handlers ------------------------------------------------------------------------
+
+priv fn vim_handle_insert(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, key: ui.KeyIn, mods: ui.Mods, text: str) -> VimAction {
+    if vim_is_escape(key, mods) {
+        let caret = view.caret()
+        let line = doc.line_of(caret)
+        let ls = doc.line_start(line)
+        let next_pos = if caret > ls { vim_prev_char(doc, caret) } else { ls }
+        view.set_caret(vim_clamp_normal(doc, next_pos))
+        doc.seal_undo()
+        v.mode = .Normal
+        if v.insert_change && v.replay_depth == 0 {
+            v.change_buf.push("<Esc>")
+            v.last_change = std.mem.take(mut v.change_buf)
+            v.insert_change = false
+        }
+        return .Handled
+    }
+    if v.insert_change && v.replay_depth == 0 {
+        let tok = vim_encode_key(key, mods, text)
+        if !tok.is_empty() { v.change_buf.push(tok) }
+    }
+    // During macro or dot replay, execute Insert-mode edits directly since there is no host loop.
+    if v.replay_depth > 0 {
+        match key {
+            .Enter => editor_newline(mut doc, mut view, cfg, 0)
+            .Backspace => editor_backspace(mut doc, mut view, false, cfg, 0)
+            .Delete => editor_delete_forward(mut doc, mut view, false, 0)
+            .Tab => editor_type(mut doc, mut view, editor_indent_unit(cfg), cfg, 0)
+            .Left => editor_move(doc, mut view, .Left, false, vim_tab_size(cfg))
+            .Right => editor_move(doc, mut view, .Right, false, vim_tab_size(cfg))
+            .Up => editor_move(doc, mut view, .Up, false, vim_tab_size(cfg))
+            .Down => editor_move(doc, mut view, .Down, false, vim_tab_size(cfg))
+            .Home => editor_move(doc, mut view, .LineStart, false, vim_tab_size(cfg))
+            .End => editor_move(doc, mut view, .LineEnd, false, vim_tab_size(cfg))
+            _ => {
+                let s = vim_plain_text(key, mods, text)
+                if !s.is_empty() { editor_type(mut doc, mut view, s, cfg, 0) }
+            }
+        }
+        return .Handled
+    }
+    .PassThrough
+}
+
+priv fn vim_handle_cmdline(mut v: VimState, mut doc: Doc, mut view: EditorView, key: ui.KeyIn, mods: ui.Mods, text: str) -> VimAction {
+    if vim_is_escape(key, mods) {
+        v.cmd_buf = ""
+        v.mode = .Normal
+        return .Handled
+    }
+    match key {
+        .Backspace => {
+            if v.cmd_buf.is_empty() {
+                v.mode = .Normal
+            } else {
+                vim_pop_utf8_char(mut v.cmd_buf)
+            }
+            return .Handled
+        }
+        .Enter => {
+            let buf = v.cmd_buf.clone()
+            let was = v.mode
+            v.cmd_buf = ""
+            v.mode = .Normal
+            match was {
+                .CommandLine => return vim_exec_ex(mut v, mut doc, mut view, buf)
+                .SearchFwd | .SearchBwd => {
+                    let bwd = was == .SearchBwd
+                    if !buf.is_empty() {
+                        v.last_search = buf.clone()
+                        v.last_search_bwd = bwd
+                    }
+                    if v.last_search.is_empty() { return .Handled }
+                    if vim_search_doc(doc, view.caret(), v.last_search, bwd, false) is .Some(pos) {
+                        view.set_caret(vim_clamp_normal(doc, pos))
+                        editor_reveal(doc, mut view)
+                    } else {
+                        v.status_msg = "Pattern not found: ${v.last_search}"
+                    }
+                    return .SearchNext { pattern: v.last_search.clone(), backward: bwd }
+                }
+                _ => return .Handled
+            }
+        }
+        _ => {
+            let s = vim_plain_text(key, mods, text)
+            if !s.is_empty() { v.cmd_buf.push(s) }
+            return .Handled
+        }
+    }
+}
+
+/// Resolves a single-key motion (with optional count) from `start`. Returns `(dest, inclusive, linewise)`.
+priv fn vim_resolve_simple_motion(
+    mut v: VimState, doc: Doc, mut view: EditorView, cfg: EditorConfig,
+    start: u64, key: ui.KeyIn, mods: ui.Mods, ch_opt: Option<u8>,
+    count: u64, for_op: bool, for_change: bool,
+) -> Option<(u64, bool, bool)> {
+    let tab = vim_tab_size(cfg)
+    if vim_ctrl_ascii(key, mods, "") is .Some(c) {
+        let half = if view.rows > 1 { view.rows / 2 } else { 10u64 }
+        let step = if v.count > 0 { v.count } else { half }
+        if c == 'd' {
+            let dest = vim_move_vertical(doc, mut view, start, step.to_i64(), tab)
+            editor_reveal(doc, mut view)
+            return .Some((dest, false, true))
+        }
+        if c == 'u' {
+            let dest = vim_move_vertical(doc, mut view, start, -step.to_i64(), tab)
+            editor_reveal(doc, mut view)
+            return .Some((dest, false, true))
+        }
+    }
+    match key {
+        .Left => {
+            view.goal_col = .None
+            let ls = doc.line_start(doc.line_of(start))
+            let p = start
+            for _ in 0..count { if p > ls { p = vim_prev_char(doc, p) } }
+            return .Some((p, false, false))
+        }
+        .Right => {
+            view.goal_col = .None
+            let le = doc.line_end(doc.line_of(start))
+            let p = start
+            for _ in 0..count { if p < le { p = vim_next_char(doc, p) } }
+            return .Some((if for_op { p } else { vim_clamp_normal(doc, p) }, false, false))
+        }
+        .Up => return .Some((vim_move_vertical(doc, mut view, start, -count.to_i64(), tab), false, true))
+        .Down => return .Some((vim_move_vertical(doc, mut view, start, count.to_i64(), tab), false, true))
+        .Home => {
+            view.goal_col = .None
+            return .Some((doc.line_start(doc.line_of(start)), false, false))
+        }
+        .End => {
+            view.goal_col = .None
+            let le = doc.line_end(doc.line_of(start))
+            return .Some((if for_op { le } else { vim_clamp_normal(doc, le) }, true, false))
+        }
+        _ => ()
+    }
+    let .Some(ch) = ch_opt else { return .None }
+    if ch == 'h' {
+        view.goal_col = .None
+        let ls = doc.line_start(doc.line_of(start))
+        let p = start
+        for _ in 0..count { if p > ls { p = vim_prev_char(doc, p) } }
+        return .Some((p, false, false))
+    }
+    if ch == 'l' {
+        view.goal_col = .None
+        let le = doc.line_end(doc.line_of(start))
+        let p = start
+        for _ in 0..count { if p < le { p = vim_next_char(doc, p) } }
+        return .Some((if for_op { p } else { vim_clamp_normal(doc, p) }, false, false))
+    }
+    if ch == 'j' {
+        return .Some((vim_move_vertical(doc, mut view, start, count.to_i64(), tab), false, true))
+    }
+    if ch == 'k' {
+        return .Some((vim_move_vertical(doc, mut view, start, -count.to_i64(), tab), false, true))
+    }
+    if ch == 'w' || ch == 'W' {
+        view.goal_col = .None
+        return .Some((vim_motion_w(doc, start, count, ch == 'W', for_op, for_change), false, false))
+    }
+    if ch == 'b' || ch == 'B' {
+        view.goal_col = .None
+        return .Some((vim_motion_b(doc, start, count, ch == 'B'), false, false))
+    }
+    if ch == 'e' || ch == 'E' {
+        view.goal_col = .None
+        return .Some((vim_motion_e(doc, start, count, ch == 'E'), true, false))
+    }
+    if ch == '0' {
+        view.goal_col = .None
+        return .Some((doc.line_start(doc.line_of(start)), false, false))
+    }
+    if ch == '^' {
+        view.goal_col = .None
+        return .Some((vim_first_nonblank(doc, doc.line_of(start)), false, false))
+    }
+    if ch == '$' {
+        view.goal_col = .None
+        let max_line = doc.line_count() - 1
+        let line = doc.line_of(start)
+        let target_line = if count > 1 && line + count - 1 <= max_line { line + count - 1 } else if count > 1 { max_line } else { line }
+        let le = doc.line_end(target_line)
+        return .Some((if for_op { le } else { vim_clamp_normal(doc, le) }, true, false))
+    }
+    if ch == 'G' {
+        view.goal_col = .None
+        let max_line = doc.line_count() - 1
+        let has_count = v.count > 0 || v.op_count > 0
+        let target = if has_count {
+            let c = vim_effective_count(v)
+            if c == 0 { 0u64 } else if c - 1 > max_line { max_line } else { c - 1 }
+        } else {
+            max_line
+        }
+        return .Some((vim_first_nonblank(doc, target), false, true))
+    }
+    if ch == '{' {
+        view.goal_col = .None
+        return .Some((vim_motion_para_prev(doc, start, count), false, true))
+    }
+    if ch == '}' {
+        view.goal_col = .None
+        return .Some((vim_motion_para_next(doc, start, count), false, true))
+    }
+    if ch == '%' {
+        view.goal_col = .None
+        if vim_motion_match_bracket(doc, start) is .Some(dest) {
+            return .Some((dest, true, false))
+        }
+        return .None
+    }
+    if ch == ';' || ch == ',' {
+        if v.last_find_kind == 0 || v.last_find_char == 0 { return .None }
+        let kind = if ch == ';' { v.last_find_kind } else { vim_flip_find_kind(v.last_find_kind) }
+        if vim_find_char_on_line(doc, start, kind, v.last_find_char, count) is .Some(dest) {
+            view.goal_col = .None
+            let incl = kind == 'f' || kind == 't'
+            return .Some((dest, incl, false))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn vim_span_from_motion(doc: Doc, start: u64, dest: u64, inclusive: bool, linewise: bool) -> VimSpan {
+    if linewise {
+        let l0 = doc.line_of(start)
+        let l1 = doc.line_of(dest)
+        let lo = if l0 <= l1 { l0 } else { l1 }
+        let hi = if l0 <= l1 { l1 } else { l0 }
+        return VimSpan { from: doc.line_start(lo), to: doc.line_end(hi), linewise: true }
+    }
+    if dest >= start {
+        let hi = if inclusive && dest < doc.line_end(doc.line_of(dest)) { vim_next_char(doc, dest) } else { dest }
+        VimSpan { from: start, to: hi, linewise: false }
+    } else {
+        VimSpan { from: dest, to: start, linewise: false }
+    }
+}
+
+priv fn vim_handle_visual(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, key: ui.KeyIn, mods: ui.Mods, text: str) -> VimAction {
+    if vim_is_escape(key, mods) {
+        vim_clear_pending(mut v)
+        v.selected_reg = 0
+        v.mode = .Normal
+        view.set_caret(vim_clamp_normal(doc, v.visual_head))
+        return .Handled
+    }
+    let ch_opt = vim_plain_ascii(key, mods, text)
+    let count = if v.count > 0 { v.count } else { 1 }
+    // Handle visual pending prefixes (`g`, `f`/`F`/`t`/`T`, `i`/`a`, `'`, `` ` ``, `"`)
+    if v.pending_prefix != 0 {
+        let pfx = v.pending_prefix
+        v.pending_prefix = 0
+        let .Some(ch) = ch_opt else { v.count = 0; return .Handled }
+        if pfx == '"' {
+            v.selected_reg = ch
+            return .Handled
+        }
+        if pfx == 'g' {
+            if ch == 'g' {
+                let target = if v.count > 0 {
+                    let max_l = doc.line_count() - 1
+                    if v.count - 1 > max_l { max_l } else { v.count - 1 }
+                } else { 0u64 }
+                v.count = 0
+                vim_sync_visual_sel(mut v, doc, mut view, vim_first_nonblank(doc, target))
+                editor_reveal(doc, mut view)
+            }
+            v.count = 0
+            return .Handled
+        }
+        if pfx == 'f' || pfx == 'F' || pfx == 't' || pfx == 'T' {
+            v.last_find_kind = pfx
+            v.last_find_char = ch
+            v.count = 0
+            if vim_find_char_on_line(doc, v.visual_head, pfx, ch, count) is .Some(dest) {
+                vim_sync_visual_sel(mut v, doc, mut view, dest)
+            }
+            return .Handled
+        }
+        if pfx == '\'' || pfx == '`' {
+            v.count = 0
+            if vim_get_mark(v, doc, ch, pfx == '\'') is .Some(dest) {
+                vim_sync_visual_sel(mut v, doc, mut view, dest)
+            }
+            return .Handled
+        }
+        if pfx == 'i' || pfx == 'a' {
+            v.count = 0
+            if vim_text_object(doc, v.visual_head, pfx == 'i', ch, count) is .Some(sp) {
+                v.visual_anchor = sp.from
+                let end_head = if sp.to > sp.from { vim_prev_char(doc, sp.to) } else { sp.from }
+                vim_sync_visual_sel(mut v, doc, mut view, end_head)
+            }
+            return .Handled
+        }
+        v.count = 0
+        return .Handled
+    }
+    // Toggle or switch Visual modes
+    if vim_ctrl_ascii(key, mods, text) is .Some('v') {
+        v.count = 0
+        if v.mode == .VisualBlock {
+            v.mode = .Normal
+            view.set_caret(vim_clamp_normal(doc, v.visual_head))
+        } else {
+            v.mode = .VisualBlock
+            vim_sync_visual_sel(mut v, doc, mut view, v.visual_head)
+        }
+        return .Handled
+    }
+    if ch_opt is .Some(ch) {
+        if vim_is_digit(ch) && (ch != '0' || v.count > 0) {
+            v.count = v.count * 10 + (ch - '0').to_u64()
+            return .Handled
+        }
+        if ch == 'v' {
+            v.count = 0
+            if v.mode == .Visual {
+                v.mode = .Normal
+                view.set_caret(vim_clamp_normal(doc, v.visual_head))
+            } else {
+                v.mode = .Visual
+                vim_sync_visual_sel(mut v, doc, mut view, v.visual_head)
+            }
+            return .Handled
+        }
+        if ch == 'V' {
+            v.count = 0
+            if v.mode == .VisualLine {
+                v.mode = .Normal
+                view.set_caret(vim_clamp_normal(doc, v.visual_head))
+            } else {
+                v.mode = .VisualLine
+                vim_sync_visual_sel(mut v, doc, mut view, v.visual_head)
+            }
+            return .Handled
+        }
+        if ch == 'o' {
+            let tmp = v.visual_anchor
+            v.visual_anchor = v.visual_head
+            vim_sync_visual_sel(mut v, doc, mut view, tmp)
+            return .Handled
+        }
+        if ch == ':' {
+            v.count = 0
+            v.cmd_buf = "'<,'>"
+            v.mode = .CommandLine
+            return .Handled
+        }
+        if ch == 'g' || ch == 'f' || ch == 'F' || ch == 't' || ch == 'T' || ch == 'i' || ch == 'a' || ch == '\'' || ch == '`' || ch == '"' {
+            v.pending_prefix = ch
+            return .Handled
+        }
+        // Visual operations
+        let op_opt: Option<VimOp> = if ch == 'd' || ch == 'x' { .Some(.Delete) }
+            else if ch == 'c' || ch == 's' { .Some(.Change) }
+            else if ch == 'y' { .Some(.Yank) }
+            else if ch == '>' { .Some(.Indent) }
+            else if ch == '<' { .Some(.Outdent) }
+            else if ch == 'u' { .Some(.Lowercase) }
+            else if ch == 'U' { .Some(.Uppercase) }
+            else if ch == '~' { .Some(.ToggleCase) }
+            else { .None }
+        if op_opt is .Some(op) {
+            v.count = 0
+            if v.mode == .VisualBlock {
+                vim_visual_block_op(mut v, mut doc, mut view, cfg, op)
+            } else {
+                let sp = vim_visual_span(v, doc)
+                let _ = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                if op != .Change { v.mode = .Normal }
+            }
+            return .Handled
+        }
+        if ch == 'J' {
+            v.count = 0
+            let l0 = doc.line_of(v.visual_anchor)
+            let l1 = doc.line_of(v.visual_head)
+            let lo = if l0 <= l1 { l0 } else { l1 }
+            let hi = if l0 <= l1 { l1 } else { l0 }
+            let _ = vim_join_lines(mut doc, mut view, lo, if hi == lo { lo + 1 } else { hi })
+            v.mode = .Normal
+            return .Handled
+        }
+        if ch == 'n' || ch == 'N' {
+            v.count = 0
+            if !v.last_search.is_empty() {
+                let bwd = if ch == 'n' { v.last_search_bwd } else { !v.last_search_bwd }
+                if vim_search_doc(doc, v.visual_head, v.last_search, bwd, false) is .Some(pos) {
+                    vim_sync_visual_sel(mut v, doc, mut view, pos)
+                    editor_reveal(doc, mut view)
+                }
+                return .SearchNext { pattern: v.last_search.clone(), backward: bwd }
+            }
+            return .Handled
+        }
+    }
+    if vim_resolve_simple_motion(mut v, doc, mut view, cfg, v.visual_head, key, mods, ch_opt, count, false, false) is .Some((dest, _, _)) {
+        v.count = 0
+        vim_sync_visual_sel(mut v, doc, mut view, dest)
+        editor_reveal(doc, mut view)
+        return .Handled
+    }
+    v.count = 0
+    .Handled
+}
+
+priv fn vim_finish_change(mut v: VimState, mutated: bool) {
+    v.selected_reg = 0
+    if v.replay_depth > 0 { return }
+    if v.mode == .Insert {
+        v.insert_change = true
+    } else if mutated {
+        v.last_change = std.mem.take(mut v.change_buf)
+        v.insert_change = false
+    } else {
+        v.change_buf.clear()
+        v.insert_change = false
+    }
+}
+
+priv fn vim_handle_normal(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, key: ui.KeyIn, mods: ui.Mods, text: str) -> VimAction {
+    if vim_is_escape(key, mods) {
+        vim_clear_pending(mut v)
+        v.selected_reg = 0
+        v.change_buf.clear()
+        v.status_msg = ""
+        return .Handled
+    }
+    let ch_opt = vim_plain_ascii(key, mods, text)
+    let tok = vim_encode_key(key, mods, text)
+    let is_dot = ch_opt is .Some('.') && v.pending_op is .None && v.pending_prefix == 0
+    if v.replay_depth == 0 && !is_dot && !tok.is_empty() {
+        v.change_buf.push(tok)
+    }
+
+    // 1. Handle pending prefix sequences (`g`, `f`/`F`/`t`/`T`, `r`, `m`, `'`, `` ` ``, `"`, `q`, `@`, `z`, `i`, `a`, `d`=`ds`, `c`=`cs`, `y`=`ys`)
+    if v.pending_prefix != 0 {
+        let pfx = v.pending_prefix
+        // Surround: `ds<ch>`
+        if pfx == 'd' {
+            vim_clear_pending(mut v)
+            let ok = if ch_opt is .Some(ch) { vim_delete_surround(mut doc, mut view, ch) } else { false }
+            vim_finish_change(mut v, ok)
+            return .Handled
+        }
+        // Surround: `cs<old><new>`
+        if pfx == 'c' {
+            let .Some(ch) = ch_opt else { vim_clear_pending(mut v); vim_finish_change(mut v, false); return .Handled }
+            if v.pending_surround == 0 {
+                v.pending_surround = ch
+                return .Handled
+            }
+            let old_ch = v.pending_surround
+            vim_clear_pending(mut v)
+            let ok = vim_change_surround(mut doc, mut view, old_ch, ch)
+            vim_finish_change(mut v, ok)
+            return .Handled
+        }
+        // Surround: `ys<obj><ch>`
+        if pfx == 'y' {
+            let .Some(ch) = ch_opt else { vim_clear_pending(mut v); vim_finish_change(mut v, false); return .Handled }
+            if v.pending_surround == 0 {
+                if ch == 'i' || ch == 'a' {
+                    v.pending_surround = ch
+                    return .Handled
+                }
+                if ch == 's' {
+                    v.pending_surround = 's'
+                    v.surround_obj = 's'
+                    return .Handled
+                }
+                v.pending_surround = 'm'
+                v.surround_obj = ch
+                return .Handled
+            }
+            if v.surround_obj == 0 {
+                v.surround_obj = ch
+                return .Handled
+            }
+            let kind = v.pending_surround
+            let obj = v.surround_obj
+            vim_clear_pending(mut v)
+            let ok = vim_add_surround(mut doc, mut view, kind, obj, ch)
+            vim_finish_change(mut v, ok)
+            return .Handled
+        }
+
+        v.pending_prefix = 0
+        // Replace char `r<ch>`
+        if pfx == 'r' {
+            let count = vim_effective_count(v)
+            vim_clear_pending(mut v)
+            let rep_unit = if key is .Enter { doc.newline() } else { vim_plain_text(key, mods, text) }
+            if rep_unit.is_empty() { vim_finish_change(mut v, false); return .Handled }
+            let caret = view.caret()
+            let le = doc.line_end(doc.line_of(caret))
+            let end = caret
+            let got: u64 = 0
+            while got < count && end < le {
+                end = vim_next_char(doc, end)
+                got += 1
+            }
+            if got == 0 { vim_finish_change(mut v, false); return .Handled }
+            let rep = vim_repeat_str(rep_unit, got)
+            vim_replace_range(mut doc, mut view, caret, end, rep, caret)
+            view.set_caret(vim_clamp_normal(doc, if rep_unit == doc.newline() { caret + rep.len() } else { vim_prev_char(doc, caret + rep.len()) }))
+            vim_finish_change(mut v, true)
+            return .Handled
+        }
+
+        let .Some(ch) = ch_opt else {
+            vim_clear_pending(mut v)
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+
+        // Register selection `"<reg>`
+        if pfx == '"' {
+            v.selected_reg = ch
+            return .Handled
+        }
+        // Set mark `m<a-z>`
+        if pfx == 'm' {
+            vim_clear_pending(mut v)
+            if vim_is_lower_alpha(ch) || vim_is_upper_alpha(ch) {
+                vim_set_mark(mut v, doc, view.caret(), ch)
+            }
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        // Jump to mark `'<a-z>` or `` `<a-z> ``
+        if pfx == '\'' || pfx == '`' {
+            let op_opt = v.pending_op
+            vim_clear_pending(mut v)
+            let linewise = pfx == '\''
+            if vim_get_mark(v, doc, ch, linewise) is .Some(dest) {
+                if op_opt is .Some(op) {
+                    let sp = vim_span_from_motion(doc, view.caret(), dest, false, linewise)
+                    let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                    vim_finish_change(mut v, mutd)
+                } else {
+                    view.set_caret(vim_clamp_normal(doc, dest))
+                    editor_reveal(doc, mut view)
+                    vim_finish_change(mut v, false)
+                }
+            } else {
+                vim_finish_change(mut v, false)
+            }
+            return .Handled
+        }
+        // Start recording macro `q<a-z>`
+        if pfx == 'q' {
+            vim_clear_pending(mut v)
+            if vim_is_lower_alpha(ch) {
+                v.recording_macro = ch
+                v.macro_buf.clear()
+                v.status_msg = "recording @${vim_ascii_str(ch)}"
+            }
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        // Replay macro `@<a-z>` or `@@`
+        if pfx == '@' {
+            let count = vim_effective_count(v)
+            vim_clear_pending(mut v)
+            let reg = if ch == '@' { v.last_macro } else { ch }
+            vim_finish_change(mut v, false)
+            if reg != 0 && v.macros.lookup(reg) is .Some(toks) {
+                v.last_macro = reg
+                vim_replay_tokens(mut v, mut doc, mut view, cfg, toks.view_of(), count)
+            }
+            return .Handled
+        }
+        // Scroll commands `zz`, `zt`, `zb`
+        if pfx == 'z' {
+            vim_clear_pending(mut v)
+            let line = doc.line_of(view.caret())
+            if ch == 'z' {
+                editor_center_line(mut view, line)
+            } else if ch == 't' {
+                view.top_line = line
+                editor_settle_anchor(mut view)
+            } else if ch == 'b' {
+                let rows = if view.rows > 0 { view.rows } else { 1u64 }
+                view.top_line = if line + 1 > rows { line + 1 - rows } else { 0 }
+                editor_settle_anchor(mut view)
+            }
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        // Find char on line `f`/`F`/`t`/`T`
+        if pfx == 'f' || pfx == 'F' || pfx == 't' || pfx == 'T' {
+            let count = vim_effective_count(v)
+            let op_opt = v.pending_op
+            v.last_find_kind = pfx
+            v.last_find_char = ch
+            vim_clear_pending(mut v)
+            if vim_find_char_on_line(doc, view.caret(), pfx, ch, count) is .Some(dest) {
+                if op_opt is .Some(op) {
+                    let incl = pfx == 'f' || pfx == 't'
+                    let sp = vim_span_from_motion(doc, view.caret(), dest, incl, false)
+                    let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                    vim_finish_change(mut v, mutd)
+                } else {
+                    view.set_caret(vim_clamp_normal(doc, dest))
+                    vim_finish_change(mut v, false)
+                }
+            } else {
+                vim_finish_change(mut v, false)
+            }
+            return .Handled
+        }
+        // Text object `i<obj>` or `a<obj>` with pending operator
+        if pfx == 'i' || pfx == 'a' {
+            let count = vim_effective_count(v)
+            let op_opt = v.pending_op
+            vim_clear_pending(mut v)
+            if op_opt is .Some(op) && vim_text_object(doc, view.caret(), pfx == 'i', ch, count) is .Some(sp) {
+                let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                vim_finish_change(mut v, mutd)
+            } else {
+                vim_finish_change(mut v, false)
+            }
+            return .Handled
+        }
+        // `g` prefix (`gg`, `gu`, `gU`, `g~`)
+        if pfx == 'g' {
+            if ch == 'g' {
+                let op_opt = v.pending_op
+                let has_count = v.count > 0 || v.op_count > 0
+                let count = vim_effective_count(v)
+                vim_clear_pending(mut v)
+                let max_line = doc.line_count() - 1
+                let target = if has_count {
+                    if count == 0 { 0u64 } else if count - 1 > max_line { max_line } else { count - 1 }
+                } else { 0u64 }
+                let dest = vim_first_nonblank(doc, target)
+                if op_opt is .Some(op) {
+                    let sp = vim_span_from_motion(doc, view.caret(), dest, false, true)
+                    let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                    vim_finish_change(mut v, mutd)
+                } else {
+                    view.set_caret(dest)
+                    editor_reveal(doc, mut view)
+                    vim_finish_change(mut v, false)
+                }
+                return .Handled
+            }
+            if v.pending_op is .None {
+                if ch == 'u' {
+                    v.op_count = v.count
+                    v.count = 0
+                    v.pending_op = .Some(.Lowercase)
+                    return .Handled
+                }
+                if ch == 'U' {
+                    v.op_count = v.count
+                    v.count = 0
+                    v.pending_op = .Some(.Uppercase)
+                    return .Handled
+                }
+                if ch == '~' {
+                    v.op_count = v.count
+                    v.count = 0
+                    v.pending_op = .Some(.ToggleCase)
+                    return .Handled
+                }
+            }
+            vim_clear_pending(mut v)
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+    }
+
+    // 2. Count accumulation (`1`..`9`, or `0` when count > 0)
+    if ch_opt is .Some(ch) && vim_is_digit(ch) && (ch != '0' || v.count > 0) {
+        v.count = v.count * 10 + (ch - '0').to_u64()
+        return .Handled
+    }
+
+    // 3. Operator-pending mode (`d`, `c`, `y`, `>`, `<`, `gu`, `gU`, `g~`)
+    if v.pending_op is .Some(op) {
+        if ch_opt is .Some(ch) {
+            // Surround transitions: `ds`, `cs`, `ys`
+            if ch == 's' && (op == .Delete || op == .Change || op == .Yank) {
+                v.pending_op = .None
+                v.pending_prefix = if op == .Delete { 'd' } else if op == .Change { 'c' } else { 'y' }
+                return .Handled
+            }
+            // Text object prefix `i`/`a`, find char `f`/`F`/`t`/`T`, `g`, mark `'`/`` ` ``
+            if ch == 'i' || ch == 'a' || ch == 'f' || ch == 'F' || ch == 't' || ch == 'T' || ch == 'g' || ch == '\'' || ch == '`' {
+                v.pending_prefix = ch
+                return .Handled
+            }
+            // Line doubling: `dd`, `cc`, `yy`, `>>`, `<<`, `guu`, `gUU`, `g~~`
+            let doubled = (op == .Delete && ch == 'd')
+                || (op == .Change && ch == 'c')
+                || (op == .Yank && ch == 'y')
+                || (op == .Indent && ch == '>')
+                || (op == .Outdent && ch == '<')
+                || (op == .Lowercase && ch == 'u')
+                || (op == .Uppercase && ch == 'U')
+                || (op == .ToggleCase && ch == '~')
+            if doubled {
+                let count = vim_effective_count(v)
+                vim_clear_pending(mut v)
+                let cur = doc.line_of(view.caret())
+                let max_line = doc.line_count() - 1
+                let last = if cur + count - 1 > max_line { max_line } else { cur + count - 1 }
+                let sp = VimSpan { from: doc.line_start(cur), to: doc.line_end(last), linewise: true }
+                let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+                vim_finish_change(mut v, mutd)
+                return .Handled
+            }
+        }
+        // Motion with pending operator
+        let count = vim_effective_count(v)
+        let start = view.caret()
+        if vim_resolve_simple_motion(mut v, doc, mut view, cfg, start, key, mods, ch_opt, count, true, op == .Change) is .Some((dest, incl, lw)) {
+            vim_clear_pending(mut v)
+            let sp = vim_span_from_motion(doc, start, dest, incl, lw)
+            let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, op, sp)
+            vim_finish_change(mut v, mutd)
+            return .Handled
+        }
+        // Unrecognized key cancels pending operator
+        vim_clear_pending(mut v)
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+
+    // 4. Ctrl chords in Normal mode
+    if vim_ctrl_ascii(key, mods, text) is .Some(c) {
+        let count = if v.count > 0 { v.count } else { 1 }
+        if c == 'r' {
+            vim_clear_pending(mut v)
+            for _ in 0..count { editor_redo(mut doc, mut view) }
+            view.set_caret(vim_clamp_normal(doc, view.caret()))
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        if c == 'v' {
+            vim_clear_pending(mut v)
+            v.visual_anchor = view.caret()
+            v.mode = .VisualBlock
+            vim_sync_visual_sel(mut v, doc, mut view, view.caret())
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        if c == 'a' || c == 'x' {
+            vim_clear_pending(mut v)
+            let delta = if c == 'a' { count.to_i64() } else { -count.to_i64() }
+            let ok = vim_inc_dec(mut doc, mut view, delta)
+            vim_finish_change(mut v, ok)
+            return .Handled
+        }
+    }
+
+    // 5. Motions without pending operator
+    let count = if v.count > 0 { v.count } else { 1 }
+    if vim_resolve_simple_motion(mut v, doc, mut view, cfg, view.caret(), key, mods, ch_opt, count, false, false) is .Some((dest, _, _)) {
+        let keep_goal = view.goal_col
+        vim_clear_pending(mut v)
+        view.set_caret(vim_clamp_normal(doc, dest))
+        view.goal_col = keep_goal
+        editor_reveal(doc, mut view)
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+
+    // 6. Normal mode commands
+    let .Some(ch) = ch_opt else {
+        // Non-Vim Cmd/Opt chords pass through to the workbench.
+        vim_clear_pending(mut v)
+        vim_finish_change(mut v, false)
+        return if mods.cmd || mods.opt { .PassThrough } else { .Handled }
+    }
+
+    // Prefix starters
+    if ch == 'g' || ch == 'f' || ch == 'F' || ch == 't' || ch == 'T' || ch == 'r' || ch == 'm' || ch == '\'' || ch == '`' || ch == '"' || ch == '@' || ch == 'z' {
+        v.pending_prefix = ch
+        return .Handled
+    }
+    if ch == 'q' {
+        if v.recording_macro != 0 {
+            let reg = v.recording_macro
+            v.recording_macro = 0
+            v.macros.insert(reg, std.mem.take(mut v.macro_buf))
+            v.status_msg = ""
+            vim_clear_pending(mut v)
+            vim_finish_change(mut v, false)
+            return .Handled
+        }
+        v.pending_prefix = 'q'
+        return .Handled
+    }
+
+    // Operator starters
+    let op_start: Option<VimOp> = if ch == 'd' { .Some(.Delete) }
+        else if ch == 'c' { .Some(.Change) }
+        else if ch == 'y' { .Some(.Yank) }
+        else if ch == '>' { .Some(.Indent) }
+        else if ch == '<' { .Some(.Outdent) }
+        else { .None }
+    if op_start is .Some(op) {
+        v.op_count = v.count
+        v.count = 0
+        v.pending_op = .Some(op)
+        return .Handled
+    }
+
+    // Dot repeat `.`
+    if ch == '.' {
+        let dot_count = v.count
+        vim_clear_pending(mut v)
+        v.change_buf.clear()
+        vim_dot_repeat(mut v, mut doc, mut view, cfg, dot_count)
+        return .Handled
+    }
+
+    // Insert transitions
+    if ch == 'i' {
+        vim_clear_pending(mut v)
+        doc.seal_undo()
+        v.mode = .Insert
+        vim_finish_change(mut v, true)
+        return .Handled
+    }
+    if ch == 'I' {
+        vim_clear_pending(mut v)
+        view.set_caret(vim_first_nonblank(doc, doc.line_of(view.caret())))
+        doc.seal_undo()
+        v.mode = .Insert
+        vim_finish_change(mut v, true)
+        return .Handled
+    }
+    if ch == 'a' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        if caret < le { view.set_caret(vim_next_char(doc, caret)) }
+        doc.seal_undo()
+        v.mode = .Insert
+        vim_finish_change(mut v, true)
+        return .Handled
+    }
+    if ch == 'A' {
+        vim_clear_pending(mut v)
+        view.set_caret(doc.line_end(doc.line_of(view.caret())))
+        doc.seal_undo()
+        v.mode = .Insert
+        vim_finish_change(mut v, true)
+        return .Handled
+    }
+    if ch == 'o' || ch == 'O' {
+        vim_clear_pending(mut v)
+        vim_open_line(mut doc, mut view, ch == 'o')
+        v.mode = .Insert
+        vim_finish_change(mut v, true)
+        return .Handled
+    }
+    if ch == 's' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        let end = caret
+        for _ in 0..count { if end < le { end = vim_next_char(doc, end) } }
+        let sp = VimSpan { from: caret, to: end, linewise: false }
+        let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Change, sp)
+        vim_finish_change(mut v, mutd)
+        return .Handled
+    }
+    if ch == 'S' {
+        vim_clear_pending(mut v)
+        let cur = doc.line_of(view.caret())
+        let max_line = doc.line_count() - 1
+        let last = if cur + count - 1 > max_line { max_line } else { cur + count - 1 }
+        let sp = VimSpan { from: doc.line_start(cur), to: doc.line_end(last), linewise: true }
+        let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Change, sp)
+        vim_finish_change(mut v, mutd)
+        return .Handled
+    }
+    if ch == 'C' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        let sp = VimSpan { from: caret, to: le, linewise: false }
+        let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Change, sp)
+        vim_finish_change(mut v, mutd)
+        return .Handled
+    }
+
+    // Single-key edits
+    if ch == 'D' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        let sp = VimSpan { from: caret, to: le, linewise: false }
+        let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Delete, sp)
+        vim_finish_change(mut v, mutd)
+        return .Handled
+    }
+    if ch == 'Y' {
+        vim_clear_pending(mut v)
+        let cur = doc.line_of(view.caret())
+        let max_line = doc.line_count() - 1
+        let last = if cur + count - 1 > max_line { max_line } else { cur + count - 1 }
+        let sp = VimSpan { from: doc.line_start(cur), to: doc.line_end(last), linewise: true }
+        let _ = vim_apply_op(mut v, mut doc, mut view, cfg, .Yank, sp)
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+    if ch == 'x' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        let end = caret
+        for _ in 0..count { if end < le { end = vim_next_char(doc, end) } }
+        if end > caret {
+            let sp = VimSpan { from: caret, to: end, linewise: false }
+            let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Delete, sp)
+            vim_finish_change(mut v, mutd)
+        } else {
+            vim_finish_change(mut v, false)
+        }
+        return .Handled
+    }
+    if ch == 'X' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let ls = doc.line_start(doc.line_of(caret))
+        let start = caret
+        for _ in 0..count { if start > ls { start = vim_prev_char(doc, start) } }
+        if caret > start {
+            let sp = VimSpan { from: start, to: caret, linewise: false }
+            let mutd = vim_apply_op(mut v, mut doc, mut view, cfg, .Delete, sp)
+            vim_finish_change(mut v, mutd)
+        } else {
+            vim_finish_change(mut v, false)
+        }
+        return .Handled
+    }
+    if ch == 'J' {
+        vim_clear_pending(mut v)
+        let cur = doc.line_of(view.caret())
+        let extra = if count <= 1 { 1u64 } else { count - 1 }
+        let ok = vim_join_lines(mut doc, mut view, cur, cur + extra)
+        vim_finish_change(mut v, ok)
+        return .Handled
+    }
+    if ch == '~' {
+        vim_clear_pending(mut v)
+        let caret = view.caret()
+        let le = doc.line_end(doc.line_of(caret))
+        let end = caret
+        for _ in 0..count { if end < le { end = vim_next_char(doc, end) } }
+        if end > caret {
+            let orig = doc.text_range(caret, end)
+            let rep = vim_transform_ascii_case(orig, 't')
+            vim_replace_range(mut doc, mut view, caret, end, rep, end)
+            view.set_caret(vim_clamp_normal(doc, end))
+            vim_finish_change(mut v, true)
+        } else {
+            vim_finish_change(mut v, false)
+        }
+        return .Handled
+    }
+    if ch == 'p' || ch == 'P' {
+        vim_clear_pending(mut v)
+        let ok = vim_paste(mut v, mut doc, mut view, ch == 'p', count)
+        vim_finish_change(mut v, ok)
+        return .Handled
+    }
+    if ch == 'u' {
+        vim_clear_pending(mut v)
+        for _ in 0..count { editor_undo(mut doc, mut view) }
+        view.set_caret(vim_clamp_normal(doc, view.caret()))
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+
+    // Visual transitions
+    if ch == 'v' || ch == 'V' {
+        vim_clear_pending(mut v)
+        v.visual_anchor = view.caret()
+        v.mode = if ch == 'v' { .Visual } else { .VisualLine }
+        vim_sync_visual_sel(mut v, doc, mut view, view.caret())
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+
+    // Command line & Search
+    if ch == ':' {
+        vim_clear_pending(mut v)
+        v.cmd_buf = ""
+        v.mode = .CommandLine
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+    if ch == '/' || ch == '?' {
+        vim_clear_pending(mut v)
+        v.cmd_buf = ""
+        v.mode = if ch == '/' { .SearchFwd } else { .SearchBwd }
+        vim_finish_change(mut v, false)
+        return .Handled
+    }
+    if ch == 'n' || ch == 'N' {
+        vim_clear_pending(mut v)
+        vim_finish_change(mut v, false)
+        if v.last_search.is_empty() {
+            v.status_msg = "No previous search pattern"
+            return .Handled
+        }
+        let bwd = if ch == 'n' { v.last_search_bwd } else { !v.last_search_bwd }
+        for _ in 0..count {
+            if vim_search_doc(doc, view.caret(), v.last_search, bwd, false) is .Some(pos) {
+                view.set_caret(vim_clamp_normal(doc, pos))
+                editor_reveal(doc, mut view)
+            } else {
+                v.status_msg = "Pattern not found: ${v.last_search}"
+                break
+            }
+        }
+        return .SearchNext { pattern: v.last_search.clone(), backward: bwd }
+    }
+    if ch == '*' || ch == '#' {
+        vim_clear_pending(mut v)
+        vim_finish_change(mut v, false)
+        let .Some(word) = vim_word_under_cursor(doc, view.caret()) else { return .Handled }
+        let bwd = ch == '#'
+        v.last_search = word.clone()
+        v.last_search_bwd = bwd
+        for _ in 0..count {
+            if vim_search_doc(doc, view.caret(), word, bwd, true) is .Some(pos) {
+                view.set_caret(vim_clamp_normal(doc, pos))
+                editor_reveal(doc, mut view)
+            }
+        }
+        return .SearchNext { pattern: word, backward: bwd }
+    }
+
+    vim_clear_pending(mut v)
+    vim_finish_change(mut v, false)
+    .Handled
+}
+
+/// Top-level Vim key dispatcher. Mutates `v`, `doc`, and `view` directly and returns a `VimAction`
+/// for workbench-level commands or `.PassThrough` for ordinary Insert-mode typing.
+pub fn vim_handle_key(mut v: VimState, mut doc: Doc, mut view: EditorView, cfg: EditorConfig, key: ui.KeyIn, mods: ui.Mods, text: str) -> VimAction {
+    // Record keystrokes into the active macro buffer unless stopping recording with `q` in Normal.
+    if v.recording_macro != 0 && v.replay_depth == 0 {
+        let ch_opt = vim_plain_ascii(key, mods, text)
+        let stopping = v.mode == .Normal && v.pending_op is .None && v.pending_prefix == 0 && ch_opt is .Some('q')
+        if !stopping {
+            let tok = vim_encode_key(key, mods, text)
+            if !tok.is_empty() { v.macro_buf.push(tok) }
+        }
+    }
+    match v.mode {
+        .Normal => vim_handle_normal(mut v, mut doc, mut view, cfg, key, mods, text)
+        .Insert => vim_handle_insert(mut v, mut doc, mut view, cfg, key, mods, text)
+        .Visual | .VisualLine | .VisualBlock => vim_handle_visual(mut v, mut doc, mut view, cfg, key, mods, text)
+        .CommandLine | .SearchFwd | .SearchBwd => vim_handle_cmdline(mut v, mut doc, mut view, key, mods, text)
+    }
+}

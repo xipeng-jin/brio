@@ -1,0 +1,103 @@
+namespace brio
+
+test "locale_from_code parses English, Simplified Chinese, and Traditional Chinese variants" {
+    assert locale_from_code("en") == .En
+    assert locale_from_code("en-US") == .En
+    assert locale_from_code("") == .En
+    assert locale_from_code("fr-FR") == .En
+
+    assert locale_from_code("zh-CN") == .ZhCn
+    assert locale_from_code("zh_CN") == .ZhCn
+    assert locale_from_code("zh") == .ZhCn
+    assert locale_from_code("ZH-cn") == .ZhCn
+    assert locale_from_code("zh-Hans") == .ZhCn
+    assert locale_from_code("  zh_cn  ") == .ZhCn
+
+    assert locale_from_code("zh-TW") == .ZhTw
+    assert locale_from_code("zh_TW") == .ZhTw
+    assert locale_from_code("zh-Hant") == .ZhTw
+    assert locale_from_code("ZH_HANT") == .ZhTw
+    assert locale_from_code("zh-HK") == .ZhTw
+}
+
+test "locale_code and locale_label round-trip all 3 locales" {
+    assert locale_code(.En) == "en"
+    assert locale_code(.ZhCn) == "zh-CN"
+    assert locale_code(.ZhTw) == "zh-TW"
+
+    assert locale_label(.En) == "English"
+    assert locale_label(.ZhCn) == "简体中文"
+    assert locale_label(.ZhTw) == "繁體中文"
+
+    assert locale_from_code(locale_code(.En)) == .En
+    assert locale_from_code(locale_code(.ZhCn)) == .ZhCn
+    assert locale_from_code(locale_code(.ZhTw)) == .ZhTw
+}
+
+test "tr translates every core UI category across En, ZhCn, and ZhTw" {
+    let keys: [str; 53] = [
+        // Sidebar tabs
+        "files", "search", "git", "outline", "plugins",
+        // Start page actions
+        "new_file", "open_file", "open_folder", "quick_open",
+        "command_palette", "settings", "clone_repo", "recent", "start",
+        // Settings pages
+        "general", "appearance", "editor", "modules", "lsp",
+        "format", "terminal", "keys", "about",
+        // Status bar labels
+        "spaces", "tabs", "problems", "read_only", "words",
+        // Dialogs
+        "save", "dont_save", "cancel", "discard", "reload", "keep_mine", "compare",
+        // Context menus
+        "cut", "copy", "paste", "rename", "delete",
+        // Find & replace
+        "find", "replace", "replace_all", "no_results",
+        // Git
+        "commit", "commit_all", "stage", "unstage", "push", "pull", "fetch", "stash", "branches",
+    ]
+    let locales: [Locale; 3] = [.En, .ZhCn, .ZhTw]
+    for loc in locales {
+        for k in keys {
+            let v = tr(loc, k)
+            assert !v.is_empty()
+            // Every known key translates to something distinct from the raw snake_case key
+            // (except single-word keys that stay lowercase only if untranslated; all En strings are capitalized).
+            assert v != k
+        }
+    }
+    // Terminal keys
+    let term_keys: [str; 3] = ["new_terminal", "split_terminal", "clear"]
+    for loc in locales {
+        for k in term_keys {
+            let v = tr(loc, k)
+            assert !v.is_empty() && v != k
+        }
+    }
+}
+
+test "tr produces distinct localized copy across locales and falls back on unknown keys" {
+    assert tr(.En, "files") == "Files"
+    assert tr(.ZhCn, "files") == "文件"
+    assert tr(.ZhTw, "files") == "檔案"
+
+    assert tr(.En, "settings") == "Settings"
+    assert tr(.ZhCn, "settings") == "设置"
+    assert tr(.ZhTw, "settings") == "設定"
+
+    assert tr(.En, "dont_save") == "Don't Save"
+    assert tr(.ZhCn, "dont_save") == "不保存"
+    assert tr(.ZhTw, "dont_save") == "不要儲存"
+
+    assert tr(.En, "replace_all") == "Replace All"
+    assert tr(.ZhCn, "replace_all") == "全部替换"
+    assert tr(.ZhTw, "replace_all") == "全部取代"
+
+    assert tr(.En, "new_terminal") == "New Terminal"
+    assert tr(.ZhCn, "new_terminal") == "新建终端"
+    assert tr(.ZhTw, "new_terminal") == "新增終端機"
+
+    // Unknown keys fall back to the key itself.
+    assert tr(.En, "unknown_ui_key") == "unknown_ui_key"
+    assert tr(.ZhCn, "unknown_ui_key") == "unknown_ui_key"
+    assert tr(.ZhTw, "unknown_ui_key") == "unknown_ui_key"
+}

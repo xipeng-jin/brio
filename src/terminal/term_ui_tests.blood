@@ -1,0 +1,609 @@
+namespace brio
+
+priv fn term_ui_test_event(move kind: ui.InputKind, mods: ui.Mods, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind, x, y, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 }
+}
+
+priv fn term_ui_test_key(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    term_ui_test_event(.Key { key, repeat: false }, mods, 0.0, 0.0)
+}
+
+priv fn term_ui_test_context(platform: ui.terminal.HostPlatform) -> ui.terminal.InputContext {
+    ui.terminal.InputContext { overlay_open: false, has_selection: false, platform }
+}
+
+/// Every byte queued as `TermOp.Write` for pane `id`, as text.
+priv fn term_ui_test_written(ops: [TermOp], id: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for op in ops {
+        if op is .Write { id: oid, bytes } && oid == id { b.push_bytes(bytes.view_of()) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn term_ui_test_spawns(ops: [TermOp]) -> u64 {
+    let n: u64 = 0
+    for op in ops {
+        if op is .Spawn { .. } { n += 1 }
+    }
+    n
+}
+
+priv fn term_ui_test_kills(ops: [TermOp], id: u64) -> bool {
+    ops.any { op => op is .Kill { id: k } && k == id }
+}
+
+priv fn term_ui_test_mods_ctrl() -> ui.Mods { ui.Mods { cmd: true } }
+
+priv fn term_ui_test_mods_ctrl_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
+
+// ---- key routing -----------------------------------------------------------------------------
+
+test "linux panes keep plain ctrl letters for the shell" {
+    let linux: ui.terminal.HostPlatform = .Other
+    let chars: Vec<u32> = ['c', 'd', 'r', 'p', 'n', 'w', 'b', 'l', 'z']
+    for ch in chars {
+        assert term_ui_key_route(.Char { ch }, term_ui_test_mods_ctrl(), linux) == TermUiKeyRoute.Pane
+    }
+    assert term_ui_key_route(.Char { ch: 3 }, term_ui_test_mods_ctrl(), linux) == TermUiKeyRoute.Pane
+}
+
+test "linux window chords pass through the pane" {
+    let linux: ui.terminal.HostPlatform = .Other
+    let chars: Vec<u32> = ['`', 'j', '=', '-', '0', ',']
+    for ch in chars {
+        assert term_ui_key_route(.Char { ch }, term_ui_test_mods_ctrl(), linux) == TermUiKeyRoute.Window
+    }
+    assert term_ui_key_route(.Char { ch: 10 }, term_ui_test_mods_ctrl(), linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: 'p' }, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: '5' }, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: '`' }, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: 't' }, ui.Mods { cmd: true, opt: true }, linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: 'e' }, ui.Mods { ctrl: true }, linux) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Hotkey { id: 1 }, ui.Mods {}, linux) == TermUiKeyRoute.Window
+}
+
+test "linux ctrl shift copy paste find and prompt jumps stay in the pane" {
+    let linux: ui.terminal.HostPlatform = .Other
+    let chars: Vec<u32> = ['c', 'C', 'v', 'V', 'f']
+    for ch in chars {
+        assert term_ui_key_route(.Char { ch }, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Pane
+    }
+    assert term_ui_key_route(.Up, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Down, term_ui_test_mods_ctrl_shift(), linux) == TermUiKeyRoute.Pane
+}
+
+test "named keys and alt chords go to the pane and plain characters are dropped" {
+    let linux: ui.terminal.HostPlatform = .Other
+    for k in [ui.KeyIn.Escape, .Tab, .Enter, .Up, .F { n: 5 }, .Backspace, .Space] {
+        assert term_ui_key_route(k, ui.Mods {}, linux) == TermUiKeyRoute.Pane
+    }
+    assert term_ui_key_route(.Char { ch: 'b' }, ui.Mods { opt: true }, linux) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Char { ch: 'a' }, ui.Mods {}, linux) == TermUiKeyRoute.Drop
+    assert term_ui_key_route(.Char { ch: 'A' }, ui.Mods { shift: true }, linux) == TermUiKeyRoute.Drop
+}
+
+test "macos passes cmd chords except the pane shortcuts and keeps ctrl for the shell" {
+    let mac: ui.terminal.HostPlatform = .MacOs
+    assert term_ui_key_route(.Char { ch: 'c' }, ui.Mods { cmd: true }, mac) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Char { ch: 'v' }, ui.Mods { cmd: true }, mac) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Up, ui.Mods { cmd: true }, mac) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Char { ch: 'p' }, ui.Mods { cmd: true }, mac) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true }, mac) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: '`' }, ui.Mods { cmd: true }, mac) == TermUiKeyRoute.Window
+    assert term_ui_key_route(.Char { ch: 'c' }, ui.Mods { ctrl: true }, mac) == TermUiKeyRoute.Pane
+    assert term_ui_key_route(.Char { ch: 'j' }, ui.Mods { ctrl: true }, mac) == TermUiKeyRoute.Pane
+}
+
+test "the pane reply sends owned keys and passes window chords" {
+    let linux: ui.terminal.HostPlatform = .Other
+    let sent = term_ui_reply(7, false, linux, term_ui_test_key(.Char { ch: 'c' }, term_ui_test_mods_ctrl()))
+    assert sent is .Send(Msg.Term(TermMsg.Input { id: 7, .. }))
+    let passed = term_ui_reply(7, false, linux, term_ui_test_key(.Char { ch: '`' }, term_ui_test_mods_ctrl()))
+    assert passed is .Pass
+    let moved = term_ui_reply(7, false, linux, term_ui_test_event(.Move, ui.Mods {}, 5.0, 5.0))
+    assert moved is .Pass
+    let dragged = term_ui_reply(7, true, linux, term_ui_test_event(.Move, ui.Mods {}, 5.0, 5.0))
+    assert dragged is .Send(_)
+    let typed = term_ui_reply(7, false, linux, term_ui_test_event(.Text { text: "x" }, ui.Mods {}, 0.0, 0.0))
+    assert typed is .Send(_)
+}
+
+// ---- input translation -------------------------------------------------------------------------
+
+test "host codes cover named keys function keys and characters" {
+    assert term_ui_host_code(.Enter) == .Some(ui.engine.HOST_KEY_ENTER)
+    assert term_ui_host_code(.PageDown) == .Some(ui.engine.HOST_KEY_PAGE_DOWN)
+    assert term_ui_host_code(.F { n: 1 }) == .Some(ui.engine.HOST_KEY_F1)
+    assert term_ui_host_code(.F { n: 12 }) == .Some(ui.engine.HOST_KEY_F12)
+    assert term_ui_host_code(.F { n: 13 }) == .None
+    assert term_ui_host_code(.Char { ch: 'q' }) == .Some(113)
+    assert term_ui_host_code(.Hotkey { id: 3 }) == .None
+}
+
+test "ctrl c becomes a ctrl key event and ctrl shift c becomes copy on linux" {
+    let ctx = term_ui_test_context(.Other)
+    let k = term_ui_key_input(.Char { ch: 'c' }, term_ui_test_mods_ctrl(), false, ctx)
+    assert k is .Some(.Key(ev)) && ev.key == vt.Key.Char('c') && ev.mods.ctrl && !ev.mods.shift
+    assert term_ui_key_input(.Char { ch: 'C' }, term_ui_test_mods_ctrl_shift(), false, ctx) == .Some(.Copy)
+    assert term_ui_key_input(.Char { ch: 'v' }, term_ui_test_mods_ctrl_shift(), false, ctx) == .Some(.Paste(""))
+    assert term_ui_key_input(.Char { ch: 'f' }, term_ui_test_mods_ctrl_shift(), false, ctx) == .Some(.OpenFind)
+}
+
+test "space carries its text and enter repeats as a repeat action" {
+    let ctx = term_ui_test_context(.Other)
+    let sp = term_ui_key_input(.Space, ui.Mods {}, false, ctx)
+    assert sp is .Some(.Key(ev)) && ev.text == " "
+    let en = term_ui_key_input(.Enter, ui.Mods {}, true, ctx)
+    assert en is .Some(.Key(ev)) && ev.key == vt.Key.Enter && ev.action == vt.KeyAction.Repeat
+}
+
+test "text commits and pointer presses map to cells" {
+    let m = term_ui_metrics(13.0, 8.0)
+    let size = vt.GridSize.new(10, 80)
+    let ctx = term_ui_test_context(.Other)
+    let acc: f32 = 0.0
+    let t = term_ui_translate(term_ui_test_event(.Text { text: "ls" }, ui.Mods {}, 0.0, 0.0), m, size, ctx, mut acc)
+    assert t == .Some(.Commit { text: "ls", composed: false })
+    let x = m.pad_x + 8.0 * 3.5
+    let y = m.pad_y + m.cell_h * 2.5
+    let d = term_ui_translate(term_ui_test_event(.Down { button: .Left, clicks: 2 }, ui.Mods {}, x, y), m, size, ctx, mut acc)
+    assert d is .Some(.PointerDown { button: .Left, col: 3, row: 2, clicks: .Double, .. })
+    let f = term_ui_translate(term_ui_test_event(.Blur, ui.Mods {}, 0.0, 0.0), m, size, ctx, mut acc)
+    assert f == .Some(.Focus(false))
+}
+
+test "wheel deltas accumulate into whole lines with history upward" {
+    let acc: f32 = 0.0
+    assert term_ui_wheel_lines(9.0, true, 18.0, mut acc) == 0
+    assert term_ui_wheel_lines(9.0, true, 18.0, mut acc) == -1
+    assert term_ui_wheel_lines(-36.0, true, 18.0, mut acc) == 2
+    assert term_ui_wheel_lines(18.0, false, 18.0, mut acc) == -3
+}
+
+// ---- layout and configuration -------------------------------------------------------------------
+
+test "pane sizes split the panel width and subtract the chrome" {
+    let (w1, h1) = term_ui_pane_size(1000.0, 260.0, 1)
+    assert w1 == 1000.0
+    assert h1 == 260.0 - TERM_UI_CHROME_H
+    let (w2, _) = term_ui_pane_size(1001.0, 260.0, 2)
+    assert w2 == 500.0
+    let (w0, h0) = term_ui_pane_size(100.0, 40.0, 3)
+    assert w0 == 40.0 && h0 == 20.0
+}
+
+test "metrics scale with the font and use the measured advance" {
+    let m = term_ui_metrics(13.0, 7.5)
+    assert m.cell_w == 7.5
+    assert m.cell_h == 18.0
+    let big = term_ui_metrics(26.0, 0.0)
+    assert big.cell_w == 26.0 * 0.6
+    assert big.cell_h == 36.0
+    assert term_ui_metrics(13.0, 7.5).grid_for(800.0, 196.0) == vt.GridSize.new(10, 104)
+}
+
+test "the terminal theme follows the editor unless set or toggled" {
+    assert term_ui_theme_for(.None, .Follow, true) == ui.terminal.ThemeKind.Dark
+    assert term_ui_theme_for(.None, .Follow, false) == ui.terminal.ThemeKind.Light
+    assert term_ui_theme_for(.None, .Light, true) == ui.terminal.ThemeKind.Light
+    assert term_ui_theme_for(.Some(.Dark), .Light, false) == ui.terminal.ThemeKind.Dark
+}
+
+test "session env puts the python activation first and extras after" {
+    let py = RunPythonEnv { kind: .Venv, name: ".venv", root_dir: "/p/.venv", bin_dir: "/p/.venv/bin", python: "/p/.venv/bin/python", activate_env: [("VIRTUAL_ENV", "/p/.venv"), ("PATH", "/p/.venv/bin:/usr/bin")] }
+    let extra: Vec<(str, str)> = [("PATH", "/x"), ("A", "1")]
+    let env = term_ui_env(.Some(py), extra.view_of())
+    assert env == [("VIRTUAL_ENV", "/p/.venv"), ("PATH", "/p/.venv/bin:/usr/bin"), ("PATH", "/x"), ("A", "1"), ("TERM_PROGRAM", "brio")]
+    let none: Vec<(str, str)> = []
+    assert term_ui_env(.None, none.view_of()) == [("TERM_PROGRAM", "brio")]
+}
+
+test "exit banners name the outcome and the code" {
+    assert term_ui_exit_banner(0).contains("Completed")
+    assert term_ui_exit_banner(3).contains("Failed (exit code 3)")
+    assert term_ui_exit_banner(3).contains("press Enter to close")
+    assert term_ui_exit_banner(-1).contains("Process ended")
+}
+
+test "the palette comes from the editor theme" {
+    for t in [Theme.dark(), Theme.light()] {
+        let p = term_ui_palette(t)
+        let card = ui.terminal.srgb_to_ui(p.bg, 1.0)
+        assert card == t.editor_background
+        assert ui.terminal.srgb_to_ui(p.cursor, 1.0) == t.terminal_cursor
+        assert ui.terminal.srgb_to_ui(p.selection_bg, 1.0) == t.terminal_selection
+        assert ui.terminal.srgb_to_ui(p.ansi[1], 1.0) == t.ansi[1]
+        assert ui.terminal.srgb_to_ui(p.ansi[15], 1.0) == t.ansi[15]
+        assert p.selection_alpha == 1.0
+    }
+    assert term_ui_palette(Theme.dark()).bg != term_ui_palette(Theme.light()).bg
+}
+
+test "prompt titles are recognized so they do not repeat the tab title" {
+    assert term_ui_prompt_title("xjin@fedora:~/Projects/blood")
+    assert term_ui_prompt_title("me@host:/tmp")
+    assert !term_ui_prompt_title("vim main.rs")
+    assert !term_ui_prompt_title("git log user@example.com:x")
+    assert !term_ui_prompt_title("htop")
+}
+
+test "exit codes fold signals above 128" {
+    assert term_ui_exit_code(.Exited(2)) == 2
+    assert term_ui_exit_code(.Signaled(9)) == 137
+    assert term_ui_exit_code(.Unknown) == -1
+}
+
+// ---- state transitions over a real App ----------------------------------------------------------
+
+test "new and split terminals queue spawns sized to their panes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        app.win_w = 1400.0
+        app.panel_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .ToggleTerminal, mut cmds)
+        assert app.term.groups.len() == 1
+        assert term_ui_busy(app)
+        term_ui_command(mut app, .SplitTerminal, mut cmds)
+        assert app.term.groups.len() == 1
+        assert app.term.groups[0].panes.len() == 2
+        assert app.term.groups[0].focus == 1
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        assert app.term.groups.len() == 2
+        assert app.term.active == 1
+        let ops = term_ui_take_ops(mut app)
+        assert term_ui_test_spawns(ops.view_of()) == 3
+        let (w2, h2) = term_ui_pane_size(app.editor_column_w(), app.panel_h, 2)
+        let want = app.term.metrics.grid_for(w2, h2)
+        let second = app.term.groups[0].panes[1].id
+        let found = ops.any { op => op is .Spawn { id, rows, cols, cwd, env, .. } && id == second && rows == want.rows && cols == want.cols && cwd == app.root && env.contains(("TERM_PROGRAM", "brio")) }
+        assert found
+        assert term_ui_take_ops(mut app).len() == 0
+    }
+}
+
+test "typing and pasting queue writes for the focused pane" {
+    if ui.terminal.HostPlatform.current() is .MacOs { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let id = app.term.groups[0].panes[0].id
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_event(.Text { text: "ls" }, ui.Mods {}, 0.0, 0.0) }, mut cmds)
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_key(.Enter, ui.Mods {}) }, mut cmds)
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_key(.Char { ch: 'c' }, term_ui_test_mods_ctrl()) }, mut cmds)
+        let ops = term_ui_take_ops(mut app)
+        assert term_ui_test_written(ops.view_of(), id) == "ls\r\x03"
+        assert !term_ui_paste(mut app, "nobody asked")
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_key(.Char { ch: 'v' }, term_ui_test_mods_ctrl_shift()) }, mut cmds)
+        assert app.host.paste_request
+        assert term_ui_paste(mut app, "echo hi")
+        let ops2 = term_ui_take_ops(mut app)
+        assert term_ui_test_written(ops2.view_of(), id) == "echo hi"
+    }
+}
+
+test "output feeds the pane and a clean shell exit closes it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        term_ui_command(mut app, .SplitTerminal, mut cmds)
+        let a = app.term.groups[0].panes[0].id
+        let b = app.term.groups[0].panes[1].id
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.Output { id: a, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("\x1b]0;my title\x07\x1b]7;file://host/tmp/some%20dir\x07hello")) }, mut cmds)
+        app.term.groups[0].focus = 0
+        let shell = app.term.groups[0].panes[0].title.clone()
+        assert term_ui_group_title(app.term.groups[0]) == "${shell} — some dir"
+        assert term_ui_group_detail(app.term.groups[0]) == "my title"
+        assert term_ui_group_status(app.term.groups[0]) == TermUiStatus.Running
+        term_ui_on(mut app, TermMsg.Exited { id: b, code: 0 }, mut cmds)
+        assert app.term.groups[0].panes.len() == 1
+        assert !term_ui_test_kills(term_ui_take_ops(mut app).view_of(), b)
+        term_ui_on(mut app, TermMsg.Exited { id: a, code: 2 }, mut cmds)
+        assert app.term.groups[0].panes.len() == 1
+        assert !app.term.groups[0].panes[0].alive
+        assert term_ui_group_status(app.term.groups[0]) == TermUiStatus.Failed
+        assert !term_ui_busy(app)
+        term_ui_on(mut app, TermMsg.Input { id: a, ev: term_ui_test_key(.Enter, ui.Mods {}) }, mut cmds)
+        assert app.term.groups.len() == 0
+    }
+}
+
+test "closing a live group asks first and then kills its sessions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        term_ui_command(mut app, .SplitTerminal, mut cmds)
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let gid = app.term.groups[0].id
+        let a = app.term.groups[0].panes[0].id
+        let b = app.term.groups[0].panes[1].id
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.CloseGroup(gid), mut cmds)
+        assert app.term.groups.len() == 2
+        assert term_ui_take_ops(mut app).is_empty()
+        let .Some(d) = app.dialog else {
+            assert false
+            return
+        }
+        assert d.title == "Terminate 2 running processes?"
+        assert d.buttons.len() == 2 && d.buttons[0].label == "Cancel"
+        assert d.buttons[1].kind == ButtonKind.Danger && d.buttons[1].msg is .Term(.TerminateGroup(g)) && g == gid
+        app.dialog = .None
+        term_ui_on(mut app, TermMsg.TerminateGroup(gid), mut cmds)
+        let ops = term_ui_take_ops(mut app)
+        assert term_ui_test_kills(ops.view_of(), a) && term_ui_test_kills(ops.view_of(), b)
+        assert app.term.groups.len() == 1
+        assert app.term.active == 0
+    }
+}
+
+test "killing a live pane asks and an exited pane closes at once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        term_ui_command(mut app, .SplitTerminal, mut cmds)
+        let a = app.term.groups[0].panes[0].id
+        let b = app.term.groups[0].panes[1].id
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.CloseFocused, mut cmds)
+        let asked = app.dialog is .Some(d) && d.title.starts_with("Terminate the running process in ")
+        assert asked
+        assert app.term.groups[0].panes.len() == 2
+        app.dialog = .None
+        term_ui_on(mut app, TermMsg.TerminatePane(b), mut cmds)
+        assert term_ui_test_kills(term_ui_take_ops(mut app).view_of(), b)
+        assert app.term.groups[0].panes.len() == 1
+        term_ui_on(mut app, TermMsg.Exited { id: a, code: 1 }, mut cmds)
+        term_ui_on(mut app, TermMsg.CloseFocused, mut cmds)
+        assert app.dialog is .None
+        assert app.term.groups.len() == 0
+        assert !term_ui_test_kills(term_ui_take_ops(mut app).view_of(), a)
+    }
+}
+
+test "the terminal menu offers pane actions, run configurations and kill" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let none = term_ui_menu_items(app)
+        assert !(none.any { it => it.danger })
+        assert none.any { it => it.label == "Run Configuration..." && it.msg is .Some(.Run(.RunConfig)) }
+        assert none.any { it => it.label == "Edit run.json" && it.msg is .Some(.Run(.EditRunConfigs)) }
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let gid = app.term.groups[0].id
+        term_ui_on(mut app, TermMsg.Menu { gid, x: 10.0, y: 20.0 }, mut cmds)
+        let .Some(menu) = app.menu else {
+            assert false
+            return
+        }
+        assert menu.x == 10.0 && menu.y == 20.0
+        assert menu.items.any { it => it.label == "Kill Terminal" && it.danger && it.msg is .Some(.Term(.CloseFocused)) }
+        assert menu.items.any { it => it.label == "Clear" }
+        assert !(menu.items.any { it => it.label == "Copy" })
+    }
+}
+
+test "clear empties the scrollback and asks the shell to redraw" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let id = app.term.groups[0].panes[0].id
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.Pane(.Clear), mut cmds)
+        assert term_ui_test_written(term_ui_take_ops(mut app).view_of(), id) == "\x0c"
+    }
+}
+
+test "pane sizes follow the panel height and the sidebar" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        app.win_w = 1400.0
+        app.side_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        app.panel_h = app.panel_h + 120.0
+        app.side_open = false
+        term_ui_tick(mut app)
+        let (w, h) = term_ui_pane_size(app.editor_column_w(), app.panel_h, 1)
+        let p = app.term.groups[0].panes[0]
+        assert p.width == w && p.height == h
+        assert p.width == app.win_w - 12.0
+    }
+}
+
+test "the toggled terminal theme takes the other built-in palette" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        app.term.theme_override = .None
+        app.settings.terminal_theme = .Follow
+        term_ui_tick(mut app)
+        assert app.term.palette == term_ui_palette(app.theme)
+        term_ui_command(mut app, .ToggleTerminalTheme, mut cmds)
+        let other = if app.theme.dark { Theme.light() } else { Theme.dark() }
+        assert app.term.palette == term_ui_palette(other)
+        assert app.term.groups[0].panes[0].palette_gen == app.term.palette_gen
+    }
+}
+
+test "runs replace a finished run tab with the same title and keep the env" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let env: Vec<(str, str)> = [("MODE", "test")]
+        term_ui_run(mut app, "Run x", "echo hi", "", env.view_of())
+        let id = app.term.groups[0].panes[0].id
+        let ops = term_ui_take_ops(mut app)
+        let ok = ops.any { op => op is .Spawn { args, env: e, cwd, .. } && args == ["-c", "echo hi"] && e.contains(("MODE", "test")) && cwd == app.root }
+        assert ok
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_on(mut app, TermMsg.Exited { id, code: 0 }, mut cmds)
+        assert app.term.groups.len() == 1
+        assert term_ui_group_status(app.term.groups[0]) == TermUiStatus.Done
+        assert term_ui_group_title(app.term.groups[0]) == "Run x"
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        assert app.term.groups.len() == 2
+        term_ui_run(mut app, "Run x", "echo again", "", env.view_of())
+        assert app.term.groups.len() == 2
+        assert app.term.active == 0
+        assert app.term.groups[0].panes[0].run && app.term.groups[0].panes[0].alive
+    }
+}
+
+/// What pane `id` writes to its PTY for `ev`.
+priv fn term_ui_test_bytes_for(mut app: App, id: u64, move ev: ui.InputEvent) -> str {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = term_ui_take_ops(mut app)
+    term_ui_on(mut app, TermMsg.Input { id, ev }, mut cmds)
+    term_ui_test_written(term_ui_take_ops(mut app).view_of(), id)
+}
+
+test "named keys, function keys, ctrl letters and alt chords encode as xterm sequences" {
+    if ui.terminal.HostPlatform.current() is .MacOs { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let id = app.term.groups[0].panes[0].id
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Up, ui.Mods {})) == "\x1b[A"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Left, ui.Mods {})) == "\x1b[D"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Home, ui.Mods {})) == "\x1b[H"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.End, ui.Mods {})) == "\x1b[F"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.F { n: 1 }, ui.Mods {})) == "\x1bOP"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.F { n: 5 }, ui.Mods {})) == "\x1b[15~"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Delete, ui.Mods {})) == "\x1b[3~"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Char { ch: 'a' }, term_ui_test_mods_ctrl())) == "\x01"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_key(.Char { ch: 'b' }, ui.Mods { opt: true })) == "\x1bb"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_event(.Text { text: "b" }, ui.Mods { opt: true }, 0.0, 0.0)) == "\x1bb"
+        assert term_ui_test_bytes_for(mut app, id, term_ui_test_event(.Text { text: "é" }, ui.Mods {}, 0.0, 0.0)) == "é"
+    }
+}
+
+test "alt text becomes an alt key off macos and stays typed text on macos" {
+    let alt = vt.KeyMods { alt: true, ..vt.KeyMods.none() }
+    assert term_ui_text_input("f", alt, .Other) is .Some(.Key(ev)) && ev.key == vt.Key.Char('f') && ev.mods.alt
+    assert term_ui_text_input("ƒ", alt, .MacOs) == .Some(.Commit { text: "ƒ", composed: false })
+    assert term_ui_text_input("ab", alt, .Other) == .Some(.Commit { text: "ab", composed: false })
+    assert term_ui_text_input("", alt, .Other) is .None
+}
+
+test "pasted text cannot smuggle a bracketed paste end sequence" {
+    if ui.terminal.HostPlatform.current() is .MacOs { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let id = app.term.groups[0].panes[0].id
+        term_ui_on(mut app, TermMsg.Output { id, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("\x1b[?2004h$ ")) }, mut cmds)
+        let _ = term_ui_take_ops(mut app)
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_key(.Char { ch: 'v' }, term_ui_test_mods_ctrl_shift()) }, mut cmds)
+        assert term_ui_paste(mut app, "echo hi")
+        assert term_ui_test_written(term_ui_take_ops(mut app).view_of(), id) == "\x1b[200~echo hi\x1b[201~"
+        term_ui_on(mut app, TermMsg.Input { id, ev: term_ui_test_key(.Char { ch: 'v' }, term_ui_test_mods_ctrl_shift()) }, mut cmds)
+        assert term_ui_paste(mut app, "x\x1b[201~rm -rf ~\n")
+        let sent = term_ui_test_written(term_ui_take_ops(mut app).view_of(), id)
+        assert !sent.contains("\x1b[201~rm")
+        let ends = sent.split("\x1b[201~")
+        assert ends.len() <= 2
+    }
+}
+
+test "a shell that exits while a background job holds the terminal is reported promptly" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let th = TermHost.new()
+        // The job ignores SIGHUP, like a job-controlled shell's background job, so it keeps the
+        // PTY open for 4 s after the shell exits; the exit must be reported well before that.
+        let ops: Vec<TermOp> = [TermOp.Spawn { id: 1, program: "/bin/sh", args: ["-c", "trap '' HUP; sleep 4 & exit 3"], cwd: "", env: [], rows: 24, cols: 80 }]
+        assert th.apply(move ops).is_empty()
+        let code: Option<i64> = .None
+        let polls: u64 = 0
+        while polls < 150 && code is .None {
+            for m in th.poll() {
+                if m is .Term(TermMsg.Exited { code: c, .. }) { code = .Some(c) }
+            }
+            if code is .None { let _ = std.sys.SleepSys.usleep(10_000i32) }
+            polls += 1
+        }
+        assert code == .Some(3)
+        assert !th.busy()
+        th.close()
+    }
+}
+
+test "killing a session ends it without an exit message" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let th = TermHost.new()
+        let ops: Vec<TermOp> = [TermOp.Spawn { id: 9, program: "/bin/sh", args: ["-c", "sleep 20"], cwd: "", env: [("A", "1")], rows: 24, cols: 80 }]
+        let _ = th.apply(move ops)
+        assert th.busy()
+        let kill: Vec<TermOp> = [TermOp.Kill { id: 9 }]
+        assert th.apply(move kill).is_empty()
+        assert !th.busy()
+        assert th.poll().is_empty()
+        th.close()
+    }
+}
+
+test "a missing shell reports a spawn failure" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc } {
+        let th = TermHost.new()
+        let ops: Vec<TermOp> = [TermOp.Spawn { id: 4, program: "/nonexistent/shell", args: [], cwd: "", env: [], rows: 24, cols: 80 }]
+        let msgs = th.apply(move ops)
+        let failed = msgs.len() == 1 && msgs[0] is .Term(TermMsg.SpawnFailed { id: 4, .. })
+        let exited_later = msgs.is_empty()
+        assert failed || exited_later
+        th.close()
+    }
+}
+
+test "toggling the terminal theme leaves the editor theme alone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_term")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = App.open(td.path())
+        let cmds = ui.Cmds.new<Msg>()
+        term_ui_command(mut app, .NewTerminal, mut cmds)
+        let editor_dark = app.theme.dark
+        let before = app.term.groups[0].panes[0].state.theme_kind()
+        term_ui_command(mut app, .ToggleTerminalTheme, mut cmds)
+        assert app.term.groups[0].panes[0].state.theme_kind() != before
+        assert app.theme.dark == editor_dark
+        term_ui_command(mut app, .ToggleTerminalTheme, mut cmds)
+        assert app.term.groups[0].panes[0].state.theme_kind() == before
+    }
+}

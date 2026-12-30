@@ -1,0 +1,224 @@
+/// Side-by-side diff rows with intra-line (word-level) change ranges.
+namespace brio
+
+@derive(Copy, Eq, Show)
+pub enum GitSideKind {
+    Same
+    Changed
+    Added
+    Removed
+    HunkHeader
+}
+
+/// One side-by-side row. `*_marks` are byte ranges `[start, end)` of changed tokens in the
+/// matching text, always on UTF-8 boundaries. A `HunkHeader` row puts the `@@` line in
+/// `left_text`.
+@derive(Eq, Show)
+pub struct GitSideRow {
+    pub kind: GitSideKind
+    pub left_no: Option<u64> = .None
+    pub left_text: str = ""
+    pub right_no: Option<u64> = .None
+    pub right_text: str = ""
+    pub left_marks: Vec<(u64, u64)> = Vec.new()
+    pub right_marks: Vec<(u64, u64)> = Vec.new()
+}
+
+/// Lines longer than this (either side) are marked whole instead of token-diffed.
+priv const GIT_WORD_DIFF_MAX_BYTES: u64 = 2000
+/// Lines with more tokens than this (either side) are marked whole.
+pub const GIT_WORD_DIFF_MAX_TOKENS: u64 = 500
+/// Tokens one [[brio.git_side_by_side]] call word-diffs in total; once spent, later changed
+/// lines are marked whole, so a huge rewritten file costs bounded time.
+pub const GIT_WORD_DIFF_BUDGET: u64 = 100_000
+
+/// First code point that gets a token of its own: CJK, kana, Hangul, and symbols from here up
+/// are written without spaces between words.
+priv const GIT_WIDE_CHAR_MIN: u32 = 0x2E80
+
+priv fn git_is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn git_is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+/// Whether the scalar at byte `i` (a boundary) joins a word run: ASCII word bytes and non-ASCII
+/// letters below `GIT_WIDE_CHAR_MIN` (accented Latin, Greek, Cyrillic, ...).
+priv fn git_word_char_at(s: str, i: u64) -> bool {
+    let c: u8 = s.byte(i)
+    if c < 128 {
+        return git_is_word_byte(c)
+    }
+    std.text.decode_char(s, i).c < GIT_WIDE_CHAR_MIN
+}
+
+/// The byte length of the scalar at `i` (`1` for ASCII).
+priv fn git_char_len(s: str, i: u64) -> u64 {
+    if s.byte(i) < 128 { 1 } else { std.text.decode_char(s, i).len }
+}
+
+/// Token start offsets of `s` plus a final `s.len()`. Tokens are word runs (ASCII alphanumerics,
+/// `_`, and non-ASCII letters below U+2E80), whitespace runs, single CJK/kana/Hangul/emoji
+/// characters, or single punctuation bytes. Every offset is a character boundary.
+pub fn git_tokens(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        out.push(i)
+        let c: u8 = s.byte(i)
+        if git_is_space_byte(c) {
+            i += 1
+            while i < n && git_is_space_byte(s.byte(i)) {
+                i += 1
+            }
+        } else if git_word_char_at(s, i) {
+            i += git_char_len(s, i)
+            while i < n && git_word_char_at(s, i) {
+                i += git_char_len(s, i)
+            }
+        } else {
+            i += git_char_len(s, i)
+        }
+    }
+    out.push(n)
+    out
+}
+
+/// One token per line, so `diff.diff_lines` diffs token sequences.
+priv fn git_token_lines(s: str, toks: [u64]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + toks.len())
+    for k in 0..toks.len() - 1 {
+        out.push_str(s[toks[k]..toks[k + 1]])
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn git_push_range(mut marks: Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return
+    }
+    let n: u64 = marks.len()
+    if n > 0 && marks[n - 1].1 >= start {
+        if end > marks[n - 1].1 {
+            marks[n - 1] = (marks[n - 1].0, end)
+        }
+        return
+    }
+    marks.push((start, end))
+}
+
+priv fn git_whole_marks(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let left: Vec<(u64, u64)> = []
+    let right: Vec<(u64, u64)> = []
+    git_push_range(mut left, 0, old.len())
+    git_push_range(mut right, 0, new.len())
+    (left, right)
+}
+
+/// [[brio.git_word_marks]] drawing from `budget` tokens; a line pair that would overspend it is
+/// marked whole without diffing.
+priv fn git_word_marks_within(old: str, new: str, mut budget: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    if old == new {
+        let none: (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+        return none
+    }
+    if old.len() > GIT_WORD_DIFF_MAX_BYTES || new.len() > GIT_WORD_DIFF_MAX_BYTES {
+        return git_whole_marks(old, new)
+    }
+    let ta: Vec<u64> = git_tokens(old)
+    let tb: Vec<u64> = git_tokens(new)
+    let cost: u64 = ta.len() + tb.len()
+    if ta.len() > GIT_WORD_DIFF_MAX_TOKENS + 1 || tb.len() > GIT_WORD_DIFF_MAX_TOKENS + 1 || cost > budget {
+        return git_whole_marks(old, new)
+    }
+    budget -= cost
+    let left: Vec<(u64, u64)> = []
+    let right: Vec<(u64, u64)> = []
+    let la: std.bytes.Bytes = git_token_lines(old, ta)
+    let lb: std.bytes.Bytes = git_token_lines(new, tb)
+    for e in diff.diff_lines(la.view_of(), lb.view_of()) {
+        if e.op == diff.EditOp.Delete {
+            git_push_range(mut left, ta[e.a_start], ta[e.a_start + e.a_len])
+        } else if e.op == diff.EditOp.Insert {
+            git_push_range(mut right, tb[e.b_start], tb[e.b_start + e.b_len])
+        }
+    }
+    (left, right)
+}
+
+/// Changed byte ranges of `old` and `new` from a token-level diff. Lines over
+/// `GIT_WORD_DIFF_MAX_BYTES` or `GIT_WORD_DIFF_MAX_TOKENS` come back marked whole.
+priv fn git_word_marks(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let budget: u64 = GIT_WORD_DIFF_BUDGET
+    git_word_marks_within(old, new, mut budget)
+}
+
+/// Pairs a run of deletions with the additions that follow: equal positions become `Changed`
+/// rows with word marks, the rest `Removed` or `Added`.
+priv fn git_flush_side_run(mut rows: Vec<GitSideRow>, dels: [GitDiffLine], adds: [GitDiffLine], mut budget: u64) {
+    let n: u64 = std.num.max(dels.len(), adds.len())
+    for k in 0..n {
+        if k < dels.len() && k < adds.len() {
+            let marks: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks_within(dels[k].text, adds[k].text, mut budget)
+            rows.push(GitSideRow {
+                kind: .Changed,
+                left_no: dels[k].old_no,
+                left_text: dels[k].text.clone(),
+                right_no: adds[k].new_no,
+                right_text: adds[k].text.clone(),
+                left_marks: marks.0,
+                right_marks: marks.1,
+            })
+        } else if k < dels.len() {
+            rows.push(GitSideRow { kind: .Removed, left_no: dels[k].old_no, left_text: dels[k].text.clone() })
+        } else {
+            rows.push(GitSideRow { kind: .Added, right_no: adds[k].new_no, right_text: adds[k].text.clone() })
+        }
+    }
+}
+
+priv fn git_side_hunk_within(h: GitHunk, mut rows: Vec<GitSideRow>, mut budget: u64) {
+    rows.push(GitSideRow { kind: .HunkHeader, left_text: h.header.clone() })
+    let dels: Vec<GitDiffLine> = []
+    let adds: Vec<GitDiffLine> = []
+    for l in h.lines {
+        match l.kind {
+            .Context => {
+                git_flush_side_run(mut rows, dels, adds, mut budget)
+                dels.clear()
+                adds.clear()
+                rows.push(GitSideRow { kind: .Same, left_no: l.old_no, left_text: l.text.clone(), right_no: l.new_no, right_text: l.text.clone() })
+            },
+            .Del => {
+                if !adds.is_empty() {
+                    git_flush_side_run(mut rows, dels, adds, mut budget)
+                    dels.clear()
+                    adds.clear()
+                }
+                dels.push(l.clone())
+            },
+            .Add => adds.push(l.clone()),
+        }
+    }
+    git_flush_side_run(mut rows, dels, adds, mut budget)
+}
+
+/// Appends `h`'s rows to `rows`: a `HunkHeader` row, then context as `Same` and paired changes.
+pub fn git_side_by_side_hunk(h: GitHunk, mut rows: Vec<GitSideRow>) {
+    let budget: u64 = GIT_WORD_DIFF_BUDGET
+    git_side_hunk_within(h, mut rows, mut budget)
+}
+
+/// Side-by-side rows for every hunk of `d`, word-diffing within `GIT_WORD_DIFF_BUDGET` tokens.
+pub fn git_side_by_side(d: GitFileDiff) -> Vec<GitSideRow> {
+    let rows: Vec<GitSideRow> = []
+    let budget: u64 = GIT_WORD_DIFF_BUDGET
+    for h in d.hunks {
+        git_side_hunk_within(h, mut rows, mut budget)
+    }
+    rows
+}

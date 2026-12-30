@@ -1,0 +1,203 @@
+namespace brio
+
+test "format args expand file and dir placeholders" {
+    let spec: FormatSpec = FormatSpec { program: "fmt", args: ["--path", r"${file}", r"--root=${dir}", "plain"] }
+    let args: Vec<str> = spec.expand_args("/src/app/main.rs")
+    assert args == ["--path", "/src/app/main.rs", "--root=/src/app", "plain"]
+}
+
+test "format temp path is a hidden sibling keeping the file name" {
+    assert format_temp_path("/src/app/main.rs") == "/src/app/.brio-fmt-main.rs"
+}
+
+test "format builtin picks rustfmt for rust and prettier with the file path for typescript" {
+    let rust: FormatSpec = format_builtin_for("rust", "/a/b.rs") ?? FormatSpec { program: "", args: [] }
+    assert rust.program == "rustfmt"
+    assert rust.args == ["--edition", "2021"]
+    let ts: FormatSpec = format_builtin_for("typescript", "/a/b.ts") ?? FormatSpec { program: "", args: [] }
+    assert ts.program == "prettier"
+    assert ts.expand_args("/a/b.ts") == ["--stdin-filepath", "/a/b.ts"]
+}
+
+test "format builtin falls back from ruff to black for python" {
+    let all: Vec<FormatSpec> = format_builtin_candidates("python", "x.py")
+    assert all.len() == 2
+    assert all[0].program == "ruff"
+    assert all[1].program == "black"
+}
+
+test "format builtin uses the extension when the language id is empty" {
+    let c: FormatSpec = format_builtin_for("", "/w/x.hpp") ?? FormatSpec { program: "", args: [] }
+    assert c.program == "clang-format"
+    assert c.expand_args("/w/x.hpp") == ["--assume-filename=/w/x.hpp"]
+    assert format_builtin_for("sh", "run") == .Some(FormatSpec { program: "shfmt", args: [] })
+    assert format_builtin_for("", "notes.txt").is_none()
+}
+
+test "format text pipes the buffer through the tool" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let spec: FormatSpec = FormatSpec { program: "tr", args: ["a-z", "A-Z"] }
+        let out: str = format_text(spec, "fn main() {}\nlet é = 1\n", "/tmp/x.rs", "")?
+        assert out == "FN MAIN() {}\nLET é = 1\n"
+    }
+}
+
+test "format text passes a large buffer through cat unchanged" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let big: str = ""
+        for i in 0..20000 {
+            big.push("line ")
+            big.push_u64(i)
+            big.push("\n")
+        }
+        let out: str = format_text(FormatSpec { program: "cat", args: [] }, big, "/tmp/x.txt", "")?
+        assert out == big
+    }
+}
+
+test "format text reports a non-zero exit with the tool's stderr" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let spec: FormatSpec = FormatSpec { program: "sh", args: ["-c", "cat >/dev/null; echo 'bad syntax at 1:2' >&2; exit 3"] }
+        let got: Option<FormatError> = try {
+            let _ = format_text(spec, "x", "/tmp/x.rs", "")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let err: FormatError = got ?? FormatError { kind: .Io, program: "", message: "" }
+        assert err.kind == FormatError.Kind.Exit
+        assert err.message == "bad syntax at 1:2"
+    }
+}
+
+test "format text fails when the tool exits non-zero without reading stdin" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got: Option<FormatError.Kind> = try {
+            let _ = format_text(FormatSpec { program: "false", args: [] }, "some text", "/tmp/x.rs", "")?
+            .None
+        } catch {
+            FormatError { kind, .. } => .Some(kind),
+        }
+        assert got == .Some(FormatError.Kind.Exit)
+    }
+}
+
+test "format text reports a missing program as a spawn failure" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got: Option<FormatError.Kind> = try {
+            let _ = format_text(FormatSpec { program: "brio-no-such-formatter", args: [] }, "x", "/tmp/x.rs", "")?
+            .None
+        } catch {
+            FormatError { kind, .. } => .Some(kind),
+        }
+        assert got == .Some(FormatError.Kind.Spawn)
+    }
+}
+
+test "format text without stdin rewrites a temp sibling and reads it back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-fmt")?
+        defer std.test.TempDir.close_quiet(move td)
+        let file: str = std.path.join(td.path(), "main.go")
+        let script: str = r#"tr a-z A-Z < "$1" > "$1.up" && mv "$1.up" "$1""#
+        let spec: FormatSpec = FormatSpec { program: "sh", args: ["-c", script, "sh", r"${file}"], stdin: false }
+        let out: str = format_text(spec, "package main\n", file, td.path())?
+        let leftover: bool = std.sys.Fs.exists(format_temp_path(file))?
+
+        assert out == "PACKAGE MAIN\n"
+        assert !leftover
+    }
+}
+
+test "format availability finds sh on PATH and rejects a missing program" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert format_available(FormatSpec { program: "sh", args: [] })
+        assert format_available(FormatSpec { program: "/bin/sh", args: [] })
+        assert !format_available(FormatSpec { program: "brio-no-such-formatter", args: [] })
+    }
+}
+
+test "format text refuses empty output for a non-blank buffer" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got: Option<FormatError> = try {
+            let _ = format_text(FormatSpec { program: "sh", args: ["-c", "cat >/dev/null"] }, "fn main() {}\n", "/tmp/x.rs", "")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert got is .Some(e) && e.kind == FormatError.Kind.Exit && e.message.contains("no output")
+        let blank: str = format_text(FormatSpec { program: "sh", args: ["-c", "cat >/dev/null"] }, "  \n", "/tmp/x.rs", "")?
+        assert blank == ""
+    }
+}
+
+test "format text refuses output that is not utf-8" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got: Option<FormatError.Kind> = try {
+            let _ = format_text(FormatSpec { program: "printf", args: [r"\377\376"] }, "x", "/tmp/x.rs", "")?
+            .None
+        } catch {
+            FormatError { kind, .. } => .Some(kind),
+        }
+        assert got == .Some(FormatError.Kind.Io)
+    }
+}
+
+test "format without stdin never writes through a planted temp-name symlink" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("brio-fmt-link")?
+        defer std.test.TempDir.close_quiet(move td)
+        let file: str = std.path.join(td.path(), "main.go")
+        let victim: str = std.path.join(td.path(), "victim.txt")
+        std.sys.write_text(victim, "keep me\n")?
+        std.sys.Fs.symlink(victim, format_temp_path(file))?
+        let script: str = r#"tr a-z A-Z < "$1" > "$1.up" && mv "$1.up" "$1""#
+        let spec: FormatSpec = FormatSpec { program: "sh", args: ["-c", script, "sh", r"${file}"], stdin: false }
+        let out: str = format_text(spec, "package main\n", file, td.path())?
+        let kept: str = std.sys.Fs.read_text(victim)?
+        let link_left: bool = std.sys.Fs.exists(format_temp_path(file))?
+        let numbered_left: bool = std.sys.Fs.exists(std.path.join(td.path(), ".brio-fmt-1-main.go"))?
+        assert out == "PACKAGE MAIN\n"
+        assert kept == "keep me\n"
+        assert link_left
+        assert !numbered_left
+    }
+}
+
+test "a prepared format job runs in the background and finishes into text" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let fj: FormatJob = format_prepare(FormatSpec { program: "tr", args: ["a-z", "A-Z"] }, "let x\n", "/tmp/x.rs", "", 41)?
+        assert fj.job.id == 41 && fj.job.kind == "format" && fj.temp.is_empty()
+        let h: BrioHost = BrioHost.new()
+        let _ = h.start_jobs([fj.job.clone()])
+        let done: Option<HostJobDone> = .None
+        for _ in 0..2000 {
+            for d in move h.poll_jobs() {
+                if d.id == 41 { done = .Some(d) }
+            }
+            if done.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        h.close()
+        let d: HostJobDone = done ?? HostJobDone { id: 0, kind: "", end: .Cancelled, code: 0, stdout: std.bytes.Bytes.new(), stderr: "" }
+        assert format_finish(fj, d)? == "LET X\n"
+    }
+}
+
+test "a formatter past its time budget fails with a timeout" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let fj: FormatJob = format_prepare(FormatSpec { program: "sleep", args: ["10"] }, "x", "/tmp/x.rs", "", 1)?
+        fj.job.timeout_ns = 200_000_000
+        let d: HostJobDone = host_job_run(fj.job)
+        let got: Option<FormatError.Kind> = try {
+            let _ = format_finish(fj, d)?
+            .None
+        } catch {
+            FormatError { kind, .. } => .Some(kind),
+        }
+        assert got == .Some(FormatError.Kind.Timeout)
+    }
+}

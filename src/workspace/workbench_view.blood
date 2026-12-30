@@ -1,0 +1,171 @@
+/// Drawing for the workbench layers above the window: context menus at the pointer, the name
+/// prompt, modal dialogs over a scrim, and the notification stack (with the workspace-trust card).
+namespace brio
+
+priv const WB_MENU_W: f32 = 232.0
+priv const WB_MENU_ROW_H: f32 = 26.0
+priv const WB_MENU_SEP_H: f32 = 9.0
+priv const WB_PROMPT_W: f32 = 520.0
+priv const WB_DIALOG_W: f32 = 440.0
+
+/// The id of the prompt's input (focused when a prompt opens).
+pub fn wb_prompt_field_id() -> ui.Id { ui.key("root").child("prompt_layer").child("pos").child("card").child("field") }
+
+/// Draws the menu, prompt and dialog layers (in that order, so a dialog sits on top).
+pub fn wb_draw_layers(app: App, mut v: ui.View<Msg>) {
+    if app.menu is .Some(m) { wb_draw_menu(app, m, mut v) }
+    if app.prompt is .Some(p) { wb_draw_prompt(app, p, mut v) }
+    if app.dialog is .Some(d) { wb_draw_dialog(app, d, mut v) }
+}
+
+priv fn wb_menu_height(m: ContextMenu) -> f32 {
+    let h: f32 = 10.0
+    for it in m.items { h += if it.msg is .None && it.label.is_empty() { WB_MENU_SEP_H } else { WB_MENU_ROW_H } }
+    h
+}
+
+priv fn wb_draw_menu(app: App, m: ContextMenu, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let vp = v.vp()
+    let h = wb_menu_height(m)
+    let x = std.num.max(8.0, std.num.min(m.x, vp.w - WB_MENU_W - 8.0))
+    let y = std.num.max(8.0, if m.y + h > vp.h - 8.0 { std.num.max(8.0, m.y - h) } else { m.y })
+    let layer = v.style(ui.Style { overlay: true })
+    v.stack("menu_layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(Msg.Wb(.MenuClose))
+            v.on_right_click(Msg.Wb(.MenuClose))
+            let card = v.style(ui.Style { pad: ui.Insets.xy(4.0, 5.0), ..chrome_popup(t, 8.0) })
+            let row = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(t.accent_fill), pressed_bg: .Some(t.accent_fill) })
+            let row_danger = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(t.error), pressed_bg: .Some(t.error) })
+            let white = ui.Color.srgb(255, 255, 255, 1.0)
+            let label = v.style(ui.Style { color: .Some(t.editor_foreground), hover_color: .Some(white), inherit_hover: true, font: ui.Font.sized(UI_PT, FACE_UI) })
+            let label_danger = v.style(ui.Style { color: .Some(t.error), hover_color: .Some(white), inherit_hover: true, font: ui.Font.sized(UI_PT, FACE_UI) })
+            let chord = v.style(ui.Style { color: .Some(t.text_dim), hover_color: .Some(white.with_alpha(0.8)), inherit_hover: true, font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+            let ic_st = v.style(ui.Style { inherit_hover: true, opacity: 0.75, hover_opacity: .Some(1.0) })
+            let has_icons = m.items.any { it => it.icon is .Some(_) }
+            v.col("menu", ui.Box { w: .Fixed { pt: WB_MENU_W }, style: card }) { mut v =>
+                for i in 0..m.items.len() {
+                    let it = m.items[i]
+                    if it.msg is .None && it.label.is_empty() {
+                        v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: WB_MENU_SEP_H } }) { mut v =>
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(8.0, 4.0, WB_MENU_W - 24.0, 1.0), fill: t.separator })
+                        }
+                        continue
+                    }
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: WB_MENU_ROW_H }, gap: 8.0, align: .Center, style: if it.danger { row_danger } else { row } }) { mut v =>
+                        v.on_click(Msg.Wb(.MenuPick(i)))
+                        if has_icons {
+                            v.row("icw", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                                if it.icon is .Some(ic) { icon_styled(mut v, "ic", ic, 14.0, if it.danger { t.error } else { t.editor_foreground }, ic_st) }
+                            }
+                        }
+                        v.text("l", it.label, if it.danger { label_danger } else { label })
+                        v.space()
+                        if !it.chord.is_empty() { v.text("k", it.chord, chord) }
+                    }
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, Msg.Wb(.MenuClose))
+    }
+}
+
+priv fn wb_draw_prompt(app: App, p: Prompt, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let vp = v.vp()
+    let w = std.num.min(WB_PROMPT_W, vp.w - 48.0)
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, if t.dark { 0.25 } else { 0.06 })) })
+    v.stack("prompt_layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: CHROME_GAP + CHROME_TOP_H + 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(Msg.Wb(.PromptClose))
+            let card = v.style(ui.Style { pad: ui.Insets.all(10.0), ..chrome_popup(t, 10.0) })
+            v.col("card", ui.Box { w: .Fixed { pt: w }, gap: 8.0, style: card }) { mut v =>
+                v.on_click(Msg.Wb(.PromptText(p.text.clone())))
+                chrome_label(mut v, "title", p.title, t.text_muted, UI_SMALL_PT, FACE_UI)
+                chrome_field_sized(mut v, "field", "Name", p.text, t, .Fill, 30.0, UI_PT, { move s => Msg.Wb(.PromptText(s)) })
+                v.row("foot", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    if !p.error.is_empty() {
+                        icon(mut v, "ei", Icon.Warning, 13.0, t.error)
+                        chrome_label(mut v, "err", p.error, t.error, UI_SMALL_PT, FACE_UI)
+                    } else {
+                        chrome_label(mut v, "hint", "Enter to confirm, Escape to cancel", t.text_dim, UI_SMALL_PT, FACE_UI)
+                    }
+                }
+            }
+        }
+        v.key(.Enter, ui.Mods {}, Msg.Wb(.PromptSubmit))
+        v.key(.Escape, ui.Mods {}, Msg.Wb(.PromptClose))
+    }
+}
+
+priv fn wb_draw_dialog(app: App, d: Dialog, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, if t.dark { 0.40 } else { 0.12 })) })
+    v.stack("dialog_layer", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style {
+                bg: .Some(t.editor_background), radius: 12.0, border_w: 1.0, border: .Some(t.popup_border)
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: t.shadow_alpha, pad: ui.Insets.all(20.0)
+                fade_enter: true, scale: 1.0
+            })
+            v.col("card", ui.Box { w: .Fixed { pt: WB_DIALOG_W }, gap: 10.0, style: card }) { mut v =>
+                chrome_label(mut v, "title", d.title, t.editor_foreground, 14.0, FACE_UI_SEMIBOLD)
+                if !d.body.is_empty() {
+                    let body = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_PT, FACE_UI) })
+                    v.text("body", d.body, body)
+                }
+                v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.space()
+                    for i in 0..d.buttons.len() {
+                        let b = d.buttons[i]
+                        chrome_button_kind(mut v, "b${i}", b.label, t, b.kind, Msg.Wb(.DialogPick(i)))
+                    }
+                }
+            }
+        }
+        if d.buttons.len() > 0 { v.key(.Enter, ui.Mods {}, Msg.Wb(.DialogPick(d.buttons.len() - 1))) }
+        v.key(.Escape, ui.Mods {}, Msg.Wb(.DialogClose))
+    }
+}
+
+/// The notification stack (and the trust card) at the top right of the editor area.
+pub fn wb_draw_toasts(app: App, mut v: ui.View<Msg>) {
+    let show_trust = app.trust_gated.len() > 0 && !app.trust_dismissed
+    if app.toasts.is_empty() && !show_trust { return }
+    let t = app.theme
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast_layer", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: CHROME_GAP + CHROME_TOP_H + 6.0, right: CHROME_GAP + 14.0, bottom: 0.0 }, style: layer }) { mut v =>
+        let card = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 8.0, right: 8.0, bottom: 8.0 }, fade_exit: true, ..chrome_popup(t, 10.0) })
+        if show_trust {
+            v.col("trust", ui.Box { w: .Fixed { pt: 380.0 }, gap: 8.0, style: card }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    icon(mut v, "ic", Icon.Lock, 15.0, t.warning)
+                    chrome_label(mut v, "t", "Trust this folder?", t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+                }
+                let body = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(UI_SMALL_PT, FACE_UI) })
+                v.text("b", "It has its own ${wb_trust_caps_text(app.trust_gated.view_of())}. They stay off until you trust the folder.", body)
+                v.row("btns", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.space()
+                    chrome_button_kind(mut v, "later", "Not Now", t, .Ghost, Msg.Wb(.TrustDismiss))
+                    chrome_button_kind(mut v, "trust", "Trust Folder", t, .Primary, Msg.Wb(.TrustGrant))
+                }
+            }
+        }
+        for i in 0..app.toasts.len() {
+            let n = app.toasts[i]
+            let (ic, c): (Icon, ui.Color) = match n.kind {
+                .Info => (Icon.Info, t.accent)
+                .Done => (Icon.Check, t.git_added)
+                .Warning => (Icon.Warning, t.warning)
+                .Error => (Icon.Error, t.error)
+            }
+            v.row_ix(n.id, ui.Box { w: .Hug, max_w: 460.0, gap: 10.0, align: .Center, style: card }) { mut v =>
+                icon(mut v, "ic", ic, 15.0, c)
+                chrome_label(mut v, "t", n.text, t.editor_foreground, UI_PT, FACE_UI)
+                chrome_icon_button_sized(mut v, "x", Icon.Close, 20.0, t, false, Msg.Wb(.ToastClose(n.id)))
+            }
+        }
+    }
+}

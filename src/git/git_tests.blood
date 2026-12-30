@@ -1,0 +1,964 @@
+/// Fixture tests for the pure git parsers, patch builders, side-by-side rows, and lane layout.
+namespace brio
+
+/// `|` stands for NUL in `-z` fixtures.
+priv fn git_fx_nul(s: str) -> str {
+    std.text.replace_ascii_byte(s, '|', 0)
+}
+
+priv fn git_fx_lines(lines: Vec<str>) -> str {
+    let s: str = std.text.join(lines, "\n")
+    s.push("\n")
+    s
+}
+
+priv fn git_fx_status() -> str {
+    git_fx_nul("# branch.oid be470413a56866887b0dfbf91b5037c6bdd8adf5|# branch.head main|# branch.upstream origin/main|# branch.ab +2 -1|")
+}
+
+priv fn git_fx_status_full() -> str {
+    let s: str = git_fx_status()
+    s.push(git_fx_nul("1 .M N... 100644 100644 100644 587be6b 587be6b g.txt|"))
+    s.push(git_fx_nul("1 MM N... 100644 100644 100644 aaaaaaa bbbbbbb src/both file.rs|"))
+    s.push(git_fx_nul("2 R. N... 100644 100644 100644 d68dd40 d68dd40 R100 h é.txt|f.txt|"))
+    s.push(git_fx_nul("u UU N... 100644 100644 100644 100644 a1 a2 a3 conflict.txt|"))
+    s.push(git_fx_nul("? u v.txt|"))
+    s.push(git_fx_nul("! ignored.log|"))
+    s
+}
+
+test "porcelain v2 status reads branch tracking" {
+    let st: GitStatus = git_parse_status(git_fx_status_full())
+    assert st.branch == Option.Some("main")
+    assert st.oid == Option.Some("be470413a56866887b0dfbf91b5037c6bdd8adf5")
+    assert st.upstream == Option.Some("origin/main")
+    assert st.ahead == 2
+    assert st.behind == 1
+    assert !st.detached
+}
+
+test "porcelain v2 status reads renames, spaces, conflicts and untracked files" {
+    let st: GitStatus = git_parse_status(git_fx_status_full())
+    assert st.entries.len() == 5
+    assert st.entries[0].path == "g.txt"
+    assert st.entries[0].worktree_state == GitChange.Modified
+    assert st.entries[0].index_state == GitChange.Unmodified
+    assert st.entries[1].path == "src/both file.rs"
+    assert st.entries[2].path == "h é.txt"
+    assert st.entries[2].orig_path == Option.Some("f.txt")
+    assert st.entries[2].index_state == GitChange.Renamed
+    assert st.entries[3].conflicted
+    assert st.entries[3].path == "conflict.txt"
+    assert st.entries[4].untracked
+    assert st.entries[4].path == "u v.txt"
+}
+
+test "status groups split staged, changed, untracked and conflicted files" {
+    let st: GitStatus = git_parse_status(git_fx_status_full())
+    assert st.group(.Staged) == [1, 2]
+    assert st.group(.Changes) == [0, 1]
+    assert st.group(.Untracked) == [4]
+    assert st.group(.Conflicts) == [3]
+}
+
+test "a detached unborn status has no branch or oid" {
+    let st: GitStatus = git_parse_status(git_fx_nul("# branch.oid (initial)|# branch.head (detached)|"))
+    assert st.detached
+    assert st.branch.is_none()
+    assert st.oid.is_none()
+    assert st.entries.is_empty()
+}
+
+priv fn git_fx_diff() -> str {
+    git_fx_lines([
+        "diff --git a/src/lib.rs b/src/lib.rs",
+        "index 1111111..2222222 100644",
+        "--- a/src/lib.rs",
+        "+++ b/src/lib.rs",
+        "@@ -1,4 +1,4 @@ fn main",
+        " one",
+        "-two",
+        "+TWO",
+        " three",
+        " four",
+        "@@ -10,3 +10,4 @@",
+        " ten",
+        " eleven",
+        "+eleven and a half",
+        " twelve",
+        "diff --git a/bin.dat b/bin.dat",
+        "index d5d0b8b..4a27031 100644",
+        "Binary files a/bin.dat and b/bin.dat differ",
+        "diff --git a/g.txt b/g.txt",
+        "old mode 100644",
+        "new mode 100755",
+        "diff --git a/ne.txt b/ne.txt",
+        "index da58862..6a53b51 100644",
+        "--- a/ne.txt",
+        "+++ b/ne.txt",
+        "@@ -1 +1,2 @@",
+        "-no eol",
+        "\\ No newline at end of file",
+        "+no eol2",
+        "+more",
+        "\\ No newline at end of file",
+        "diff --git a/sp ace.txt b/sp ace.txt",
+        "deleted file mode 100644",
+        "index bca70f3..0000000",
+        "--- a/sp ace.txt\t",
+        "+++ /dev/null",
+        "@@ -1 +0,0 @@",
+        "-q",
+        "diff --git a/u v.txt b/u v.txt",
+        "new file mode 100644",
+        "index 0000000..3e75765",
+        "--- /dev/null",
+        "+++ b/u v.txt\t",
+        "@@ -0,0 +1 @@",
+        "+new",
+        "diff --git a/f.txt \"b/h \\303\\251.txt\"",
+        "similarity index 100%",
+        "rename from f.txt",
+        "rename to \"h \\303\\251.txt\"",
+    ])
+}
+
+test "a unified diff splits into files with numbered hunk lines" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_diff())
+    assert files.len() == 7
+    let f: view GitFileDiff = files[0]
+    assert f.new_path == "src/lib.rs"
+    assert f.status == GitChange.Modified
+    assert f.hunks.len() == 2
+    assert f.hunks[0].header == "@@ -1,4 +1,4 @@ fn main"
+    assert f.hunks[0].lines.len() == 5
+    assert f.hunks[0].lines[1] == GitDiffLine { kind: .Del, old_no: .Some(2), text: "two" }
+    assert f.hunks[0].lines[2] == GitDiffLine { kind: .Add, new_no: .Some(2), text: "TWO" }
+    assert f.hunks[0].lines[3] == GitDiffLine { kind: .Context, old_no: .Some(3), new_no: .Some(3), text: "three" }
+    assert f.hunks[1].lines[2].new_no == Option.Some(12)
+    assert f.counts() == (2, 1)
+}
+
+test "binary, mode-only, deleted, added and renamed diffs keep their kind" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_diff())
+    assert files[1].binary
+    assert files[1].hunks.is_empty()
+    assert files[2].old_mode == Option.Some("100644")
+    assert files[2].new_mode == Option.Some("100755")
+    assert files[2].hunks.is_empty()
+    assert files[4].status == GitChange.Deleted
+    assert files[4].old_path == "sp ace.txt"
+    assert files[4].hunks[0].lines[0].old_no == Option.Some(1)
+    assert files[5].status == GitChange.Added
+    assert files[5].new_path == "u v.txt"
+    assert files[6].status == GitChange.Renamed
+    assert files[6].old_path == "f.txt"
+    assert files[6].new_path == "h é.txt"
+}
+
+test "no-newline markers attach to the line before them" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_diff())
+    let h: view GitHunk = files[3].hunks[0]
+    assert h.lines.len() == 3
+    assert h.lines[0].no_eol
+    assert !h.lines[1].no_eol
+    assert h.lines[2].no_eol
+}
+
+test "a conflicted combined diff is kept without hunks" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --cc conflict.txt",
+        "index 1111111,2222222..0000000",
+        "--- a/conflict.txt",
+        "+++ b/conflict.txt",
+        "@@@ -1,1 -1,1 +1,5 @@@",
+        "++<<<<<<< HEAD",
+        " +ours",
+        "++=======",
+        "+ theirs",
+        "++>>>>>>> feat",
+        "diff --git a/x b/x",
+        "--- a/x",
+        "+++ b/x",
+        "@@ -1 +1 @@",
+        "-a",
+        "+b",
+    ]))
+    assert files.len() == 2
+    assert files[0].combined
+    assert files[0].status == GitChange.Unmerged
+    assert files[0].new_path == "conflict.txt"
+    assert files[0].hunks.is_empty()
+    assert files[1].hunks.len() == 1
+}
+
+test "quoted git paths decode octal and escapes" {
+    assert git_unquote("\"h \\303\\251.txt\"") == "h é.txt"
+    assert git_unquote("\"a\\tb\\\"c\"") == "a\tb\"c"
+    assert git_unquote("plain name") == "plain name"
+}
+
+test "hunk headers default missing counts to one" {
+    assert git_parse_hunk_header("@@ -1 +1,2 @@") == Option.Some((1, 1, 1, 2))
+    assert git_parse_hunk_header("@@ -0,0 +1 @@ ctx") == Option.Some((0, 0, 1, 1))
+    assert git_parse_hunk_header("@@ bogus").is_none()
+}
+
+test "a whole-hunk patch reuses the file header" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_diff())
+    let p: str = git_hunk_patch(files[0], 1, [], false) ?? ""
+    let want: str = git_fx_lines([
+        "diff --git a/src/lib.rs b/src/lib.rs",
+        "index 1111111..2222222 100644",
+        "--- a/src/lib.rs",
+        "+++ b/src/lib.rs",
+        "@@ -10,3 +10,4 @@",
+        " ten",
+        " eleven",
+        "+eleven and a half",
+        " twelve",
+    ])
+    assert p == want
+}
+
+priv fn git_fx_run_hunk() -> GitHunk {
+    let text: str = git_fx_lines([
+        "diff --git a/r.txt b/r.txt",
+        "--- a/r.txt",
+        "+++ b/r.txt",
+        "@@ -5,4 +5,4 @@",
+        " a",
+        "-b",
+        "-c",
+        "+B",
+        "+C",
+        " d",
+    ])
+    let files: Vec<GitFileDiff> = git_parse_diff(text)
+    files[0].hunks[0].clone()
+}
+
+test "staging selected lines turns unselected deletions into context" {
+    let h: GitHunk = git_fx_run_hunk()
+    let got: str = git_hunk_text(h, [1, 3], false) ?? ""
+    assert got == "@@ -5,4 +5,4 @@\n a\n-b\n+B\n c\n d\n"
+}
+
+test "staging only an addition keeps it beside its paired deletion" {
+    let h: GitHunk = git_fx_run_hunk()
+    let got: str = git_hunk_text(h, [4], false) ?? ""
+    assert got == "@@ -5,4 +5,5 @@\n a\n b\n c\n+C\n d\n"
+}
+
+test "unstaging selected lines turns unselected additions into context" {
+    let h: GitHunk = git_fx_run_hunk()
+    let got: str = git_hunk_text(h, [3], true) ?? ""
+    assert got == "@@ -5,3 +5,4 @@\n a\n+B\n C\n d\n"
+}
+
+test "a selection with no change lines builds no patch" {
+    let h: GitHunk = git_fx_run_hunk()
+    assert git_hunk_text(h, [0, 5], false).is_none()
+}
+
+test "a partial deletion patch is rewritten as a modification" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --git a/d.txt b/d.txt",
+        "deleted file mode 100644",
+        "--- a/d.txt",
+        "+++ /dev/null",
+        "@@ -1,2 +0,0 @@",
+        "-x",
+        "-y",
+    ]))
+    let p: str = git_hunk_patch(files[0], 0, [0], false) ?? ""
+    assert p == "diff --git a/d.txt b/d.txt\n--- a/d.txt\n+++ b/d.txt\n@@ -1,2 +1,1 @@\n-x\n y\n"
+}
+
+test "zero-context patches are detected for --unidiff-zero" {
+    assert git_patch_zero_context("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -2,1 +2,1 @@\n-b\n+B\n")
+    assert !git_patch_zero_context("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n")
+}
+
+test "in-memory gutter marks compare a buffer with its base" {
+    assert git_marks_between("a\nb\nc\n", "a\nB\nc\nd\n") == [GitLineMark { line: 2, kind: .Modified }, GitLineMark { line: 4, kind: .Added }]
+    assert git_marks_between("a\nb\nc\n", "a\nc\n") == [GitLineMark { line: 1, kind: .Deleted }]
+    assert git_marks_between("same\n", "same\n").is_empty()
+}
+
+test "an untracked file becomes one all-added hunk" {
+    let d: GitFileDiff = git_untracked_diff("n.txt", "x\ny")
+    assert d.status == GitChange.Added
+    assert d.hunks.len() == 1
+    assert d.hunks[0].new_len == 2
+    assert d.hunks[0].lines[1].text == "y"
+    assert d.hunks[0].lines[1].no_eol
+    let bin: Vec<u8> = [120, 0, 121]
+    assert git_untracked_diff("b.bin", bin).binary
+}
+
+test "word marks cover only the changed token" {
+    let m: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks("let x = 1;", "let y = 1;")
+    assert m.0 == [(4, 5)]
+    assert m.1 == [(4, 5)]
+}
+
+test "word marks over non-ASCII text land on character boundaries" {
+    let old: str = "naïve café"
+    let new: str = "naïve cafe"
+    let m: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks(old, new)
+    assert m.0 == [(7, 12)]
+    assert m.1 == [(7, 11)]
+    let j: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks("日本語 text", "日本語 test")
+    assert j.0 == [(10, 14)]
+    assert old.is_char_boundary(m.0[0].0) && old.is_char_boundary(m.0[0].1)
+}
+
+test "side-by-side rows pair deletions with additions" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --git a/s.rs b/s.rs",
+        "--- a/s.rs",
+        "+++ b/s.rs",
+        "@@ -1,4 +1,3 @@",
+        " fn f() {",
+        "-    let x = 1;",
+        "-    let z = 2;",
+        "+    let y = 1;",
+        " }",
+    ]))
+    let rows: Vec<GitSideRow> = git_side_by_side(files[0])
+    assert rows.len() == 5
+    assert rows[0].kind == GitSideKind.HunkHeader
+    assert rows[1].kind == GitSideKind.Same
+    assert rows[1].left_no == Option.Some(1) && rows[1].right_no == Option.Some(1)
+    assert rows[2].kind == GitSideKind.Changed
+    assert rows[2].left_no == Option.Some(2) && rows[2].right_no == Option.Some(2)
+    assert rows[2].left_marks == [(8, 9)]
+    assert rows[3].kind == GitSideKind.Removed
+    assert rows[3].right_no.is_none()
+    assert rows[4].left_no == Option.Some(4) && rows[4].right_no == Option.Some(3)
+}
+
+priv fn git_fx_blame() -> str {
+    let h: str = "1234567890abcdef1234567890abcdef12345678"
+    let z: str = "0000000000000000000000000000000000000000"
+    git_fx_lines([
+        "$h 1 1 2",
+        "author Alice",
+        "author-mail <a@x.org>",
+        "author-time 1700000000",
+        "author-tz +0000",
+        "committer Alice",
+        "committer-mail <a@x.org>",
+        "committer-time 1700000000",
+        "committer-tz +0000",
+        "summary first commit",
+        "boundary",
+        "filename f.txt",
+        "\tline one",
+        "$h 2 2",
+        "\tline two",
+        "$z 3 3 1",
+        "author Not Committed Yet",
+        "author-mail <not.committed.yet>",
+        "author-time 1798379011",
+        "author-tz -0500",
+        "summary Version of f.txt from f.txt",
+        "previous $h f.txt",
+        "filename f.txt",
+        "\tline three",
+        "$h 3 4 1",
+        "filename f.txt",
+        "\tline four",
+    ])
+}
+
+test "blame porcelain deduplicates commits per line" {
+    let b: GitBlame = git_parse_blame(git_fx_blame())
+    assert b.commits.len() == 2
+    assert b.lines.len() == 4
+    assert b.lines[3] == GitBlameLine { line_no: 4, orig_line_no: 3, commit: 0 }
+    assert b.lines[2].commit == 1
+    assert b.commits[0].author == "Alice"
+    assert b.commits[0].email == "a@x.org"
+    assert b.commits[0].author_time == 1700000000
+    assert b.commits[0].summary == "first commit"
+    assert b.commits[0].boundary
+    assert b.commits[1].uncommitted
+    assert (b.commit_of(2) ?? b.commits[0]).uncommitted
+}
+
+test "worktree porcelain lists branches, detached, locked and bare trees" {
+    let w: Vec<GitWorktree> = git_parse_worktrees(git_fx_lines([
+        "worktree /repo",
+        "HEAD 80f5be9aa1d1082d3f3185fd8167c7bb0e566ece",
+        "branch refs/heads/main",
+        "",
+        "worktree /repo-wt",
+        "HEAD 80f5be9aa1d1082d3f3185fd8167c7bb0e566ece",
+        "detached",
+        "locked moved to usb",
+        "",
+        "worktree /bare.git",
+        "bare",
+        "",
+    ]))
+    assert w.len() == 3
+    assert w[0].path == "/repo"
+    assert w[0].branch == Option.Some("main")
+    assert w[1].detached && w[1].locked
+    assert w[1].branch.is_none()
+    assert w[2].bare
+    assert w[2].head.is_none()
+}
+
+priv fn git_fx_log() -> str {
+    let s: str = git_fx_nul("aaaa|bbbb cccc|Ann|ann@x|1798378997|HEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v1, refs/remotes/origin/HEAD|Merge branch 'feat'|")
+    s.push(git_fx_nul("bbbb|dddd|Ann|ann@x|1798378990||second|"))
+    s.push(git_fx_nul("cccc|dddd|Bob|bob@x|1798378980|refs/heads/feat|feature|"))
+    s.push(git_fx_nul("dddd||Ann|ann@x|1798378970||root|"))
+    s
+}
+
+test "log records parse parents, refs and subjects" {
+    let c: Vec<GitCommit> = git_parse_log(git_fx_log())
+    assert c.len() == 4
+    assert c[0].hash == "aaaa"
+    assert c[0].parents == ["bbbb", "cccc"]
+    assert c[0].time == 1798378997
+    assert c[0].refs == [
+        GitRefLabel { name: "main", kind: .Head },
+        GitRefLabel { name: "origin/main", kind: .Remote },
+        GitRefLabel { name: "v1", kind: .Tag },
+    ]
+    assert c[0].subject == "Merge branch 'feat'"
+    assert c[2].refs == [GitRefLabel { name: "feat", kind: .Branch }]
+    assert c[3].parents.is_empty()
+}
+
+test "lane layout opens a lane for a merge parent and joins it back" {
+    let rows: Vec<GitGraphRow> = git_graph_layout(git_parse_log(git_fx_log()))
+    assert rows.len() == 4
+    assert rows[0].lane == 0
+    assert rows[0].lanes_after == [Option.Some(0), Option.Some(1)]
+    assert rows[0].edges.contains(GitGraphEdge { from_lane: 0, to_lane: 1, color_ix: 1, kind: .Out })
+    assert rows[1].lane == 0
+    assert rows[1].edges.contains(GitGraphEdge { from_lane: 1, to_lane: 1, color_ix: 1, kind: .Pass })
+    assert rows[2].lane == 1
+    assert rows[2].color_ix == 1
+    assert rows[2].edges.contains(GitGraphEdge { from_lane: 1, to_lane: 0, color_ix: 1, kind: .Out })
+    assert rows[2].lanes_after == [Option.Some(0)]
+    assert rows[3].lane == 0
+    assert rows[3].lanes_after.is_empty()
+}
+
+test "lane layout gives a second branch tip its own lane" {
+    let c: Vec<GitCommit> = [
+        GitCommit { hash: "x", parents: ["r"] },
+        GitCommit { hash: "y", parents: ["r"] },
+        GitCommit { hash: "r" },
+    ]
+    let rows: Vec<GitGraphRow> = git_graph_layout(c)
+    assert rows[1].lane == 1
+    assert rows[1].color_ix == 1
+    assert rows[1].lanes_before == [Option.Some(0)]
+    assert rows[1].lanes_after == [Option.Some(0)]
+    assert rows[1].edges.contains(GitGraphEdge { from_lane: 1, to_lane: 0, color_ix: 1, kind: .Out })
+    assert rows[2].lane == 0
+}
+
+priv fn git_fx_branches() -> str {
+    git_fx_nul(git_fx_lines([
+        "refs/heads/feature/ui|abc1|origin/feature/ui| |[ahead 2, behind 1]|",
+        "refs/heads/main|def2||*||",
+        "refs/remotes/origin/HEAD|def2|||refs/remotes/origin/main",
+        "refs/remotes/origin/main|def2|| |[gone]|",
+        "refs/heads/feature|aaa3|| ||",
+    ]))
+}
+
+test "branch refs parse tracking, current and remote flags" {
+    let b: Vec<GitBranch> = git_parse_branches(git_fx_branches())
+    assert b.len() == 4
+    assert b[0].name == "feature/ui"
+    assert b[0].upstream == Option.Some("origin/feature/ui")
+    assert b[0].ahead == 2 && b[0].behind == 1
+    assert b[1].current
+    assert b[2].remote && b[2].name == "origin/main"
+    assert b[2].gone
+}
+
+test "the branch tree groups names by slash segments" {
+    let b: Vec<GitBranch> = git_parse_branches(git_fx_branches())
+    let t: Vec<GitBranchNode> = git_branch_tree(b)
+    let local: view GitBranchNode = t[GIT_BRANCH_LOCAL]
+    assert local.children.len() == 3
+    let folder: view GitBranchNode = t[local.children[0]]
+    assert folder.name == "feature" && folder.branch.is_none()
+    assert t[folder.children[0]].path == "feature/ui"
+    assert t[folder.children[0]].branch == Option.Some(0)
+    assert t[local.children[2]].branch == Option.Some(3)
+    let origin: view GitBranchNode = t[t[GIT_BRANCH_REMOTE].children[0]]
+    assert origin.name == "origin"
+    assert t[origin.children[0]].branch == Option.Some(2)
+}
+
+test "name-status output reads renames" {
+    let n: Vec<GitNameStatus> = git_parse_name_status(git_fx_nul("M|g.txt|R075|f.txt|h é.txt|A|new.txt|"))
+    assert n.len() == 3
+    assert n[1] == GitNameStatus { status: .Renamed, path: "h é.txt", orig_path: .Some("f.txt") }
+    assert n[2].status == GitChange.Added
+}
+
+// ---- command construction ----
+
+test "push without an upstream publishes with -u to origin" {
+    let repo = GitRepo { root: "/r" }
+    let c: GitCmd = git_push_cmd(repo, .Some("feat/x"), .None, ["upstream", "origin"], false)?
+    assert c.args == ["push", "-u", "origin", "feat/x"]
+    assert c.cwd == "/r"
+    assert c.no_tty
+    assert c.timeout_ns == GIT_NET_TIMEOUT_NS
+    let argv: Vec<str> = git_cmd_argv(c)
+    assert argv[0] == "git"
+    assert argv.contains("--literal-pathspecs")
+    assert argv[argv.len() - 4] == "push"
+    let only: GitCmd = git_push_cmd(repo, .Some("main"), .None, ["fork"], false)?
+    assert only.args == ["push", "-u", "fork", "main"]
+}
+
+test "push with an upstream is plain, and force uses a lease" {
+    let repo = GitRepo { root: "/r" }
+    assert git_push_cmd(repo, .Some("main"), .Some("origin/main"), [], false)?.args == ["push"]
+    assert git_push_cmd(repo, .Some("main"), .Some("origin/main"), [], true)?.args == ["push", "--force-with-lease"]
+}
+
+test "push refuses detached heads, missing remotes and option-like names" {
+    let repo = GitRepo { root: "/r" }
+    let detached: Result<GitCmd, GitError> = try git_push_cmd(repo, .None, .None, ["origin"], false)
+    assert (detached.err() ?? GitError { kind: .Failed, message: "" }).kind == GitError.Kind.Invalid
+    assert (try git_push_cmd(repo, .Some("main"), .None, [], false)).is_err()
+    assert (try git_push_cmd(repo, .Some("--force"), .None, ["origin"], false)).is_err()
+    assert (try git_push_cmd(repo, .Some("main"), .None, ["--receive-pack=x"], false)).is_err()
+}
+
+test "pull and fetch commands never prompt or open an editor" {
+    let repo = GitRepo { root: "/r", env: .Some(["HOME=/h"]) }
+    let merge: GitCmd = git_pull_cmd(repo, false)
+    assert merge.args == ["pull", "--no-rebase", "--no-edit"]
+    assert merge.no_tty
+    assert merge.env == Option.Some(["HOME=/h", "GIT_TERMINAL_PROMPT=0"])
+    assert git_pull_cmd(repo, true).args == ["pull", "--rebase"]
+    assert git_fetch_cmd(repo).args == ["fetch", "--all", "--prune"]
+    assert git_fetch_cmd(GitRepo { root: "/r" }).env.is_none()
+}
+
+test "branch names follow check-ref-format and never start with a dash" {
+    for ok in ["main", "feature/ui-2", "fix_1", "release/v1.2", "naïve"] {
+        assert (try git_check_branch_name(ok)).is_ok()
+    }
+    for bad in ["", "-x", "--orphan", "a..b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "x.lock", "a/.b", ".a", "a/", "/a", "a.", "@", "HEAD", "a@{b", "a//b", "a\tb"] {
+        assert (try git_check_branch_name(bad)).is_err()
+    }
+}
+
+test "revisions that would read as options are refused" {
+    assert (try git_check_rev("HEAD~1")).is_ok()
+    assert (try git_check_rev("origin/main")).is_ok()
+    assert (try git_check_rev("stash@{0}")).is_ok()
+    assert (try git_check_rev("")).is_err()
+    assert (try git_check_rev("--output=/tmp/pwned")).is_err()
+    assert (try git_check_rev("-p")).is_err()
+    assert (try git_check_rev("a\nb")).is_err()
+    assert (try git_diff_args(.Rev("--output=/tmp/pwned"), [], 3)).is_err()
+    assert (try git_diff_args(.Range { from: "HEAD", to: "-R" }, [], 3)).is_err()
+}
+
+test "diff arguments keep paths after -- and disable textconv" {
+    let a: Vec<str> = git_diff_args(.Rev("abc123"), ["-rf", "x y"], 3)?
+    assert a.contains("--no-textconv")
+    assert a.contains("--no-ext-diff")
+    let dash: u64 = 0
+    for k in 0..a.len() {
+        if a[k] == "--" {
+            dash = k
+        }
+    }
+    assert a[dash - 1] == "abc123"
+    assert a[dash + 1] == "-rf"
+    assert a[dash + 2] == "x y"
+}
+
+test "branch, worktree and commit arguments cannot be turned into options" {
+    assert (try git_branch_create_args("--orphan", "", true)).is_err()
+    assert (try git_branch_create_args("feat", "--force", false)).is_err()
+    assert git_branch_create_args("feat", "HEAD~2", true)? == ["switch", "-c", "feat", "HEAD~2"]
+    assert (try git_worktree_add_args("/w", "--force", true)).is_err()
+    assert git_worktree_add_args("-w", "-x", false)? == ["worktree", "add", "--", "-w", "-x"]
+    assert git_commit_args("--amend", ["-f"], false)? == ["commit", "-m", "--amend", "--only", "--", "-f"]
+    assert git_commit_args("", [], true)? == ["commit", "--amend", "--no-edit"]
+    assert (try git_commit_args("  ", [], false)).is_err()
+}
+
+test "log page arguments skip, limit and ignore signature config" {
+    let a: Vec<str> = git_log_args(100, 50, true)
+    assert a.contains("HEAD")
+    assert a.contains("--no-show-signature")
+    assert a.contains("--skip=100")
+    assert a[a.len() - 1] == "--"
+    assert !git_log_args(0, 50, false).contains("HEAD")
+}
+
+// ---- remote reports ----
+
+test "push reports name the published branch, updates and up-to-date" {
+    let new: GitRemoteReport = git_remote_report(.Push, 0, "", "To ../r.git\n * [new branch]      main -> main\nbranch 'main' set up to track 'origin/main'.")
+    assert new.ok
+    assert new.summary == "published main -> main"
+    assert git_remote_report(.Push, 0, "", "To ../r.git\n   1a2b3c4..5d6e7f8  main -> main").summary == "pushed main -> main"
+    assert git_remote_report(.Push, 0, "", "Everything up-to-date").summary == "already up to date"
+}
+
+test "failed remote operations explain the cause" {
+    let rejected: GitRemoteReport = git_remote_report(.Push, 1, "", "To ../r.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to '../r.git'\nhint: Updates were rejected because the remote contains work")
+    assert !rejected.ok
+    assert rejected.summary == "rejected: the remote has commits you don't have; pull first"
+    assert rejected.detail.contains("(fetch first)")
+    assert git_remote_report(.Push, 128, "", "fatal: could not read Username for 'https://github.com': terminal prompts disabled").summary.starts_with("authentication failed")
+    assert git_remote_report(.Push, 128, "", "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.").summary.starts_with("SSH authentication failed")
+    assert git_remote_report(.Fetch, 128, "", "fatal: unable to access 'https://x/': Could not resolve host: x").summary.starts_with("could not reach")
+    assert git_remote_report(.Pull, 1, "", "There is no tracking information for the current branch.").summary == "this branch has no upstream to pull from"
+    assert git_remote_report(.Pull, 1, "Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nAutomatic merge failed; fix conflicts and then commit the result.", "").summary.starts_with("stopped on conflicts")
+    assert git_remote_report(.Pull, 1, "", "error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\nPlease commit your changes or stash them before you merge.").summary.starts_with("local changes are in the way")
+    assert git_remote_report(.Pull, 128, "", "hint: You have divergent branches and need to specify how to reconcile them.\nfatal: Need to specify how to reconcile divergent branches.").summary.starts_with("the branches have diverged")
+    assert git_remote_report(.Push, 1, "", "error: src refspec main does not match any").summary == "nothing to push yet: make a first commit"
+    assert git_remote_report(.Push, 128, "", "fatal: something new and odd\nhint: whatever").summary == "something new and odd"
+}
+
+test "pull and fetch successes summarize what changed" {
+    assert git_remote_report(.Pull, 0, "Already up to date.", "").summary == "already up to date"
+    assert git_remote_report(.Pull, 0, "Updating 1a2b..3c4d\nFast-forward\n a.txt | 2 +-", "").summary == "fast-forwarded"
+    assert git_remote_report(.Pull, 0, "", "Successfully rebased and updated refs/heads/main.").summary == "rebased onto the upstream"
+    assert git_remote_report(.Fetch, 0, "", "").summary == "no new commits"
+    assert git_remote_report(.Fetch, 0, "", "From ../r\n   1a..2b  main       -> origin/main\n * [new branch]      feat       -> origin/feat").summary == "2 refs updated"
+}
+
+test "ahead and behind counts parse from rev-list" {
+    assert git_parse_ahead_behind("3\t1\n") == Option.Some((3, 1))
+    assert git_parse_ahead_behind("0\t0") == Option.Some((0, 0))
+    assert git_parse_ahead_behind("").is_none()
+    assert git_parse_ahead_behind("x\ty").is_none()
+}
+
+test "stash list records parse index, branch and message" {
+    let s: Vec<GitStash> = git_parse_stashes(git_fx_nul("stash@{0}|h0|1700000000|On main: my msg|stash@{1}|h1|1690000000|WIP on feat/x: abc1234 subject: more|"))
+    assert s.len() == 2
+    assert s[0] == GitStash { index: 0, hash: "h0", time: 1700000000, branch: "main", message: "my msg" }
+    assert s[1].index == 1
+    assert s[1].branch == "feat/x"
+    assert s[1].message == "abc1234 subject: more"
+    assert git_parse_stashes("").is_empty()
+}
+
+test "nul-terminated worktree records keep newlines in paths" {
+    let w: Vec<GitWorktree> = git_parse_worktrees(git_fx_nul("worktree /a\nb|HEAD 80f5|branch refs/heads/main||worktree /c d|bare||"))
+    assert w.len() == 2
+    assert w[0].path == "/a\nb"
+    assert w[0].branch == Option.Some("main")
+    assert w[1].path == "/c d"
+    assert w[1].bare
+}
+
+// ---- status edge cases ----
+
+test "status reads submodule states, a gone upstream and paths with newlines" {
+    let s: str = git_fx_nul("# branch.oid be47|# branch.head feat|# branch.upstream origin/feat|")
+    s.push(git_fx_nul("1 .M SC.. 160000 160000 160000 aaaa aaaa vendor/lib|"))
+    s.push(git_fx_nul("1 .M S.MU 160000 160000 160000 aaaa aaaa vendor/two|"))
+    s.push(git_fx_nul("? new\nline é.txt|"))
+    s.push(git_fx_nul("2 R. N... 100644 100644 100644 d6 d6 R100 to\nx|from\ty|"))
+    let st: GitStatus = git_parse_status(s)
+    assert st.upstream == Option.Some("origin/feat")
+    assert st.upstream_gone
+    assert st.head_unpushed()
+    assert st.entries.len() == 4
+    assert st.entries[0].submodule && st.entries[0].sub_commit && !st.entries[0].sub_modified
+    assert st.entries[1].submodule && !st.entries[1].sub_commit && st.entries[1].sub_modified && st.entries[1].sub_untracked
+    assert st.entries[2].path == "new\nline é.txt"
+    assert st.entries[3].path == "to\nx"
+    assert st.entries[3].orig_path == Option.Some("from\ty")
+    assert !git_parse_status(git_fx_status()).upstream_gone
+}
+
+test "unborn and pushed heads are told apart" {
+    let unborn: GitStatus = git_parse_status(git_fx_nul("# branch.oid (initial)|# branch.head main|"))
+    assert unborn.unborn()
+    assert !unborn.head_unpushed()
+    assert unborn.branch == Option.Some("main")
+    let synced: GitStatus = git_parse_status(git_fx_nul("# branch.oid be47|# branch.head main|# branch.upstream origin/main|# branch.ab +0 -3|"))
+    assert !synced.unborn()
+    assert !synced.head_unpushed()
+    assert synced.behind == 3
+}
+
+test "conflict entries name both sides" {
+    let s: str = git_fx_nul("u DU N... 100644 000000 100644 100644 a1 a2 a3 gone.txt|")
+    s.push(git_fx_nul("u AA N... 000000 100644 100644 100644 a1 a2 a3 both.txt|"))
+    s.push(git_fx_nul("u UU N... 100644 100644 100644 100644 a1 a2 a3 mod.txt|"))
+    let st: GitStatus = git_parse_status(s)
+    assert st.entries[0].conflict_label() == "deleted by us"
+    assert st.entries[1].conflict_label() == "both added"
+    assert st.entries[2].conflict_label() == "both modified"
+    assert st.group(.Conflicts) == [0, 1, 2]
+}
+
+test "committing a ticked rename also commits its source path" {
+    let st: GitStatus = git_parse_status(git_fx_status_full())
+    assert git_commit_paths(st, ["h é.txt", "g.txt"]) == ["h é.txt", "f.txt", "g.txt"]
+    assert git_commit_paths(st, ["g.txt", "g.txt"]) == ["g.txt"]
+}
+
+// ---- patches ----
+
+priv fn git_fx_no_eol() -> GitFileDiff {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --git a/f b/f",
+        "--- a/f",
+        "+++ b/f",
+        "@@ -1,2 +1,3 @@",
+        " x",
+        "-a",
+        "\\ No newline at end of file",
+        "+b",
+        "+c",
+        "\\ No newline at end of file",
+    ]))
+    files[0].clone()
+}
+
+test "a kept no-newline line before a staged addition is split, not glued" {
+    let p: str = git_hunk_text(git_fx_no_eol().hunks[0], [2], false) ?? ""
+    assert p == "@@ -1,2 +1,3 @@\n x\n-a\n\\ No newline at end of file\n+a\n+b\n"
+}
+
+test "an unstaged deletion before kept lines drops its no-newline marker" {
+    let p: str = git_hunk_text(git_fx_no_eol().hunks[0], [1], true) ?? ""
+    assert p == "@@ -1,4 +1,3 @@\n x\n-a\n b\n c\n\\ No newline at end of file\n"
+}
+
+test "whole no-newline hunks keep both markers" {
+    let p: str = git_hunk_text(git_fx_no_eol().hunks[0], [], false) ?? ""
+    assert p == "@@ -1,2 +1,3 @@\n x\n-a\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n"
+}
+
+test "binary and conflicted files build no hunk patch" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_diff())
+    assert git_hunk_patch(files[1], 0, [], false).is_none()
+    let fake = GitFileDiff { old_path: "b", new_path: "b", binary: true, hunks: files[0].hunks.clone() }
+    assert git_hunk_patch(fake, 0, [], false).is_none()
+}
+
+test "unstaging a hunk of a rename patches only the new path" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --git a/f b/g",
+        "similarity index 90%",
+        "rename from f",
+        "rename to g",
+        "index 6cbb618..0ff3bbb 100644",
+        "--- a/f",
+        "+++ b/g",
+        "@@ -1,3 +1,3 @@",
+        " 1",
+        "-X",
+        "+2",
+        " 3",
+    ]))
+    let p: str = git_hunk_patch(files[0], 0, [], true) ?? ""
+    assert p == "diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1,3 +1,3 @@\n 1\n-X\n+2\n 3\n"
+    let fwd: str = git_hunk_patch(files[0], 0, [], false) ?? ""
+    assert fwd.contains("rename from f")
+}
+
+test "paths with control bytes or quotes are C-quoted in patch headers" {
+    assert git_quote_path("plain é.txt") == "plain é.txt"
+    assert git_quote_path("a\tb") == "\"a\\tb\""
+    assert git_quote_path("q\"x\\y") == "\"q\\\"x\\\\y\""
+    assert git_quote_path(std.text.replace_ascii_byte("bell|", '|', 7)) == "\"bell\\007\""
+    assert git_unquote(git_quote_path("n\nl é\t\"")) == "n\nl é\t\""
+    let d: GitFileDiff = git_untracked_diff("x\ty", "1\n")
+    assert d.header == "diff --git \"a/x\\ty\" \"b/x\\ty\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/x\\ty\"\n"
+}
+
+test "a diff header with only the new name quoted splits both paths" {
+    let files: Vec<GitFileDiff> = git_parse_diff(git_fx_lines([
+        "diff --git a/f.txt \"b/h\\tx.txt\"",
+        "similarity index 100%",
+    ]))
+    assert files[0].old_path == "f.txt"
+    assert files[0].new_path == "h\tx.txt"
+}
+
+test "large selections are looked up without rescanning" {
+    let h = GitHunk { old_start: 0, old_len: 0, new_start: 1, new_len: 3000, header: "" }
+    let sel: Vec<u64> = []
+    for k in 0..3000 {
+        h.lines.push(GitDiffLine { kind: .Add, new_no: .Some(k + 1), text: "l" })
+        if k % 2 == 0 {
+            sel.push(k)
+        }
+    }
+    let p: str = git_hunk_text(h, sel, false) ?? ""
+    assert p.starts_with("@@ -0,0 +1,1500 @@\n")
+}
+
+// ---- word diff ----
+
+test "CJK text word-diffs per character" {
+    let m: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks("日本語のテキスト", "日本語のテスト")
+    assert m.0 == [(15, 18)]
+    assert m.1.is_empty()
+    let e: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks("a 😀 b", "a 😃 b")
+    assert e.0 == [(2, 6)]
+    assert e.1 == [(2, 6)]
+}
+
+test "lines with too many tokens are marked whole" {
+    let old: str = ""
+    let new: str = ""
+    for k in 0..600 {
+        old.push("x ")
+        new.push(if k == 300 { "y " } else { "x " })
+    }
+    let m: (Vec<(u64, u64)>, Vec<(u64, u64)>) = git_word_marks(old, new)
+    assert m.0 == [(0, old.len())]
+    assert m.1 == [(0, new.len())]
+}
+
+test "a file's word diffs stop once the budget is spent" {
+    let line: str = ""
+    for k in 0..100 {
+        line.push("w$k ")
+    }
+    let h = GitHunk { old_start: 1, old_len: 400, new_start: 1, new_len: 400, header: "@@ -1,400 +1,400 @@" }
+    for k in 0..400 {
+        h.lines.push(GitDiffLine { kind: .Del, old_no: .Some(k + 1), text: line.clone() })
+    }
+    for k in 0..400 {
+        let t: str = line.clone()
+        t.push("tail")
+        h.lines.push(GitDiffLine { kind: .Add, new_no: .Some(k + 1), text: t })
+    }
+    let rows: Vec<GitSideRow> = git_side_by_side(GitFileDiff { old_path: "f", new_path: "f", hunks: [h] })
+    assert rows.len() == 401
+    assert rows[1].right_marks == [(line.len(), line.len() + 4)]
+    assert rows[400].right_marks == [(0, line.len() + 4)]
+}
+
+// ---- graph ----
+
+priv fn git_fx_octopus() -> Vec<GitCommit> {
+    [
+        GitCommit { hash: "m", parents: ["a", "b", "c"] },
+        GitCommit { hash: "a", parents: ["r"] },
+        GitCommit { hash: "b", parents: ["r"] },
+        GitCommit { hash: "c", parents: ["r"] },
+        GitCommit { hash: "r" },
+    ]
+}
+
+test "an octopus merge opens a lane per extra parent and joins them back" {
+    let rows: Vec<GitGraphRow> = git_graph_layout(git_fx_octopus())
+    assert rows[0].lanes_after == [Option.Some(0), Option.Some(1), Option.Some(2)]
+    assert rows[0].edges.contains(GitGraphEdge { from_lane: 0, to_lane: 1, color_ix: 1, kind: .Out })
+    assert rows[0].edges.contains(GitGraphEdge { from_lane: 0, to_lane: 2, color_ix: 2, kind: .Out })
+    assert rows[2].lane == 1
+    assert rows[2].edges.contains(GitGraphEdge { from_lane: 1, to_lane: 0, color_ix: 1, kind: .Out })
+    assert rows[2].lanes_after == [Option.Some(0), .None, Option.Some(2)]
+    assert rows[3].lanes_after == [Option.Some(0)]
+    assert rows[4].lane == 0
+    assert rows[4].lanes_after.is_empty()
+}
+
+test "a freed middle lane is reused by the next branch tip" {
+    let c: Vec<GitCommit> = [
+        GitCommit { hash: "p", parents: ["a"] },
+        GitCommit { hash: "q", parents: ["b"] },
+        GitCommit { hash: "s", parents: ["c"] },
+        GitCommit { hash: "b", parents: ["a"] },
+        GitCommit { hash: "t", parents: ["a"] },
+    ]
+    let rows: Vec<GitGraphRow> = git_graph_layout(c)
+    assert rows[3].lane == 1
+    assert rows[3].lanes_after == [Option.Some(0), .None, Option.Some(2)]
+    assert rows[4].lane == 1
+}
+
+test "many branch tips off one root share lanes" {
+    let c: Vec<GitCommit> = []
+    for k in 0..200 {
+        c.push(GitCommit { hash: "t$k", parents: ["root"] })
+    }
+    c.push(GitCommit { hash: "root" })
+    let rows: Vec<GitGraphRow> = git_graph_layout(c)
+    let widest: u64 = 0
+    for r in rows {
+        widest = std.num.max(widest, std.num.max(r.lane + 1, r.lanes_after.len()))
+    }
+    assert widest == 2
+    assert rows[200].lane == 0
+}
+
+test "paged layout matches laying out all commits at once" {
+    let all: Vec<GitCommit> = git_fx_octopus()
+    let whole: Vec<GitGraphRow> = git_graph_layout(all)
+    let st = GitGraphState {}
+    let paged: Vec<GitGraphRow> = git_graph_extend(mut st, all.slice(0, 2))
+    for r in git_graph_extend(mut st, all.slice(2, 5)) {
+        paged.push(r.clone())
+    }
+    assert st.count == 5
+    assert paged == whole
+}
+
+test "a big folder of branches builds its tree" {
+    let b: Vec<GitBranch> = []
+    for k in 0..300 {
+        b.push(GitBranch { name: "f/b$k", full_ref: "refs/heads/f/b$k", hash: "h" })
+    }
+    let t: Vec<GitBranchNode> = git_branch_tree(b)
+    assert t[GIT_BRANCH_LOCAL].children.len() == 1
+    let folder: view GitBranchNode = t[t[GIT_BRANCH_LOCAL].children[0]]
+    assert folder.children.len() == 300
+    assert t[folder.children[299]].path == "f/b299"
+}
+
+test "an uncommitted blame covers every buffer line" {
+    let b: GitBlame = git_blame_uncommitted("a\nb\nc")
+    assert b.lines.len() == 3
+    assert b.lines[2] == GitBlameLine { line_no: 3, orig_line_no: 3, commit: 0 }
+    assert (b.commit_of(1) ?? b.commits[0]).uncommitted
+    assert git_blame_uncommitted("a\n").lines.len() == 1
+    assert git_blame_uncommitted("").lines.is_empty()
+}
+
+test "restricted repositories switch off command-running config" {
+    let open: Vec<str> = git_cmd_argv(GitRepo { root: "/r" }.cmd(["status"]))
+    assert !open.contains("core.hooksPath=/dev/null")
+    let locked: Vec<str> = git_cmd_argv(GitRepo { root: "/r", restricted: true }.cmd(["status"]))
+    assert locked.contains("core.fsmonitor=false")
+    assert locked.contains("core.hooksPath=/dev/null")
+    assert locked.contains("commit.gpgSign=false")
+    assert locked[locked.len() - 1] == "status"
+    assert git_fetch_cmd(GitRepo { root: "/r", restricted: true }).restricted
+}
+
+test "async git status command builder emits safe argv vector" {
+    let repo = GitRepo { root: "/repo", env: .Some(["HOME=/h"]), restricted: true }
+
+    let st: GitCmd = git_status_cmd(repo)
+    assert st.cwd == "/repo"
+    assert st.restricted
+    assert st.env == Option.Some(["HOME=/h"])
+    assert st.args == ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]
+    assert git_cmd_argv(st)[0] == "git"
+}

@@ -1,0 +1,433 @@
+/// Plugins: folders holding a `plugin.json` manifest under `~/.config/brio/plugins/<name>/` and
+/// `<project>/.brio/plugins/<name>/`. A manifest contributes shell commands (with `${file}`-style
+/// variables and optional key chords), theme files, language definitions (kept as raw JSON for
+/// the language table), language servers and formatters. Plugins run nothing on load.
+///
+/// Paths a manifest names (theme files, a tool `command` written as a relative path) must stay
+/// inside the plugin's folder, symlinks included; bare program names are looked up on `PATH`.
+/// Project plugins are only loaded once the project is trusted (`plugin_dirs`).
+namespace brio
+
+/// Largest `plugin.json` read.
+priv const PLUGIN_MANIFEST_MAX: u64 = 1_048_576
+
+/// Where a plugin command's output goes.
+@derive(Copy, Eq, Show)
+pub enum PluginOutput { Panel, Terminal, ReplaceSelection, Silent }
+
+/// A parsed key chord such as `ctrl+alt+h`. `key` is lowercase: a single character, `f1`..`f24`,
+/// or a named key (`enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `insert`, `up`,
+/// `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`).
+@derive(Eq, Show)
+pub struct PluginKey {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub cmd: bool = false
+    pub key: str
+}
+
+/// One command a plugin adds to the command palette. `run` is a shell command template (see
+/// `plugin_expand_command`); `plugin_dir` is the plugin's folder (the working directory
+/// defaults to the workspace; the folder lets scripts find their own files).
+@derive(Eq, Show)
+pub struct PluginCommand {
+    pub id: str
+    pub title: str
+    pub run: str
+    pub key: Option<PluginKey> = .None
+    pub output: PluginOutput = .Panel
+    pub plugin: str
+    pub plugin_dir: str
+}
+
+/// A language server or formatter a plugin provides. `command` is a program name looked up on
+/// `PATH`, or (when the manifest wrote a relative path such as `bin/server`) an absolute path
+/// inside the plugin folder. `args` may use `plugin_expand_vars` variables; `stdin` says whether
+/// a formatter reads the buffer on stdin (otherwise it edits `${file}` in place).
+@derive(Eq, Show)
+pub struct PluginTool {
+    pub language: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub stdin: bool = true
+}
+
+/// One plugin. `themes` are absolute paths; `languages` are raw JSON object texts for the
+/// language table's JSON decoder.
+pub struct PluginManifest {
+    pub name: str
+    pub version: str = ""
+    pub description: str = ""
+    pub dir: str
+    pub commands: Vec<PluginCommand> = []
+    pub themes: Vec<str> = []
+    pub languages: Vec<str> = []
+    pub language_servers: Vec<PluginTool> = []
+    pub formatters: Vec<PluginTool> = []
+}
+
+/// A manifest that could not be used.
+@derive(Eq, Show)
+pub struct PluginError {
+    pub message: str
+}
+
+/// Every plugin found, plus one message per plugin that failed to load.
+pub struct PluginSet {
+    pub manifests: Vec<PluginManifest> = []
+    pub errors: Vec<str> = []
+}
+
+/// Values for command variables. `line` and `column` are 1-based.
+pub struct PluginVars {
+    pub file: str = ""
+    pub file_dir: str = ""
+    pub file_name: str = ""
+    pub file_stem: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+    pub selection: str = ""
+    pub workspace: str = ""
+}
+
+/// Variables for the file at absolute `path`, deriving its folder, name and stem.
+pub fn PluginVars.for_file(path: str, line: u64, column: u64, selection: str, workspace: str) -> PluginVars {
+    let name = std.path.file_name(path) ?? ""
+    let dot = name.len()
+    let k = name.len()
+    while k > 1 {
+        k -= 1
+        if name.byte(k) == '.' {
+            dot = k
+            break
+        }
+    }
+    PluginVars {
+        file: path.clone(), file_dir: std.path.parent(path) ?? "", file_stem: name[0..dot].clone(), file_name: name,
+        line, column, selection: selection.clone(), workspace: workspace.clone(),
+    }
+}
+
+/// The plugin folders to scan, in load order: the user folder (when known), then
+/// `<project_root>/.brio/plugins` when the project is trusted (`trust_is_trusted`). Later
+/// folders win on name clashes.
+pub fn plugin_dirs(project_root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    plugin_dirs_with(project_root, trust_is_trusted(project_root))
+}
+
+/// `plugin_dirs` with the project's trust decided by the caller.
+pub fn plugin_dirs_with(project_root: str, trusted: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if settings_config_dir() is .Some(dir) { out.push(std.path.join(dir, "plugins")) }
+    if trusted { out.push(std.path.join(project_root, ".brio/plugins")) }
+    out
+}
+
+/// Whether normalized absolute `path` is plugin folder `dir` itself or lies below it.
+priv fn plugin_within(dir: str, path: str) -> bool {
+    let d = std.path.normalize(dir)
+    let p = std.path.normalize(path)
+    let dk = if d.len() > 1 && d.ends_with("/") { d[..d.len() - 1].clone() } else { d }
+    p.starts_with(dk) && p.len() > dk.len() && p.byte(dk.len()) == '/'
+}
+
+/// `rel` (a path from a manifest) as an absolute path inside plugin folder `dir`, or why not.
+priv fn plugin_inside(dir: str, rel: str, what: str) -> str fails { PluginError } {
+    if rel.is_empty() || std.path.is_abs(rel) || rel.starts_with("~") || rel.contains("\\") {
+        fail PluginError { message: "$what \"$rel\" must be a relative path inside the plugin folder" }
+    }
+    let p = std.path.normalize(std.path.join(dir, rel))
+    if !plugin_within(dir, p) { fail PluginError { message: "$what \"$rel\" leaves the plugin folder" } }
+    p
+}
+
+/// Why `m` reaches outside its folder through a symlink, if it does (paths that do not exist
+/// yet are judged as written).
+priv fn plugin_symlink_escape(m: PluginManifest) -> Option<str> needs { std.sys.Fs } {
+    let root = (try std.sys.Fs.resolve(m.dir)).ok() ?? m.dir.clone()
+    let paths: Vec<str> = m.themes.clone()
+    for t in m.language_servers { if t.command.contains("/") { paths.push(t.command.clone()) } }
+    for t in m.formatters { if t.command.contains("/") { paths.push(t.command.clone()) } }
+    for p in paths {
+        let real = (try std.sys.Fs.resolve(p)).ok() ?? p.clone()
+        if !plugin_within(root, real) { return .Some("$p resolves outside the plugin folder") }
+    }
+    .None
+}
+
+/// Loads `<dir>/<name>/plugin.json` for every subfolder of every folder in `dirs`. Missing
+/// folders are skipped; a later plugin with the same name replaces an earlier one.
+pub fn plugin_discover(dirs: [str]) -> PluginSet needs { std.sys.Fs } {
+    let set = PluginSet {}
+    for d in dirs {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(d) ?? []
+        let names: Vec<str> = []
+        for e in entries {
+            if !(e.kind is std.sys.FileKind.File) { names.push(e.name.clone()) }
+        }
+        names.sort_by { a, b => project_natural_cmp(a, b) }
+        for n in names {
+            let pdir = std.path.join(d, n)
+            let mpath = std.path.join(pdir, "plugin.json")
+            if !(std.sys.Fs.exists(mpath) ?? false) { continue }
+            let size = (try std.sys.Fs.stat(mpath)).ok()
+            if size is .Some(st) && st.len > PLUGIN_MANIFEST_MAX {
+                set.errors.push("$mpath: manifest larger than ${PLUGIN_MANIFEST_MAX} bytes")
+                continue
+            }
+            let text: Option<str> = try std.sys.Fs.read_text(mpath)
+            let .Some(src) = text else {
+                set.errors.push("$mpath: cannot read manifest")
+                continue
+            }
+            match try plugin_parse_manifest(src, pdir) {
+                .Ok(m) => {
+                    if plugin_symlink_escape(m) is .Some(why) {
+                        set.errors.push("$mpath: $why")
+                        continue
+                    }
+                    set.manifests.retain { old => old.name != m.name }
+                    set.manifests.push(m)
+                },
+                .Err(e) => set.errors.push("$mpath: ${e.message}"),
+            }
+        }
+    }
+    set
+}
+
+/// Parses a `plugin.json` (JSONC) whose folder is `dir`. `name` is required, as are each
+/// command's `id` and `run`; an unknown `output`, an unparsable `key`, or a theme or tool path
+/// that leaves the plugin folder is an error.
+pub fn plugin_parse_manifest(text: str, dir: str) -> PluginManifest fails { PluginError } {
+    let src = settings_strip_jsonc(text)
+    plugin_parse_doc(src, dir) catch {
+        PluginError { message } => fail PluginError { message },
+        bad => fail PluginError { message: bad.format_in(src) },
+    }
+}
+
+priv fn plugin_parse_doc(src: str, dir: str) -> PluginManifest fails { std.json.Bad, PluginError } {
+    let root = std.json.Cursor.new(src)
+    if !(root.kind()? is .Object) { fail PluginError { message: "manifest must be a JSON object" } }
+    let name = root.str_or("name", "")?
+    if name.is_empty() { fail PluginError { message: "manifest needs a \"name\"" } }
+    let m = PluginManifest {
+        name: name.clone(), dir: dir.clone(),
+        version: root.str_or("version", "")?,
+        description: root.str_or("description", "")?,
+    }
+    if root.opt_field("commands")? is .Some(cmds) {
+        let c = cmds
+        while c.next_elem()? is .Some(e) { m.commands.push(plugin_parse_command(e, name, dir)?) }
+    }
+    if root.opt_field("themes")? is .Some(themes) {
+        let c = themes
+        while c.next_elem()? is .Some(e) {
+            m.themes.push(plugin_inside(dir, e.as_str()?, "theme")?)
+        }
+    }
+    if root.opt_field("languages")? is .Some(langs) {
+        let c = langs
+        while c.next_elem()? is .Some(e) {
+            if !(e.kind()? is .Object) { fail PluginError { message: "each language must be a JSON object" } }
+            m.languages.push(std.text.from_utf8_lossy(e.raw()?))
+        }
+    }
+    if root.opt_field("languageServers")? is .Some(servers) {
+        let c = servers
+        while c.next_elem()? is .Some(e) { m.language_servers.push(plugin_parse_tool(e, dir)?) }
+    }
+    if root.opt_field("formatters")? is .Some(fmts) {
+        let c = fmts
+        while c.next_elem()? is .Some(e) { m.formatters.push(plugin_parse_tool(e, dir)?) }
+    }
+    m
+}
+
+priv fn plugin_parse_command(e: std.json.Cursor, plugin: str, dir: str) -> PluginCommand fails { std.json.Bad, PluginError } {
+    let id = e.str_or("id", "")?
+    let run = e.str_or("run", "")?
+    if id.is_empty() || run.is_empty() { fail PluginError { message: "each command needs an \"id\" and a \"run\"" } }
+    let title = e.str_or("title", "")?
+    let output = match e.str_or("output", "panel")? {
+        "panel" => PluginOutput.Panel,
+        "terminal" => PluginOutput.Terminal,
+        "replace-selection" => PluginOutput.ReplaceSelection,
+        "silent" => PluginOutput.Silent,
+        other => fail PluginError { message: "command \"$id\": unknown output \"$other\"" },
+    }
+    let key: Option<PluginKey> = .None
+    if e.opt_str("key")? is .Some(k) {
+        let .Some(parsed) = plugin_parse_key(k) else { fail PluginError { message: "command \"$id\": bad key \"$k\"" } }
+        key = .Some(parsed)
+    }
+    PluginCommand {
+        title: if title.is_empty() { id.clone() } else { title }, id, run, key, output,
+        plugin: plugin.clone(), plugin_dir: dir.clone(),
+    }
+}
+
+priv fn plugin_parse_tool(e: std.json.Cursor, dir: str) -> PluginTool fails { std.json.Bad, PluginError } {
+    let language = e.str_or("language", "")?
+    let written = e.str_or("command", "")?
+    if language.is_empty() || written.is_empty() { fail PluginError { message: "each tool needs a \"language\" and a \"command\"" } }
+    let command = if written.contains("/") || written.contains("\\") || written.starts_with(".") { plugin_inside(dir, written, "command")? } else { written }
+    let args: Vec<str> = []
+    if e.opt_field("args")? is .Some(a) {
+        let c = a
+        while c.next_elem()? is .Some(x) { args.push(x.as_str()?) }
+    }
+    let stdin = e.bool_or("stdin", true)?
+    PluginTool { language, command, args, stdin }
+}
+
+/// The value of variable `name` (VS Code names such as `fileBasename` and short names such as
+/// `file_name` both work), or `None` for an unknown variable.
+priv fn plugin_var(vars: PluginVars, name: str) -> Option<str> {
+    match name {
+        "file" => .Some(vars.file.clone()),
+        "file_dir" | "fileDirname" => .Some(vars.file_dir.clone()),
+        "file_name" | "fileBasename" => .Some(vars.file_name.clone()),
+        "file_stem" | "fileBasenameNoExtension" => .Some(vars.file_stem.clone()),
+        "line" | "lineNumber" => .Some("${vars.line}"),
+        "column" => .Some("${vars.column}"),
+        "selection" | "selectedText" => .Some(vars.selection.clone()),
+        "workspace" | "workspaceFolder" => .Some(vars.workspace.clone()),
+        _ => .None,
+    }
+}
+
+priv fn plugin_expand(template: str, vars: PluginVars, quote: bool) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = template.len()
+    while i < n {
+        if template.byte(i) == '$' && i + 1 < n && template.byte(i + 1) == '{' {
+            let close = std.text.find_byte_in(template, i + 2, n, '}')
+            if close < n {
+                let name: str = template[i + 2..close].clone()
+                if plugin_var(vars, name) is .Some(v) {
+                    if quote { out.push(plugin_shell_quote(v)) } else { out.push(v) }
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        let start = i
+        i += 1
+        while i < n && template.byte(i) != '$' { i += 1 }
+        out.push(template[start..i])
+    }
+    out
+}
+
+/// `template` with `${file}`, `${file_dir}`, `${file_name}`, `${file_stem}`, `${line}`,
+/// `${column}`, `${selection}` and `${workspace}` (or their VS Code spellings) replaced verbatim;
+/// unknown variables stay as written. Use for argv entries.
+pub fn plugin_expand_vars(template: str, vars: PluginVars) -> str { plugin_expand(template, vars, false) }
+
+/// Like `plugin_expand_vars`, but every value is shell-quoted: the form for a `run` string
+/// passed to `sh -c`.
+pub fn plugin_expand_command(template: str, vars: PluginVars) -> str { plugin_expand(template, vars, true) }
+
+/// `s` quoted for a POSIX shell: unchanged when it is non-empty and holds only
+/// `[A-Za-z0-9_./:=@%+,-]`, else wrapped in single quotes with `'` written `'\''`.
+pub fn plugin_shell_quote(s: str) -> str {
+    let safe = !s.is_empty()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == '%'
+            || c == '+' || c == ',' || c == '-'
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe { return s.clone() }
+    let out: str = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv const PLUGIN_NAMED_KEYS: [str; 15] = [
+    "enter", "escape", "tab", "space", "backspace", "delete", "insert", "up", "down", "left",
+    "right", "home", "end", "pageup", "pagedown",
+]
+
+priv fn plugin_key_name(part: str) -> Option<str> {
+    let k = std.text.ascii_lower_str(part)
+    if k.len() == 1 { return .Some(k) }
+    let alias = match k {
+        "esc" => "escape",
+        "return" => "enter",
+        "del" => "delete",
+        "ins" => "insert",
+        "pgup" => "pageup",
+        "pgdn" | "pgdown" => "pagedown",
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        "arrowleft" => "left",
+        "arrowright" => "right",
+        "plus" => "+",
+        _ => k.clone(),
+    }
+    for named in PLUGIN_NAMED_KEYS {
+        if named == alias { return .Some(alias) }
+    }
+    if alias.len() >= 2 && alias.len() <= 3 && alias.byte(0) == 'f' {
+        if (try std.num.parse_u64(alias[1..].clone())).ok() is .Some(f) && f >= 1 && f <= 24 { return .Some(alias) }
+    }
+    if alias == "+" { return .Some(alias) }
+    .None
+}
+
+/// Parses a key chord such as `ctrl+alt+h`, `Shift+F5` or `cmd+=`: modifiers `ctrl`/`control`,
+/// `alt`/`option`, `shift`, `cmd`/`super`/`meta`/`win`, then exactly one key (`ctrl++` is
+/// ctrl plus `+`). `None` when the chord is malformed.
+pub fn plugin_parse_key(text: str) -> Option<PluginKey> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    let body: str = t.clone()
+    let plus_key = false
+    if t.ends_with("++") || t == "+" {
+        plus_key = true
+        body = if t == "+" { "" } else { t[0..t.len() - 2].clone() }
+    }
+    let k = PluginKey { key: "" }
+    let parts: Vec<str> = if body.is_empty() { [] } else { body.split("+") }
+    for p in parts {
+        let lp = std.text.ascii_lower_str(p.trim())
+        match lp {
+            "ctrl" | "control" => k.ctrl = true,
+            "alt" | "option" | "opt" => k.alt = true,
+            "shift" => k.shift = true,
+            "cmd" | "command" | "super" | "meta" | "win" => k.cmd = true,
+            _ => {
+                if !k.key.is_empty() { return .None }
+                let .Some(name) = plugin_key_name(lp) else { return .None }
+                k.key = name
+            },
+        }
+    }
+    if plus_key {
+        if !k.key.is_empty() { return .None }
+        k.key = "+"
+    }
+    if k.key.is_empty() { return .None }
+    .Some(k)
+}
+
+/// The canonical chord text (`ctrl+alt+shift+cmd+key`), which `plugin_parse_key` reads back.
+pub fn PluginKey.format(k: PluginKey) -> str {
+    let out: str = ""
+    if k.ctrl { out.push("ctrl+") }
+    if k.alt { out.push("alt+") }
+    if k.shift { out.push("shift+") }
+    if k.cmd { out.push("cmd+") }
+    out.push(k.key)
+    out
+}

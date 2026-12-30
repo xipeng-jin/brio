@@ -1,0 +1,914 @@
+namespace brio
+
+// A non-blocking LSP client over a child process's stdin/stdout. The editor calls requests from
+// its UI loop and drains replies with `poll` on a timer; nothing here waits on the server except
+// `shutdown`, which is bounded.
+//
+// Positions: every position in this API is (0-based line, UTF-8 byte column). When the server
+// did not accept `utf-8`, the client converts columns to and from UTF-16 itself, using its copy
+// of each open document (full-text sync gives it every edit) and, for locations in files that are
+// not open, the file read from disk during `poll`.
+//
+// Safety: workspace edits (rename, code actions, `workspace/applyEdit`) are refused unless every
+// file they touch lies inside the project folder (symlinks resolved, never under `.git`) and each
+// file's edits are well-formed; accepted edits come out sorted for a batch apply. Buffers stay
+// bounded: oversized messages are dropped by the framer, and a server that stops reading its
+// input while the client has more than `LSP_OUTBOX_MAX` bytes queued is reported as exited.
+
+/// Lifecycle of a client.
+@derive(Copy, Eq, Show)
+pub enum LspState {
+    /// `initialize` sent; requests are queued until the server answers.
+    Starting,
+    Ready,
+    /// The server exited or its pipes broke. Requests still return ids but are never answered;
+    /// call `shutdown` and start a new client to restart.
+    Stopped,
+}
+
+/// Something the server said, decoded and converted to byte columns. `id` matches the value
+/// returned by the request that asked for it.
+@derive(Eq)
+pub enum LspEvent {
+    /// Initialization finished; queued requests were sent.
+    Ready,
+    Diagnostics { uri: str, items: Vec<LspDiagnostic> },
+    Completion { id: u64, items: Vec<LspCompletionItem>, incomplete: bool },
+    /// Markdown (or plain) text; empty when the server has nothing to show.
+    Hover { id: u64, text: str },
+    /// Answer to `definition` or `references`.
+    Locations { id: u64, items: Vec<LspLocation> },
+    /// Answer to `rename`.
+    Edit { id: u64, edit: LspWorkspaceEdit },
+    /// The server asked the editor to apply an edit (`workspace/applyEdit`, typically while
+    /// executing a command). The client already replied `applied: true`.
+    ApplyEdit { label: str, edit: LspWorkspaceEdit },
+    CodeActions { id: u64, items: Vec<LspCodeAction> },
+    InlayHints { id: u64, items: Vec<LspInlayHint> },
+    Formatting { id: u64, edits: Vec<LspTextEdit> },
+    /// Raw JSON result of `execute_command` or `request`.
+    Result { id: u64, json: str },
+    Error { id: u64, message: str },
+    /// `window/logMessage` / `window/showMessage`; `level` is 1 error .. 4 log.
+    Log { level: u64, message: str },
+    /// `$/progress` work-done reports.
+    Progress { token: str, title: str, message: str, percentage: Option<u64>, done: bool },
+    /// The server is gone; `stderr` is the tail of what it printed there.
+    Exited { stderr: str },
+}
+
+@derive(Copy, Eq)
+priv enum LspMethod {
+    Initialize,
+    Shutdown,
+    Completion,
+    Hover,
+    Locations,
+    Rename,
+    CodeAction,
+    InlayHint,
+    Formatting,
+    Result,
+}
+
+priv struct LspPending {
+    priv method: LspMethod,
+    priv uri: str,
+}
+
+/// Request params kept unencoded until the position encoding is known.
+priv enum LspCall {
+    Raw { params: str },
+    At { uri: str, pos: LspPos, extra: str },
+    Actions { uri: str, range: LspRange, diagnostics: Vec<str> },
+}
+
+priv struct LspQueued {
+    /// `0` for a notification.
+    priv id: u64,
+    priv method: str,
+    /// The document a `didChange` notification replaces (queued ones coalesce per document).
+    priv uri: str,
+    priv call: LspCall,
+}
+
+@derive(Copy, Eq)
+priv enum LspRead {
+    Data,
+    Idle,
+    Eof,
+}
+
+/// Bytes of server stderr kept for `Exited` and `stderr_tail`.
+priv const LSP_STDERR_KEEP: u64 = 16384
+
+/// Reads per `poll` before yielding back to the UI.
+priv const LSP_READS_PER_POLL: u64 = 64
+
+/// Unsent bytes beyond which a new message means the server stopped reading its input.
+pub const LSP_OUTBOX_MAX: u64 = 33_554_432
+
+/// Largest file read from disk to convert columns of a location in a file that is not open.
+priv const LSP_DISK_MAX: u64 = 16_777_216
+
+/// Files read from disk for column conversion per `poll` (the rest keep server columns).
+priv const LSP_DISK_READS_PER_POLL: u64 = 256
+
+/// Bytes handed to one non-blocking pipe write.
+priv const LSP_WRITE_CHUNK: u64 = 65536
+
+/// A running language server. Structurally linear (it owns the child process): end it with
+/// `shutdown`.
+pub struct LspClient {
+    priv child: std.sys.IoChild,
+    priv root_path: str,
+    priv framer: LspFramer,
+    priv inbox: std.bytes.Bytes,
+    priv errbuf: std.bytes.Bytes,
+    priv outbox: std.bytes.Bytes,
+    priv out_at: u64,
+    priv next_id: u64,
+    priv state: LspState,
+    priv dead: bool,
+    priv exit_reported: bool,
+    priv encoding: LspEncoding,
+    priv queue: Vec<LspQueued>,
+    priv pending: Map<u64, LspPending>,
+    /// Text of open documents, kept only while columns need converting (UTF-16 servers).
+    priv docs: Map<str, LspDocText>,
+    /// Open documents and the last version sent for each.
+    priv versions: Map<str, i64>,
+    priv disk: Map<str, LspDocText>,
+    priv disk_missing: Set<str>,
+    priv disk_reads: u64,
+    priv caps: str,
+    priv stderr_tail: str,
+    /// `root_path` with symlinks resolved (empty until first needed).
+    priv root_real: str,
+    /// Id of the `shutdown` request once `shutdown_begin` sent it.
+    priv shutdown_id: u64,
+    priv shutdown_done: bool,
+    priv exit_sent: bool,
+}
+
+/// Spawns `program args` in `root_path` and sends `initialize` for that workspace. Returns at
+/// once; watch `poll` for `LspEvent.Ready`.
+pub fn LspClient.start(program: str, args: Vec<str>, root_path: str) -> LspClient needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = root_path.clone()
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let c: LspClient = LspClient {
+        child,
+        root_path: root_path.clone(),
+        framer: LspFramer.new(),
+        inbox: std.bytes.Bytes.new(),
+        errbuf: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        out_at: 0,
+        next_id: 2,
+        state: .Starting,
+        dead: false,
+        exit_reported: false,
+        encoding: .Utf16,
+        queue: [],
+        pending: Map.new(),
+        docs: Map.new(),
+        versions: Map.new(),
+        disk: Map.new(),
+        disk_missing: Set.new(),
+        disk_reads: 0,
+        caps: "{}",
+        stderr_tail: "",
+        root_real: "",
+        shutdown_id: 0,
+        shutdown_done: false,
+        exit_sent: false,
+    }
+    c.pending.insert(1, LspPending { method: .Initialize, uri: "" })
+    c.write_message(lsp_request_json(1, "initialize", lsp_initialize_params(root_path)))
+    c
+}
+
+pub fn LspClient.state(c: LspClient) -> LspState {
+    c.state
+}
+
+/// The column unit the server negotiated (meaningful once `Ready`).
+pub fn LspClient.encoding(c: LspClient) -> LspEncoding {
+    c.encoding
+}
+
+/// The server's `capabilities` object as raw JSON (`{}` before `Ready`).
+pub fn LspClient.capabilities(c: LspClient) -> str {
+    c.caps.clone()
+}
+
+/// Whether the server advertised `provider` (for example `"inlayHintProvider"`) as anything but
+/// absent, `false`, or `null`.
+pub fn LspClient.supports(c: LspClient, provider: str) -> bool {
+    let found: Option<bool> = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(c.caps)
+        match cur.opt_field(provider)? {
+            .Some(v) => .Some(v.kind()? != std.json.Kind.Bool || v.as_bool()?),
+            .None => .Some(false),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    found ?? false
+}
+
+/// The last bytes the server wrote to stderr.
+pub fn LspClient.stderr_tail(c: LspClient) -> str {
+    c.stderr_tail.clone()
+}
+
+// ---- Document sync (full text) ----
+
+/// Opens `uri`. Opening a document that is already open sends its text as a change instead
+/// (servers reject a second `didOpen`).
+pub fn LspClient.did_open(mut c: LspClient, uri: str, language_id: str, version: u64, text: str) {
+    if c.versions.contains(uri) {
+        c.did_change(uri, version, text)
+        return
+    }
+    let v: i64 = lsp_version_i64(version)
+    c.versions.insert(uri.clone(), v)
+    c.remember_text(uri, text)
+    c.notify("textDocument/didOpen", lsp_did_open_params(uri, language_id, v, text))
+}
+
+/// Sends the full new text of open document `uri`. Versions only grow: a `version` not above
+/// the last one sent becomes last + 1 (an undo may lower the caller's counter). Ignored for a
+/// document that is not open.
+pub fn LspClient.did_change(mut c: LspClient, uri: str, version: u64, text: str) {
+    let .Some(last) = c.versions.lookup(uri) else { return }
+    let asked: i64 = lsp_version_i64(version)
+    let v: i64 = if asked > last { asked } else { last + 1 }
+    c.versions.insert(uri.clone(), v)
+    c.remember_text(uri, text)
+    c.dispatch(LspQueued { id: 0, method: "textDocument/didChange", uri: uri.clone(), call: LspCall.Raw { params: lsp_did_change_params(uri, v, text) } })
+}
+
+pub fn LspClient.did_save(mut c: LspClient, uri: str) {
+    if !c.versions.contains(uri) { return }
+    c.notify("textDocument/didSave", lsp_text_doc_params(uri))
+}
+
+pub fn LspClient.did_close(mut c: LspClient, uri: str) {
+    if c.versions.remove(uri).is_none() { return }
+    let _ = c.docs.remove(uri)
+    // Queued changes die with the document (and must not absorb changes after a reopen).
+    c.queue.retain { q => q.uri != uri }
+    c.notify("textDocument/didClose", lsp_text_doc_params(uri))
+}
+
+/// The last version sent for open document `uri`.
+pub fn LspClient.doc_version(c: LspClient, uri: str) -> Option<i64> {
+    c.versions.lookup(uri)
+}
+
+priv fn lsp_version_i64(version: u64) -> i64 {
+    if version > std.i64.MAX.to_u64() { std.i64.MAX } else { version.to_i64() }
+}
+
+/// Keeps `text` for column conversion unless the server counts UTF-8 bytes.
+priv fn LspClient.remember_text(mut c: LspClient, uri: str, text: str) {
+    if c.state == LspState.Ready && c.encoding == LspEncoding.Utf8 { return }
+    c.docs.insert(uri.clone(), LspDocText.from_text(text.clone()))
+}
+
+// ---- Requests: each returns the id its answer will carry ----
+
+pub fn LspClient.completion(mut c: LspClient, uri: str, line: u64, col: u64) -> u64 {
+    c.request_at("textDocument/completion", .Completion, uri, LspPos { line, col }, ",\"context\":{\"triggerKind\":1}")
+}
+
+pub fn LspClient.hover(mut c: LspClient, uri: str, line: u64, col: u64) -> u64 {
+    c.request_at("textDocument/hover", .Hover, uri, LspPos { line, col }, "")
+}
+
+pub fn LspClient.definition(mut c: LspClient, uri: str, line: u64, col: u64) -> u64 {
+    c.request_at("textDocument/definition", .Locations, uri, LspPos { line, col }, "")
+}
+
+/// References including the declaration.
+pub fn LspClient.references(mut c: LspClient, uri: str, line: u64, col: u64) -> u64 {
+    c.request_at("textDocument/references", .Locations, uri, LspPos { line, col }, ",\"context\":{\"includeDeclaration\":true}")
+}
+
+pub fn LspClient.rename(mut c: LspClient, uri: str, line: u64, col: u64, new_name: str) -> u64 {
+    c.request_at("textDocument/rename", .Rename, uri, LspPos { line, col }, ",\"newName\":${lsp_json_str(new_name)}")
+}
+
+/// Code actions for `range`, passing the diagnostics that overlap it (as received).
+pub fn LspClient.code_action(mut c: LspClient, uri: str, range: LspRange, diagnostics: Vec<LspDiagnostic>) -> u64 {
+    let raw: Vec<str> = []
+    for d in diagnostics {
+        raw.push(d.raw.clone())
+    }
+    c.call("textDocument/codeAction", .CodeAction, uri, LspCall.Actions { uri: uri.clone(), range, diagnostics: raw })
+}
+
+/// Inlay hints for lines `start_line..=end_line`.
+pub fn LspClient.inlay_hints(mut c: LspClient, uri: str, start_line: u64, end_line: u64) -> u64 {
+    c.call("textDocument/inlayHint", .InlayHint, uri, LspCall.Raw { params: lsp_inlay_hint_params(uri, start_line, end_line) })
+}
+
+pub fn LspClient.formatting(mut c: LspClient, uri: str, tab_size: u64, insert_spaces: bool) -> u64 {
+    c.call("textDocument/formatting", .Formatting, uri, LspCall.Raw { params: lsp_formatting_params(uri, tab_size, insert_spaces) })
+}
+
+/// Runs a server command (from an `LspCommand`); `arguments_raw` is its raw JSON array. The
+/// answer arrives as `LspEvent.Result`, and any edits as `LspEvent.ApplyEdit`.
+pub fn LspClient.execute_command(mut c: LspClient, command: str, arguments_raw: str) -> u64 {
+    c.call("workspace/executeCommand", .Result, "", LspCall.Raw { params: lsp_execute_command_params(command, arguments_raw) })
+}
+
+/// Any other request with raw JSON `params` (server units); the answer is `LspEvent.Result`.
+pub fn LspClient.request(mut c: LspClient, method: str, params: str) -> u64 {
+    c.call(method, .Result, "", LspCall.Raw { params: params.clone() })
+}
+
+/// Tells the server to drop request `id`; its answer, if any, is discarded. A request still
+/// queued behind `initialize` is dropped without reaching the server.
+pub fn LspClient.cancel(mut c: LspClient, id: u64) {
+    if c.pending.remove(id).is_none() { return }
+    let before: u64 = c.queue.len()
+    c.queue.retain { q => q.id != id }
+    if c.queue.len() < before { return }
+    c.notify("$/cancelRequest", "{\"id\":$id}")
+}
+
+/// Requests sent (or queued) and not yet answered or cancelled.
+pub fn LspClient.pending_count(c: LspClient) -> u64 {
+    c.pending.len()
+}
+
+priv fn LspClient.request_at(mut c: LspClient, method: str, kind: LspMethod, uri: str, pos: LspPos, extra: str) -> u64 {
+    c.call(method, kind, uri, LspCall.At { uri: uri.clone(), pos, extra: extra.clone() })
+}
+
+priv fn LspClient.call(mut c: LspClient, method: str, kind: LspMethod, uri: str, move call: LspCall) -> u64 {
+    let id: u64 = c.next_id
+    c.next_id += 1
+    c.pending.insert(id, LspPending { method: kind, uri: uri.clone() })
+    c.dispatch(LspQueued { id, method: method.clone(), uri: "", call })
+    id
+}
+
+priv fn LspClient.notify(mut c: LspClient, method: str, params: str) {
+    c.dispatch(LspQueued { id: 0, method: method.clone(), uri: "", call: LspCall.Raw { params: params.clone() } })
+}
+
+/// Sends `q`, or queues it until `initialize` is answered. A queued full-text `didChange`
+/// takes the place of an earlier queued one for the same document (so requests queued after it
+/// still follow it), and a slow-starting server does not pile up copies of a large file.
+priv fn LspClient.dispatch(mut c: LspClient, move q: LspQueued) {
+    if c.state == LspState.Starting {
+        if !q.uri.is_empty() {
+            for i in 0..c.queue.len() {
+                if c.queue[i].uri == q.uri {
+                    c.queue[i] = q
+                    return
+                }
+            }
+        }
+        c.queue.push(q)
+        return
+    }
+    c.send_queued(q)
+}
+
+priv fn LspClient.send_queued(mut c: LspClient, q: LspQueued) {
+    let params: str = c.encode_call(q.call)
+    let body: str = if q.id == 0 { lsp_notification_json(q.method, params) } else { lsp_request_json(q.id, q.method, params) }
+    c.write_message(body)
+}
+
+priv fn LspClient.encode_call(c: LspClient, call: LspCall) -> str {
+    match call {
+        .Raw { params } => params.clone(),
+        .At { uri, pos, extra } => lsp_position_params(uri, c.pos_out(uri, pos), extra),
+        .Actions { uri, range, diagnostics } => {
+            let r: LspRange = LspRange { start: c.pos_out(uri, range.start), end: c.pos_out(uri, range.end) }
+            lsp_code_action_params(uri, r, diagnostics)
+        },
+    }
+}
+
+/// A byte-column position as the server counts it.
+priv fn LspClient.pos_out(c: LspClient, uri: str, pos: LspPos) -> LspPos {
+    if c.encoding == LspEncoding.Utf8 { return pos }
+    if c.docs.get_view(uri) is .Some(d) {
+        return LspPos { line: pos.line, col: d.byte_to_col(pos.line, pos.col, c.encoding) }
+    }
+    pos
+}
+
+// ---- Output ----
+
+priv fn LspClient.write_message(mut c: LspClient, body: str) {
+    if c.dead { return }
+    if c.outbox.len() - c.out_at > LSP_OUTBOX_MAX {
+        c.stderr_tail.push("\n[brio] the server stopped reading its input; stopping it\n")
+        c.dead = true
+        c.outbox.clear()
+        c.out_at = 0
+        return
+    }
+    c.outbox.push_str("Content-Length: ")
+    c.outbox.push_u64(body.len())
+    c.outbox.push_str("\r\n\r\n")
+    c.outbox.push_str(body)
+    c.flush_out()
+}
+
+/// Writes as much of the outbox as the pipe takes without blocking; the rest waits for `poll`.
+priv fn LspClient.flush_out(mut c: LspClient) {
+    if c.dead {
+        c.outbox.clear()
+        c.out_at = 0
+        return
+    }
+    while c.out_at < c.outbox.len() {
+        // Copy at most one pipe's worth: copying the whole backlog per attempt is quadratic.
+        let end: u64 = std.num.min(c.out_at + LSP_WRITE_CHUNK, c.outbox.len())
+        let chunk: Vec<u8> = c.outbox.view_range(c.out_at, end).to_vec()
+        let wrote: Result<u64, std.sys.IoError> = try {
+            .Ok(c.child.write_some(chunk)?)
+        } catch {
+            e => .Err(e),
+        }
+        match wrote {
+            .Ok(n) => {
+                if n == 0 { break }
+                c.out_at += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { c.dead = true }
+                break
+            },
+        }
+    }
+    if c.out_at >= c.outbox.len() {
+        c.outbox.clear()
+        c.out_at = 0
+    } else if c.out_at >= 1_048_576 && c.out_at * 2 >= c.outbox.len() {
+        c.outbox.consume(c.out_at)
+        c.out_at = 0
+    }
+}
+
+/// Bytes written by the client and not yet accepted by the server's stdin.
+pub fn LspClient.unsent(c: LspClient) -> u64 {
+    c.outbox.len() - c.out_at
+}
+
+// ---- Input ----
+
+/// Reads what the server has written so far, decodes complete messages, answers server requests,
+/// and returns the resulting events. Never blocks.
+pub fn LspClient.poll(mut c: LspClient) -> Vec<LspEvent> needs { std.sys.Fs } {
+    c.poll_within(0)
+}
+
+/// Like `poll`, but waits up to `wait_ns` for the server to write something first (for headless
+/// callers and tests; the UI uses `poll`).
+pub fn LspClient.poll_within(mut c: LspClient, wait_ns: u64) -> Vec<LspEvent> needs { std.sys.Fs } {
+    let events: Vec<LspEvent> = []
+    c.flush_out()
+    c.read_available(wait_ns)
+    c.drain_stderr()
+    c.disk = Map.new()
+    c.disk_missing = Set.new()
+    c.disk_reads = 0
+    while c.framer.next() is .Some(body) {
+        c.handle(body, mut events)
+    }
+    c.flush_out()
+    if c.dead && !c.exit_reported {
+        c.exit_reported = true
+        c.state = .Stopped
+        c.drain_stderr()
+        events.push(LspEvent.Exited { stderr: c.stderr_tail.clone() })
+    }
+    events
+}
+
+/// Moves available stdout bytes into the framer; `wait_ns` bounds the first read only.
+priv fn LspClient.read_available(mut c: LspClient, wait_ns: u64) {
+    if c.dead { return }
+    for i in 0..LSP_READS_PER_POLL {
+        let timeout: u64 = if i == 0 { wait_ns } else { 0 }
+        let r: LspRead = try {
+            let n: u64 = c.child.read_stdout_within(mut c.inbox, timeout)?
+            if n == 0 { LspRead.Eof } else { LspRead.Data }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut | .WouldBlock { LspRead.Idle } else { LspRead.Eof },
+        }
+        match r {
+            .Data => {
+                c.framer.push(c.inbox.view_of())
+                c.inbox.clear()
+            },
+            .Idle => return,
+            .Eof => {
+                c.dead = true
+                return
+            },
+        }
+    }
+}
+
+priv fn LspClient.drain_stderr(mut c: LspClient) {
+    for _ in 0..LSP_READS_PER_POLL {
+        let more: bool = try {
+            c.child.read_stderr_within(mut c.errbuf, 0)? > 0
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !more { break }
+    }
+    if c.errbuf.is_empty() { return }
+    c.stderr_tail.push(std.text.from_utf8_lossy(c.errbuf.view_of()))
+    c.errbuf.clear()
+    if c.stderr_tail.len() > LSP_STDERR_KEEP {
+        let cut: u64 = c.stderr_tail.floor_char_boundary(c.stderr_tail.len() - LSP_STDERR_KEEP)
+        c.stderr_tail = c.stderr_tail[cut..].clone()
+    }
+}
+
+priv fn LspClient.handle(mut c: LspClient, body: str, mut events: Vec<LspEvent>) needs { std.sys.Fs } {
+    let msg: LspIncoming = try {
+        lsp_classify(body)?
+    } catch {
+        std.json.Bad { .. } => LspIncoming.Ignored,
+    }
+    match move msg {
+        .Response { id, result, error } => c.on_response(id, result, error, mut events),
+        .Request { id_raw, method, params } => c.on_request(id_raw, method, params, mut events),
+        .Notification { method, params } => c.on_notification(method, params, mut events),
+        .Ignored => {},
+    }
+}
+
+priv fn LspClient.on_response(mut c: LspClient, id: u64, result: str, error: Option<str>, mut events: Vec<LspEvent>) needs { std.sys.Fs } {
+    let .Some(p) = c.pending.remove(id) else { return }
+    if error is .Some(message) {
+        events.push(LspEvent.Error { id, message: message.clone() })
+        if p.method == LspMethod.Initialize { c.dead = true }
+        return
+    }
+    if p.method == LspMethod.Initialize {
+        c.on_initialized(result)
+        events.push(LspEvent.Ready)
+        return
+    }
+    if p.method == LspMethod.Shutdown { return }
+    let ev: LspEvent = try {
+        c.decode_result(p, id, result)?
+    } catch {
+        e => LspEvent.Error { id, message: "malformed response: ${e.format()}" },
+    }
+    events.push(ev)
+}
+
+priv fn LspClient.decode_result(mut c: LspClient, p: LspPending, id: u64, result: str) -> LspEvent needs { std.sys.Fs } fails { std.json.Bad } {
+    match p.method {
+        .Completion => {
+            let parsed: (Vec<LspCompletionItem>, bool) = lsp_parse_completion(result)?
+            let items: Vec<LspCompletionItem> = parsed.0
+            for item in mut items {
+                let old: Option<LspTextEdit> = std.mem.replace(mut item.edit, .None)
+                if old is .Some(e) {
+                    item.edit = .Some(LspTextEdit { range: c.fix_range(p.uri, e.range), new_text: e.new_text })
+                }
+                c.fix_edits(p.uri, mut item.additional_edits)
+            }
+            LspEvent.Completion { id, items, incomplete: parsed.1 }
+        },
+        .Hover => LspEvent.Hover { id, text: lsp_parse_hover(result)? },
+        .Locations => {
+            let items: Vec<LspLocation> = lsp_parse_locations(result)?
+            for loc in mut items {
+                loc.range = c.fix_range(loc.uri, loc.range)
+            }
+            LspEvent.Locations { id, items }
+        },
+        .Rename => {
+            let edit: LspWorkspaceEdit = lsp_parse_workspace_edit(result)?
+            match c.fix_workspace_edit(mut edit) {
+                .Some(why) => LspEvent.Error { id, message: "rename refused: $why" },
+                .None => LspEvent.Edit { id, edit },
+            }
+        },
+        .CodeAction => {
+            let parsed: Vec<LspCodeAction> = lsp_parse_code_actions(result)?
+            let items: Vec<LspCodeAction> = []
+            for a in move parsed {
+                let keep: LspCodeAction = a
+                if keep.edit is .Some(e) {
+                    let we: LspWorkspaceEdit = e.clone()
+                    // An action whose edit is refused is dropped (applying it partly is worse).
+                    if c.fix_workspace_edit(mut we) is .Some(_) { continue }
+                    keep.edit = .Some(we)
+                }
+                items.push(keep)
+            }
+            LspEvent.CodeActions { id, items }
+        },
+        .InlayHint => {
+            let items: Vec<LspInlayHint> = lsp_parse_inlay_hints(result)?
+            for h in mut items {
+                h.pos = LspPos { line: h.pos.line, col: c.col_in(p.uri, h.pos.line, h.pos.col) }
+            }
+            LspEvent.InlayHints { id, items }
+        },
+        .Formatting => {
+            let edits: Vec<LspTextEdit> = lsp_parse_text_edits(result)?
+            c.fix_edits(p.uri, mut edits)
+            match lsp_sort_edits(mut edits) {
+                .Some(why) => LspEvent.Error { id, message: "formatting refused: $why" },
+                .None => LspEvent.Formatting { id, edits },
+            }
+        },
+        .Result | .Initialize | .Shutdown => LspEvent.Result { id, json: result.clone() },
+    }
+}
+
+priv fn LspClient.on_initialized(mut c: LspClient, result: str) {
+    let caps: str = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(result)
+        match cur.opt_field("capabilities")? {
+            .Some(k) => std.text.from_utf8_lossy(k.raw()?),
+            .None => "{}",
+        }
+    } catch {
+        std.json.Bad { .. } => "{}",
+    }
+    let enc: Option<str> = try {
+        std.json.Cursor.new(caps).opt_str("positionEncoding")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    c.encoding = if enc == .Some("utf-8") { LspEncoding.Utf8 } else { LspEncoding.Utf16 }
+    if c.encoding == LspEncoding.Utf8 { c.docs = Map.new() }
+    c.caps = caps
+    c.state = .Ready
+    c.write_message(lsp_notification_json("initialized", "{}"))
+    let queued: Vec<LspQueued> = std.mem.replace(mut c.queue, [])
+    for q in queued {
+        c.send_queued(q)
+    }
+}
+
+priv fn LspClient.on_request(mut c: LspClient, id_raw: str, method: str, params: str, mut events: Vec<LspEvent>) needs { std.sys.Fs } {
+    let reply: str = match method {
+        "workspace/configuration" => {
+            let n: u64 = lsp_configuration_item_count(params) ?? 0
+            let s: str = "["
+            for i in 0..n {
+                if i > 0 { s.push(",") }
+                s.push("null")
+            }
+            s.push("]")
+            lsp_response_json(id_raw, s)
+        },
+        "window/workDoneProgress/create" | "client/registerCapability" | "client/unregisterCapability" => lsp_response_json(id_raw, "null"),
+        "workspace/workspaceFolders" => {
+            let uri: str = lsp_json_str(lsp_path_to_uri(c.root_path))
+            let name: str = lsp_json_str(std.path.file_name(c.root_path) ?? c.root_path.clone())
+            lsp_response_json(id_raw, "[{\"uri\":$uri,\"name\":$name}]")
+        },
+        "workspace/applyEdit" => {
+            let decoded: Option<(str, LspWorkspaceEdit)> = try {
+                let cur: std.json.Cursor = std.json.Cursor.new(params)
+                .Some((cur.opt_str("label")? ?? "", lsp_workspace_edit_at(cur.field("edit")?)?))
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if decoded is .Some(pair) {
+                let edit: LspWorkspaceEdit = pair.1.clone()
+                match c.fix_workspace_edit(mut edit) {
+                    .Some(why) => {
+                        events.push(LspEvent.Log { level: 2, message: "refused a workspace edit from the server: $why" })
+                        lsp_response_json(id_raw, "{\"applied\":false,\"failureReason\":${lsp_json_str(why)}}")
+                    },
+                    .None => {
+                        events.push(LspEvent.ApplyEdit { label: pair.0.clone(), edit })
+                        lsp_response_json(id_raw, "{\"applied\":true}")
+                    },
+                }
+            } else {
+                lsp_response_json(id_raw, "{\"applied\":false,\"failureReason\":\"malformed edit\"}")
+            }
+        },
+        "window/showMessageRequest" => {
+            let message: str = (try std.json.Cursor.new(params).str_or("message", "")).ok() ?? ""
+            events.push(LspEvent.Log { level: 3, message })
+            lsp_response_json(id_raw, "null")
+        },
+        "window/showDocument" => lsp_response_json(id_raw, "{\"success\":false}"),
+        _ => lsp_error_response_json(id_raw, -32601, "unsupported request: $method"),
+    }
+    c.write_message(reply)
+}
+
+priv fn LspClient.on_notification(mut c: LspClient, method: str, params: str, mut events: Vec<LspEvent>) needs { std.sys.Fs } {
+    match method {
+        "textDocument/publishDiagnostics" => {
+            let parsed: Option<(str, Vec<LspDiagnostic>)> = (try lsp_parse_publish_diagnostics(params)).ok()
+            let .Some(pair) = parsed else { return }
+            let uri: str = pair.0.clone()
+            let items: Vec<LspDiagnostic> = pair.1.clone()
+            for d in mut items {
+                d.range = c.fix_range(uri, d.range)
+            }
+            events.push(LspEvent.Diagnostics { uri, items })
+        },
+        "window/logMessage" | "window/showMessage" => {
+            let cur: std.json.Cursor = std.json.Cursor.new(params)
+            let level: u64 = (try cur.u64_or("type", 4)).ok() ?? 4
+            let message: str = (try cur.str_or("message", "")).ok() ?? ""
+            events.push(LspEvent.Log { level, message })
+        },
+        "$/progress" => {
+            let parsed: Option<(str, str, str, Option<u64>, bool)> = (try lsp_parse_progress(params)).ok()
+            if parsed is .Some(p) {
+                events.push(LspEvent.Progress { token: p.0.clone(), title: p.1.clone(), message: p.2.clone(), percentage: p.3, done: p.4 })
+            }
+        },
+        _ => {},
+    }
+}
+
+// ---- Column conversion for incoming positions ----
+
+/// Byte column of server column `col` on `line` of `uri`.
+priv fn LspClient.col_in(mut c: LspClient, uri: str, line: u64, col: u64) -> u64 needs { std.sys.Fs } {
+    if c.encoding == LspEncoding.Utf8 { return col }
+    if c.docs.get_view(uri) is .Some(d) { return d.col_to_byte(line, col, c.encoding) }
+    if !c.disk.contains(uri) && !c.disk_missing.contains(uri) {
+        let loaded: Option<str> = if c.disk_reads >= LSP_DISK_READS_PER_POLL {
+            .None
+        } else {
+            c.disk_reads += 1
+            match lsp_uri_to_path(uri) {
+                .Some(path) => lsp_read_regular_file(path),
+                .None => .None,
+            }
+        }
+        match move loaded {
+            .Some(text) => c.disk.insert(uri.clone(), LspDocText.from_text(text)),
+            .None => {
+                let _ = c.disk_missing.insert(uri.clone())
+            },
+        }
+    }
+    if c.disk.get_view(uri) is .Some(d) { return d.col_to_byte(line, col, c.encoding) }
+    col
+}
+
+priv fn LspClient.fix_range(mut c: LspClient, uri: str, r: LspRange) -> LspRange needs { std.sys.Fs } {
+    LspRange {
+        start: LspPos { line: r.start.line, col: c.col_in(uri, r.start.line, r.start.col) },
+        end: LspPos { line: r.end.line, col: c.col_in(uri, r.end.line, r.end.col) },
+    }
+}
+
+priv fn LspClient.fix_edits(mut c: LspClient, uri: str, mut edits: Vec<LspTextEdit>) needs { std.sys.Fs } {
+    for e in mut edits {
+        e.range = c.fix_range(uri, e.range)
+    }
+}
+
+/// The text of `path` when it is a regular file (after resolving symlinks) of at most
+/// `LSP_DISK_MAX` bytes; never opens a FIFO, device, or huge file a server pointed at.
+priv fn lsp_read_regular_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return .None }
+    let .Some(st) = (try std.sys.Fs.stat(real)).ok() else { return .None }
+    if !(st.kind is .File) || st.len > LSP_DISK_MAX { return .None }
+    (try std.sys.Fs.read_text(real)).ok()
+}
+
+/// Converts `edit` to byte columns and sorts each file's edits; returns why the edit must be
+/// refused instead (a non-`file:` URI, a file outside the project, or malformed edits).
+priv fn LspClient.fix_workspace_edit(mut c: LspClient, mut edit: LspWorkspaceEdit) -> Option<str> needs { std.sys.Fs } {
+    for fe in edit.changes {
+        let .Some(path) = lsp_uri_to_path(fe.uri) else { return .Some("unsupported document ${fe.uri}") }
+        if !c.in_project(path) { return .Some("$path is outside the project") }
+    }
+    for fe in mut edit.changes {
+        let uri: str = fe.uri.clone()
+        c.fix_edits(uri, mut fe.edits)
+    }
+    edit.sort_edits()
+}
+
+/// Whether `path` is inside the project both as written and with symlinks resolved.
+priv fn LspClient.in_project(mut c: LspClient, path: str) -> bool needs { std.sys.Fs } {
+    if !lsp_path_in_project(c.root_path, path) { return false }
+    if c.root_real.is_empty() {
+        c.root_real = (try std.sys.Fs.resolve(c.root_path)).ok() ?? std.path.normalize(c.root_path)
+    }
+    let real: str = (try std.sys.Fs.resolve(path)).ok() ?? std.path.normalize(path)
+    lsp_path_in_project(c.root_real, real)
+}
+
+// ---- Shutdown ----
+//
+// `shutdown` stops one server, blocking at most ~1.5 s. A caller that must not block (the UI
+// loop) runs the same protocol in steps across turns: `shutdown_begin`, then `shutdown_poll`
+// until it answers true, then `send_exit`, then `exited` until true (or a deadline), and finally
+// `release`.
+
+/// Sends `shutdown` to a running, initialized server without waiting (once; later calls do
+/// nothing). A server that is gone or never finished starting skips straight to done.
+pub fn LspClient.shutdown_begin(mut c: LspClient) {
+    if c.shutdown_id != 0 || c.shutdown_done { return }
+    if c.dead || c.state != LspState.Ready {
+        c.shutdown_done = true
+        return
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1
+    c.shutdown_id = id
+    c.write_message(lsp_request_json(id, "shutdown", ""))
+}
+
+/// Pumps a stop begun by `shutdown_begin`, waiting at most `wait_ns` for output; true once the
+/// server answered `shutdown` or is gone. Other messages are discarded.
+pub fn LspClient.shutdown_poll(mut c: LspClient, wait_ns: u64) -> bool {
+    if c.shutdown_done || c.dead { return true }
+    if c.shutdown_id == 0 { c.shutdown_begin() }
+    c.flush_out()
+    c.read_available(wait_ns)
+    c.drain_stderr()
+    while c.framer.next() is .Some(body) {
+        let msg: LspIncoming = (try lsp_classify(body)).ok() ?? LspIncoming.Ignored
+        if msg is .Response { id: got, .. } && got == c.shutdown_id { c.shutdown_done = true }
+    }
+    c.shutdown_done || c.dead
+}
+
+/// Sends `exit` (to an initialized, live server) and closes its stdin; never blocks.
+pub fn LspClient.send_exit(mut c: LspClient) needs { std.sys.Process } {
+    if c.exit_sent { return }
+    c.exit_sent = true
+    if !c.dead && c.state == LspState.Ready {
+        c.write_message(lsp_notification_json("exit", ""))
+        c.flush_out()
+    }
+    c.child.close_stdin()
+}
+
+/// Whether the server process has exited, waiting at most `wait_ns`. Keeps draining its pipes
+/// so a server writing on its way out cannot stall.
+pub fn LspClient.exited(mut c: LspClient, wait_ns: u64) -> bool {
+    let r: Option<std.sys.Exit> = try {
+        c.child.wait_within(wait_ns)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    r.is_some()
+}
+
+/// Ends the client: reaps the process when it has exited within `wait_ns`, else kills its
+/// process group.
+pub fn LspClient.release(move c: LspClient, wait_ns: u64) needs { std.sys.Process } {
+    let LspClient {
+        child, root_path: _, framer: _, inbox: _, errbuf: _, outbox: _, out_at: _, next_id: _, state: _,
+        dead: _, exit_reported: _, encoding: _, queue: _, pending: _, docs: _, versions: _, disk: _,
+        disk_missing: _, disk_reads: _, caps: _, stderr_tail: _, root_real: _, shutdown_id: _,
+        shutdown_done: _, exit_sent: _,
+    } = move c
+    child.close_stdin()
+    let exited: bool = try {
+        child.wait_within(wait_ns)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exited {
+        let _ = child.close_exit() ?? std.sys.Exit.Unknown
+    } else {
+        child.abort()
+    }
+}
+
+/// Sends `shutdown` (waiting up to ~1 s for the answer) and `exit`, then reaps the server,
+/// killing it if it has not exited within ~0.5 s. A server that already died is reaped or
+/// killed at once.
+pub fn LspClient.shutdown(move c: LspClient) needs { std.sys.Process } {
+    if c.dead {
+        c.release(0)
+        return
+    }
+    c.shutdown_begin()
+    for _ in 0..20 {
+        if c.shutdown_poll(50_000_000) { break }
+    }
+    c.send_exit()
+    c.release(500_000_000)
+}

@@ -1,0 +1,247 @@
+/// Pure-Blood 2-way and diff3 3-way git merge conflict parser and resolver.
+namespace brio
+
+/// Which side of a merge conflict to keep when resolving.
+@derive(Copy, Eq, Show)
+pub enum MergeChoice {
+    Current
+    Incoming
+    Both
+}
+
+/// One parsed merge conflict block; all line numbers are 0-based line indices.
+@derive(Eq, Show)
+pub struct MergeConflict {
+    pub start_line: u64
+    pub base_line: Option<u64>
+    pub sep_line: u64
+    pub end_line: u64
+    pub ours_label: str
+    pub theirs_label: str
+    pub ours: str
+    pub base: str
+    pub theirs: str
+}
+
+/// Byte bounds of one line in the source text (`[start..content_end]` is content without EOL,
+/// `[start..line_end]` includes `\r\n` or `\n` when present).
+@derive(Copy)
+priv struct MergeLine {
+    priv start: u64
+    priv content_end: u64
+    priv line_end: u64
+}
+
+priv fn merge_split_lines(text: str) -> Vec<MergeLine> {
+    let out: Vec<MergeLine> = []
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        let start: u64 = i
+        while i < n && text.byte(i) != '\n' { i += 1 }
+        let content_end: u64 = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+        let line_end: u64 = if i < n { i + 1 } else { i }
+        out.push(MergeLine { start, content_end, line_end })
+        i = line_end
+    }
+    out
+}
+
+/// Returns the marker length (`>= 7`) if `l` starts with 7+ `<` bytes followed by EOL or space/tab.
+priv fn merge_start_marker_len(text: str, l: MergeLine) -> u64 {
+    let len: u64 = l.content_end - l.start
+    if len < 7 { return 0 }
+    let k: u64 = 0
+    while k < len && text.byte(l.start + k) == '<' { k += 1 }
+    if k < 7 { return 0 }
+    if k < len && text.byte(l.start + k) != ' ' && text.byte(l.start + k) != '\t' { return 0 }
+    k
+}
+
+priv fn merge_is_marker(text: str, l: MergeLine, ch: u8, mark_len: u64, allow_label: bool) -> bool {
+    let len: u64 = l.content_end - l.start
+    if len < mark_len { return false }
+    for k in 0..mark_len {
+        if text.byte(l.start + k) != ch { return false }
+    }
+    if len == mark_len { return true }
+    if !allow_label { return false }
+    let next: u8 = text.byte(l.start + mark_len)
+    next == ' ' || next == '\t'
+}
+
+priv fn merge_marker_label(text: str, l: MergeLine, mark_len: u64) -> str {
+    let from: u64 = l.start + mark_len
+    if from >= l.content_end { return "" }
+    text[from..l.content_end].trim()
+}
+
+priv fn merge_join_lines(text: str, lines: Vec<MergeLine>, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let b = std.bytes.Bytes.new()
+    for i in from..to {
+        if i > from { b.push_byte('\n') }
+        let l = lines[i]
+        if l.content_end > l.start {
+            b.push_str(text[l.start..l.content_end])
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn merge_parse_with_lines(text: str, lines: Vec<MergeLine>) -> Vec<MergeConflict> {
+    let out: Vec<MergeConflict> = []
+    let n: u64 = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let mark_len: u64 = merge_start_marker_len(text, lines[i])
+        if mark_len == 0 {
+            i += 1
+            continue
+        }
+        let start_line: u64 = i
+        let base_line: Option<u64> = .None
+        let sep_line: Option<u64> = .None
+        let end_line: Option<u64> = .None
+        let restarted: Option<u64> = .None
+        let j: u64 = i + 1
+        while j < n {
+            let l = lines[j]
+            if merge_start_marker_len(text, l) > 0 {
+                // An unclosed opener precedes another conflict opener; restart at the inner opener.
+                restarted = .Some(j)
+                break
+            }
+            if sep_line is .None {
+                if base_line is .None && merge_is_marker(text, l, '|', mark_len, true) {
+                    base_line = .Some(j)
+                } else if merge_is_marker(text, l, '=', mark_len, false) {
+                    sep_line = .Some(j)
+                }
+            } else if merge_is_marker(text, l, '>', mark_len, true) {
+                end_line = .Some(j)
+                break
+            }
+            j += 1
+        }
+        if restarted is .Some(next_i) {
+            i = next_i
+            continue
+        }
+        if sep_line is .Some(sep) && end_line is .Some(end_l) {
+            let ours_end: u64 = base_line ?? sep
+            let base_text: str = if base_line is .Some(bl) {
+                merge_join_lines(text, lines, bl + 1, sep)
+            } else {
+                ""
+            }
+            out.push(MergeConflict {
+                start_line,
+                base_line,
+                sep_line: sep,
+                end_line: end_l,
+                ours_label: merge_marker_label(text, lines[start_line], mark_len),
+                theirs_label: merge_marker_label(text, lines[end_l], mark_len),
+                ours: merge_join_lines(text, lines, start_line + 1, ours_end),
+                base: base_text,
+                theirs: merge_join_lines(text, lines, sep + 1, end_l),
+            })
+            i = end_l + 1
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Parses all complete 2-way (`<<<<<<<` / `=======` / `>>>>>>>`) and diff3 3-way
+/// (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`) merge conflicts in `text`.
+pub fn merge_parse_conflicts(text: str) -> Vec<MergeConflict> {
+    if !text.contains("<<<<<<<") { return [] }
+    let lines = merge_split_lines(text)
+    merge_parse_with_lines(text, lines)
+}
+
+/// Whether `text` contains at least one complete merge conflict block.
+pub fn merge_has_conflicts(text: str) -> bool {
+    !merge_parse_conflicts(text).is_empty()
+}
+
+priv fn merge_push_range(
+    text: str,
+    lines: Vec<MergeLine>,
+    from: u64,
+    to: u64,
+    strip_last_eol: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if from >= to { return }
+    let start_byte: u64 = lines[from].start
+    let end_byte: u64 = if strip_last_eol { lines[to - 1].content_end } else { lines[to - 1].line_end }
+    if end_byte > start_byte {
+        out.push_str(text[start_byte..end_byte])
+    }
+}
+
+priv fn merge_push_resolved(
+    text: str,
+    lines: Vec<MergeLine>,
+    c: MergeConflict,
+    choice: MergeChoice,
+    mut out: std.bytes.Bytes,
+) {
+    let ours_from: u64 = c.start_line + 1
+    let ours_to: u64 = c.base_line ?? c.sep_line
+    let theirs_from: u64 = c.sep_line + 1
+    let theirs_to: u64 = c.end_line
+    let strip_last: bool = lines[c.end_line].line_end == lines[c.end_line].content_end
+    match choice {
+        .Current => merge_push_range(text, lines, ours_from, ours_to, strip_last, mut out),
+        .Incoming => merge_push_range(text, lines, theirs_from, theirs_to, strip_last, mut out),
+        .Both => {
+            if theirs_to > theirs_from {
+                merge_push_range(text, lines, ours_from, ours_to, false, mut out)
+                merge_push_range(text, lines, theirs_from, theirs_to, strip_last, mut out)
+            } else {
+                merge_push_range(text, lines, ours_from, ours_to, strip_last, mut out)
+            }
+        },
+    }
+}
+
+/// Resolves the `conflict_index`-th (0-based) conflict in `text` using `choice`, preserving
+/// all other conflicts, surrounding lines, and line endings. Returns `text` unchanged when
+/// `conflict_index` is out of range.
+priv fn merge_resolve_one(text: str, conflict_index: u64, choice: MergeChoice) -> str {
+    if !text.contains("<<<<<<<") { return text.clone() }
+    let lines = merge_split_lines(text)
+    let conflicts = merge_parse_with_lines(text, lines)
+    if conflict_index >= conflicts.len() { return text.clone() }
+    let c = conflicts[conflict_index]
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start_byte: u64 = lines[c.start_line].start
+    let end_byte: u64 = lines[c.end_line].line_end
+    if start_byte > 0 { out.push_str(text[0..start_byte]) }
+    merge_push_resolved(text, lines, c, choice, mut out)
+    if end_byte < text.len() { out.push_str(text[end_byte..text.len()]) }
+    out.to_str() ?? text.clone()
+}
+
+/// Resolves every conflict in `text` using `choice`, preserving surrounding lines and line endings.
+pub fn merge_resolve_all(text: str, choice: MergeChoice) -> str {
+    if !text.contains("<<<<<<<") { return text.clone() }
+    let lines = merge_split_lines(text)
+    let conflicts = merge_parse_with_lines(text, lines)
+    if conflicts.is_empty() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor: u64 = 0
+    for c in conflicts {
+        let start_byte: u64 = lines[c.start_line].start
+        let end_byte: u64 = lines[c.end_line].line_end
+        if start_byte > cursor { out.push_str(text[cursor..start_byte]) }
+        merge_push_resolved(text, lines, c, choice, mut out)
+        cursor = end_byte
+    }
+    if cursor < text.len() { out.push_str(text[cursor..text.len()]) }
+    out.to_str() ?? text.clone()
+}

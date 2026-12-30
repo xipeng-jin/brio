@@ -1,0 +1,162 @@
+namespace brio
+
+test "builtin_themes returns all 16 built-in themes with 8 dark and 8 light" {
+    let all = builtin_themes()
+    assert all.len() == 16
+    let dark_count: u64 = 0
+    let light_count: u64 = 0
+    for f in all {
+        assert f.name == f.theme.name
+        assert f.path.starts_with("builtin:")
+        assert f.theme.tones.len() == 17
+        assert f.theme.ansi.len() == 16
+        assert f.theme.badges.len() == 10
+        if f.theme.dark { dark_count += 1 } else { light_count += 1 }
+    }
+    assert dark_count == 8
+    assert light_count == 8
+}
+
+test "builtin_themes contains every expected dark and light theme name and exact base colors" {
+    let expected_dark: [str; 8] = [
+        "Night", "Slate", "Ink", "Ember",
+        "Midnight", "Dusk", "Veil Night", "Veil Umber",
+    ]
+    let expected_light: [str; 8] = [
+        "Day", "Rice Paper", "Sky", "Paper",
+        "Vermilion", "Mist", "Veil Snow", "Veil Linen",
+    ]
+    let all = builtin_themes()
+    for i in 0..8 {
+        assert all[i].name == expected_dark[i]
+        assert all[i].theme.dark
+    }
+    for i in 0..8 {
+        assert all[8 + i].name == expected_light[i]
+        assert !all[8 + i].theme.dark
+    }
+    // Spot-check exact hex values from Winc winc.rs, palettes.rs, and veil.rs.
+    assert theme_format_hex(all[0].theme.frame) == "#15171c"
+    assert theme_format_hex(all[0].theme.editor_background) == "#1b1e24"
+    assert theme_format_hex(all[0].theme.editor_foreground) == "#d4d8df"
+    assert theme_format_hex(all[0].theme.cursor) == "#e5e8ec"
+    assert theme_format_hex(all[1].theme.editor_background) == "#252930"
+    assert theme_format_hex(all[2].theme.accent) == "#548af7"
+    assert theme_format_hex(all[3].theme.bracket_match) == "#3b514d"
+    assert theme_format_hex(all[3].theme.occurrence) == "#344134"
+    assert theme_format_hex(all[4].theme.editor_background) == "#121514"
+    assert theme_format_hex(all[5].theme.editor_background) == "#282c34"
+    assert theme_format_hex(all[6].theme.frame) == "#0a0b0d"
+    assert theme_format_hex(all[7].theme.accent) == "#f0b463"
+    assert theme_format_hex(all[8].theme.frame) == "#e9ebef"
+    assert theme_format_hex(all[8].theme.editor_background) == "#fbfbfc"
+    assert theme_format_hex(all[9].theme.editor_background) == "#f7f4ee"
+    assert theme_format_hex(all[10].theme.current_line) == "#f5f8fe"
+    assert theme_format_hex(all[10].theme.occurrence) == "#edebfc"
+    assert theme_format_hex(all[11].theme.accent) == "#005fb8"
+    assert theme_format_hex(all[12].theme.accent_fill) == "#1f883d"
+    assert theme_format_hex(all[13].theme.editor_background) == "#fafafa"
+    assert theme_format_hex(all[14].theme.accent) == "#194da8"
+    assert theme_format_hex(all[15].theme.accent) == "#7c4307"
+}
+
+test "builtin_theme_by_name resolves display names, aliases, and kebab-case IDs case-insensitively" {
+    assert builtin_theme_by_name("Winc Night") is .Some(t1) && t1.name == "Night" && t1.dark
+    assert builtin_theme_by_name("Night") is .Some(t2) && t2.name == "Night"
+    assert builtin_theme_by_name("winc-night") is .Some(t3) && t3.name == "Night"
+    assert builtin_theme_by_name("WINC-NIGHT") is .Some(t4) && t4.name == "Night"
+    assert builtin_theme_by_name("Winc Slate") is .Some(ts) && ts.name == "Slate" && ts.dark
+    assert builtin_theme_by_name("  veil-snow  ") is .Some(t5) && t5.name == "Veil Snow" && !t5.dark
+    assert builtin_theme_by_name("Veil Umber") is .Some(t6) && t6.name == "Veil Umber" && t6.dark
+    assert builtin_theme_by_name("winc-paper") is .Some(t7) && t7.name == "Rice Paper" && !t7.dark
+    assert builtin_theme_by_name("Rice Paper") is .Some(trp) && trp.name == "Rice Paper" && !trp.dark
+    assert builtin_theme_by_name("Paper") is .Some(t8) && t8.name == "Paper" && !t8.dark
+    assert builtin_theme_by_name("Day") is .Some(t9) && t9.name == "Day" && !t9.dark
+    assert builtin_theme_by_name("Winc Day") is .Some(td) && td.name == "Day" && !td.dark
+    assert builtin_theme_by_name("VERMILION") is .Some(t10) && t10.name == "Vermilion"
+    assert builtin_theme_by_name("unknown-theme") is .None
+    assert builtin_theme_by_name("") is .None
+}
+
+test "wcag_luminance and wcag_contrast match WCAG 2.1 definitions" {
+    let black = ui.Color.from_rgb(0x000000, 1.0)
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    assert wcag_luminance(black) == 0.0
+    assert wcag_luminance(white) > 0.999 && wcag_luminance(white) <= 1.001
+    let bw = wcag_contrast(black, white)
+    let wb = wcag_contrast(white, black)
+    assert bw > 20.99 && bw < 21.01
+    assert wb > 20.99 && wb < 21.01
+    assert wcag_contrast(black, black) == 1.0
+    assert wcag_contrast(white, white) == 1.0
+}
+
+test "Night and Day satisfy WCAG AA contrast >= 4.5 on text, muted, and syntax" {
+    let .Some(night) = builtin_theme_by_name("Night") else {
+        assert false
+        return
+    }
+    let .Some(day) = builtin_theme_by_name("Day") else {
+        assert false
+        return
+    }
+    assert wcag_contrast(night.editor_foreground, night.editor_background) >= 7.0
+    assert wcag_contrast(night.text_muted, night.editor_background) >= 4.5
+    assert wcag_contrast(night.accent, night.editor_background) >= 4.5
+    assert wcag_contrast(night.error, night.editor_background) >= 4.5
+    assert wcag_contrast(night.warning, night.editor_background) >= 4.5
+    assert wcag_contrast(night.tone(.Keyword).color, night.editor_background) >= 4.5
+    assert wcag_contrast(night.tone(.Function).color, night.editor_background) >= 4.5
+    assert wcag_contrast(night.tone(.StringLit).color, night.editor_background) >= 4.5
+    assert wcag_contrast(night.tone(.Comment).color, night.editor_background) >= 4.5
+
+    assert wcag_contrast(day.editor_foreground, day.editor_background) >= 7.0
+    assert wcag_contrast(day.text_muted, day.editor_background) >= 4.5
+    assert wcag_contrast(day.accent, day.editor_background) >= 4.5
+    assert wcag_contrast(day.error, day.editor_background) >= 4.5
+    assert wcag_contrast(day.warning, day.editor_background) >= 4.5
+    assert wcag_contrast(day.tone(.Keyword).color, day.editor_background) >= 4.5
+    assert wcag_contrast(day.tone(.Function).color, day.editor_background) >= 4.5
+    assert wcag_contrast(day.tone(.StringLit).color, day.editor_background) >= 4.5
+    assert wcag_contrast(day.tone(.Comment).color, day.editor_background) >= 4.5
+}
+
+test "wcag_readable preserves compliant colors and adjusts low-contrast foregrounds" {
+    let dark_bg = ui.Color.from_rgb(0x1B1E24, 1.0)
+    let light_bg = ui.Color.from_rgb(0xFBFBFC, 1.0)
+    let bright = ui.Color.from_rgb(0xD4D8DF, 1.0)
+    // Already compliant: unchanged.
+    assert wcag_readable(bright, dark_bg, 4.5) == bright
+    // Identical colors or min_ratio <= 1.0: unchanged.
+    assert wcag_readable(dark_bg, dark_bg, 4.5) == dark_bg
+    let dim_fg = ui.Color.from_rgb(0x3A404D, 1.0)
+    assert wcag_readable(dim_fg, dark_bg, 1.0) == dim_fg
+    // Low contrast on dark background gets brightened to >= 4.5.
+    let fixed_dark = wcag_readable(dim_fg, dark_bg, 4.5)
+    assert wcag_contrast(fixed_dark, dark_bg) >= 4.5
+    assert wcag_luminance(fixed_dark) > wcag_luminance(dark_bg)
+    // Low contrast on light background gets darkened to >= 4.5.
+    let pale_fg = ui.Color.from_rgb(0xC8CDD6, 1.0)
+    let fixed_light = wcag_readable(pale_fg, light_bg, 4.5)
+    assert wcag_contrast(fixed_light, light_bg) >= 4.5
+    assert wcag_luminance(fixed_light) < wcag_luminance(light_bg)
+}
+
+test "rainbow_bracket_color cycles 6 distinct WCAG-readable colors on every built-in theme" {
+    for f in builtin_themes() {
+        let t = f.theme
+        let ring: Vec<ui.Color> = []
+        for d in 0..6 {
+            let c = rainbow_bracket_color(t, d)
+            assert wcag_contrast(c, t.editor_background) >= 4.5
+            assert rainbow_bracket_color(t, d + 6) == c
+            assert rainbow_bracket_color(t, d + 12) == c
+            for prev in ring {
+                assert prev != c
+            }
+            ring.push(c)
+        }
+        let unmatched = rainbow_bracket_unmatched(t)
+        assert wcag_contrast(unmatched, t.editor_background) >= 4.5
+    }
+}

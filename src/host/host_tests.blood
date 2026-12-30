@@ -1,0 +1,229 @@
+namespace brio
+
+/// Polls `h` until job `id` finishes (about 10 s at most).
+priv fn host_test_wait(mut h: BrioHost, id: u64) -> Option<HostJobDone> needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..2000 {
+        for d in move h.poll_jobs() {
+            if d.id == id { return .Some(d) }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+test "a background job reports exit code stdout and stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let failed = h.start_jobs([HostJobSpec { id: 1, kind: "t", program: "sh", args: ["-c", "echo out; echo err >&2; exit 3"] }])
+        let running = h.job_running(1)
+        let done = host_test_wait(mut h, 1)
+        let busy = h.busy()
+        h.close()
+        assert failed.is_empty()
+        assert running
+        assert !busy
+        let d = done ?? HostJobDone { id: 0, kind: "", end: .Cancelled, code: 0, stdout: std.bytes.Bytes.new(), stderr: "" }
+        assert d.end == HostJobEnd.Exited
+        assert d.code == 3
+        assert !d.ok()
+        assert d.kind == "t"
+        assert d.stdout_text() == "out\n"
+        assert d.stderr == "err\n"
+    }
+}
+
+test "a background job gets stdin, its working directory and extra environment" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let td = std.test.TempDir.with_prefix("brio-job")?
+        defer std.test.TempDir.close_quiet(move td)
+        let h = BrioHost.new()
+        let script = r#"printf '%s|%s|' "$BRIO_JOB_X" "$(pwd)"; cat"#
+        let _ = h.start_jobs([HostJobSpec { id: 7, program: "sh", args: ["-c", script], cwd: td.path(), env: [("BRIO_JOB_X", "a b")], stdin: "from stdin" }])
+        let done = host_test_wait(mut h, 7)
+        h.close()
+        let real = std.sys.Fs.resolve(td.path())?
+        assert done is .Some(d) && d.ok() && d.stdout_text() == "a b|$real|from stdin"
+    }
+}
+
+test "a prepared command runs as a background job with its own environment" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let cmd: std.sys.Command = std.sys.command("sh")
+        cmd.args = ["-c", r#"printf %s "$GIT_TERMINAL_PROMPT""#]
+        cmd.env = .Some(["GIT_TERMINAL_PROMPT=0"])
+        let failed = h.start_command(11, "git.fetch", cmd, "", 0)
+        let done = host_test_wait(mut h, 11)
+        let missing = h.start_command(12, "git.fetch", std.sys.command("brio-no-such-git"), "", 0)
+        h.close()
+        assert failed.is_none()
+        assert done is .Some(d) && d.ok() && d.kind == "git.fetch" && d.stdout_text() == "0"
+        assert missing is .Some(m) && m.end == HostJobEnd.SpawnFailed
+    }
+}
+
+test "a background job has no controlling terminal to prompt on" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let d = host_job_run(HostJobSpec { id: 13, program: "sh", args: ["-c", "if (exec 3</dev/tty) 2>/dev/null; then echo tty; else echo none; fi"] })
+        assert d.ok() && d.stdout_text() == "none\n"
+    }
+}
+
+test "a missing program fails to start without a process" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let failed = h.start_jobs([HostJobSpec { id: 2, program: "brio-no-such-program" }])
+        let running = h.job_running(2)
+        h.close()
+        assert failed.len() == 1
+        assert failed[0].end == HostJobEnd.SpawnFailed && failed[0].stderr.contains("brio-no-such-program")
+        assert !running
+    }
+}
+
+test "a job past its timeout is killed" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let _ = h.start_jobs([HostJobSpec { id: 3, program: "sleep", args: ["10"], timeout_ns: 200_000_000 }])
+        let done = host_test_wait(mut h, 3)
+        h.close()
+        assert done is .Some(d) && d.end == HostJobEnd.TimedOut && d.code == -1
+    }
+}
+
+test "a job printing past its output cap is killed" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let _ = h.start_jobs([HostJobSpec { id: 4, program: "yes", max_output: 65536 }])
+        let done = host_test_wait(mut h, 4)
+        h.close()
+        assert done is .Some(d) && d.end == HostJobEnd.OutputLimit
+    }
+}
+
+test "a cancelled job is killed and reported once" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let _ = h.start_jobs([HostJobSpec { id: 5, program: "sleep", args: ["10"] }])
+        let cancelled = h.cancel_job(5)
+        let again = h.cancel_job(5)
+        let later = h.poll_jobs()
+        h.close()
+        assert cancelled is .Some(d) && d.end == HostJobEnd.Cancelled
+        assert again.is_none()
+        assert later.is_empty()
+    }
+}
+
+test "a job whose program exits while a background child keeps its pipes open still finishes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let _ = h.start_jobs([HostJobSpec { id: 6, program: "sh", args: ["-c", "sleep 30 & echo started"] }])
+        let done = host_test_wait(mut h, 6)
+        h.close()
+        assert done is .Some(d) && d.end == HostJobEnd.Exited && d.code == 0 && d.stdout_text() == "started\n"
+    }
+}
+
+test "the blocking runner pipes a large input through cat" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let big = ""
+        for i in 0..100000 {
+            big.push("row ")
+            big.push_u64(i)
+            big.push("\n")
+        }
+        let d = host_job_run(HostJobSpec { id: 9, program: "cat", stdin: big.clone() })
+        assert d.ok()
+        assert d.stdout.to_str()? == big
+    }
+}
+
+/// Answers `initialize`, then records everything the client sends into `$1`.
+priv const HOST_FAKE_SERVER: str = r#"
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-8"}}}'
+cat > "$1"
+"#
+
+test "a newer hover cancels the unanswered older one and stop all winds servers down" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let td = std.test.TempDir.with_prefix("brio-host-lsp")?
+        defer std.test.TempDir.close_quiet(move td)
+        let log = std.path.join(td.path(), "sent.log")
+        let h = BrioHost.new()
+        let start: Vec<LspOp> = [
+            LspOp.Start { slot: 0, program: "sh", args: ["-c", HOST_FAKE_SERVER, "sh", log.clone()], root: td.path() },
+            LspOp.Open { slot: 0, uri: "file:///w/a.rs", lang: "rust", version: 1, text: "fn main() {}\n" },
+        ]
+        let _ = h.apply_lsp(start)
+        for _ in 0..200 {
+            let msgs = h.poll_lsp()
+            let ready = h.lsps.len() > 0 && h.lsps[0].client.state() is .Ready
+            if ready && msgs.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let asks: Vec<LspOp> = [
+            LspOp.Ask { slot: 0, ask: .Hover, uri: "file:///w/a.rs", line: 0, col: 1, new_name: "", diags: [] },
+            LspOp.Ask { slot: 0, ask: .Hover, uri: "file:///w/a.rs", line: 0, col: 3, new_name: "", diags: [] },
+            LspOp.Ask { slot: 0, ask: .InlayHints, uri: "file:///w/a.rs", line: 0, col: 1, new_name: "", diags: [] },
+            LspOp.Ask { slot: 0, ask: .InlayHints, uri: "file:///w/b.rs", line: 0, col: 1, new_name: "", diags: [] },
+        ]
+        let _ = h.apply_lsp(asks)
+        let pending: Vec<LspAsk> = []
+        for p in h.lsps[0].pending { pending.push(p.ask) }
+        let _ = h.apply_lsp([LspOp.StopAll])
+        let stopping = h.busy() && h.lsps.is_empty()
+        let wound_down = false
+        for _ in 0..400 {
+            let _ = h.poll_lsp()
+            if !h.busy() {
+                wound_down = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        h.close()
+        let sent = std.sys.Fs.read_text(log)?
+        assert pending == [LspAsk.Hover, LspAsk.InlayHints, LspAsk.InlayHints]
+        assert sent.contains("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":2}}")
+        assert stopping
+        assert wound_down
+        assert sent.contains("\"method\":\"shutdown\"")
+        assert sent.contains("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    }
+}
+
+test "a crashed server is reaped after its exit is reported" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = BrioHost.new()
+        let _ = h.apply_lsp([LspOp.Start { slot: 3, program: "sh", args: ["-c", "echo boom >&2; exit 1"], root: "" }])
+        let exited = false
+        for _ in 0..400 {
+            for m in move h.poll_lsp() {
+                if m is .LspEvents { items, .. } {
+                    for it in items {
+                        if it.2 is .Exited { stderr } && stderr.contains("boom") { exited = true }
+                    }
+                }
+            }
+            if exited { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let left = h.lsps.len()
+        h.close()
+        assert exited
+        assert left == 0
+    }
+}

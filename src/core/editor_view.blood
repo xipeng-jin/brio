@@ -1,0 +1,966 @@
+/// The code editor surface: a gutter (line numbers, git change bars, blame) and a clipped code
+/// area painted with flat `paint_rect`/`paint_text` marks, so a frame touches only the visible
+/// lines no matter how large the file is. Scrolling is spring-animated relative to an anchor line
+/// (keeping `f32` precision in gigabyte files). Input arrives through `on_input` as
+/// `Msg.EditorInput`; keys the editor does not own pass through to window shortcuts.
+namespace brio
+
+/// Blame column width in cells.
+priv const EDITOR_BLAME_COLS: u64 = 30
+
+/// Highlighter entry state for `line` of buffer `b`, starting from the warm checkpoint cache.
+pub fn editor_hl_state_at(langs: LangTable, b: Buffer, line: u64) -> HlState {
+    let d = b.doc
+    let (from, st) = if d.len() > HL_EXACT_MAX {
+        let s = if line > 64 { line - 64 } else { 0u64 }
+        (s, langs.start_state(b.lang))
+    } else {
+        let c = line / HL_STEP
+        if c < b.hl_valid {
+            (c * HL_STEP, b.hl[c])
+        } else if b.hl_valid > 0 {
+            ((b.hl_valid - 1) * HL_STEP, b.hl[b.hl_valid - 1])
+        } else {
+            (0u64, langs.start_state(b.lang))
+        }
+    }
+    let state = st
+    let spans: Vec<syntax.Span> = []
+    for l in from..line {
+        let bytes = editor_line_bytes(d, l)
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        langs.highlight_line(b.lang, mut state, text, mut spans)
+    }
+    state
+}
+
+/// Extends the checkpoint cache of buffer `bi` to cover `through_line`.
+pub fn app_warm_highlight(mut app: App, bi: u64, through_line: u64) {
+    if app.bufs[bi].doc.len() > HL_EXACT_MAX { return }
+    let target = through_line / HL_STEP + 1
+    if app.bufs[bi].hl_valid >= target { return }
+    if app.bufs[bi].hl_valid == 0 {
+        let s0 = app.langs.start_state(app.bufs[bi].lang)
+        if app.bufs[bi].hl.len() == 0 { app.bufs[bi].hl.push(s0) } else { app.bufs[bi].hl[0] = s0 }
+        app.bufs[bi].hl_valid = 1
+    }
+    let c = app.bufs[bi].hl_valid - 1
+    let state = app.bufs[bi].hl[c]
+    let spans: Vec<syntax.Span> = []
+    let line = c * HL_STEP
+    let last_line = app.bufs[bi].doc.line_count()
+    while app.bufs[bi].hl_valid < target && line < last_line {
+        let bytes = editor_line_bytes(app.bufs[bi].doc, line)
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        app.langs.highlight_line(app.bufs[bi].lang, mut state, text, mut spans)
+        line += 1
+        if line % HL_STEP == 0 {
+            let k = line / HL_STEP
+            if k < app.bufs[bi].hl.len() { app.bufs[bi].hl[k] = state } else { app.bufs[bi].hl.push(state) }
+            app.bufs[bi].hl_valid = k + 1
+        }
+    }
+    if line >= last_line && app.bufs[bi].hl_valid < target { app.bufs[bi].hl_valid = target }
+}
+
+/// Invalidates highlight checkpoints from `line` on.
+pub fn app_invalidate_highlight(mut app: App, bi: u64, line: u64) {
+    let c = line / HL_STEP + 1
+    if app.bufs[bi].hl_valid > c { app.bufs[bi].hl_valid = c }
+}
+
+/// Monospace advance for `font` measured in the view.
+pub fn editor_cell_width(mut v: ui.View<Msg>, font: ui.Font) -> f32 {
+    let w = v.measure_text("0123456789abcdefghij0123456789abcdefghij", font)
+    if w > 1.0 { w / 40.0 } else { font.size_pt * 0.6 }
+}
+
+/// Number of decimal digits in `n` (at least 2).
+priv fn editor_digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let x = n
+    while x >= 10 {
+        x /= 10
+        d += 1
+    }
+    if d < 2 { 2 } else { d }
+}
+
+/// Gutter width in points for buffer line count `lines`.
+pub fn editor_gutter_width(lines: u64, cw: f32, blame: bool) -> f32 {
+    let base = editor_digits(lines).to_f32() * cw + 18.0 + EDITOR_GUTTER_PAD_R
+    if blame { base + (EDITOR_BLAME_COLS.to_f32() * cw) } else { base }
+}
+
+/// True when the editor surface should consume `key` (others reach window shortcuts).
+priv fn editor_owns_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    editor_owns_key_mode(key, mods, false)
+}
+
+/// Like `editor_owns_key`, plus Vim-mode chords (`Escape`, `Ctrl+R`/`U`/`A`/`X`/`V`).
+pub fn editor_owns_key_mode(key: ui.KeyIn, mods: ui.Mods, vim_mode: bool) -> bool {
+    match key {
+        .Char { ch } => {
+            if !mods.cmd && !mods.ctrl { return !mods.opt || ch >= 128 }
+            if mods.cmd && !mods.opt {
+                let c = ch.to_u8()
+                if ch >= 128 { return false }
+                if c == 'z' { return true }
+                if vim_mode && !mods.shift && (c == 'r' || c == 'u' || c == 'v' || c == 'a' || c == 'x') { return true }
+                return !mods.shift && (c == 'a' || c == 'c' || c == 'v' || c == 'x' || c == 'y' || c == 'd')
+            }
+            false
+        }
+        .Space => !mods.cmd && !mods.opt && !mods.ctrl
+        .Left | .Right => !mods.opt
+        .Home | .End | .PageUp | .PageDown | .Backspace | .Delete | .Enter | .Tab => !mods.opt
+        .Up | .Down => !mods.opt
+        .Escape => vim_mode
+        _ => false
+    }
+}
+
+/// Draws editor view `vi` in pane `pi`.
+pub fn draw_editor(app: App, pi: u64, vi: u64, focused: bool, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let e = app.views[vi]
+    let .Some(bi) = app.buf_ix(e.buf) else { return }
+    let b = app.bufs[bi]
+    let d = b.doc
+    let font = ui.Font { size_pt: app.font_size(), face: FACE_CODE, explicit_face: true }
+    let num_font = ui.Font { size_pt: app.font_size() - 0.5, face: FACE_CODE, explicit_face: true, align: .Right }
+    let lh = app.line_height()
+    let cw = editor_cell_width(mut v, font)
+    let tab = app.settings.tab_size
+    let line_count = d.line_count()
+    let show_blame = b.blame is .Some(_)
+    let rel_nums = app.settings.relative_line_numbers || (app.vim.enabled && app.vim.relative_numbers)
+    let fold_opt = app.folds.get_view(b.id)
+    let has_folds = if fold_opt is .Some(fs) { fs.collapsed.len() > 0 || fs.filtering } else { false }
+    let gutter_w = editor_gutter_width(line_count, cw, show_blame) + 12.0
+    let est_pane_w = app.editor_column_w() / std.num.max(app.panes.len(), 1).to_f32()
+    let code_w = if e.code_rect.w > 0.0 { e.code_rect.w } else { std.num.max(est_pane_w - gutter_w, 200.0) }
+    let code_h = if e.code_rect.h > 0.0 { e.code_rect.h } else { std.num.max(e.rows.to_f32() * lh, app.win_h - 120.0) }
+    let show_minimap = app.settings.minimap && code_w > 360.0
+    let minimap_w: f32 = if show_minimap { 64.0 } else { 0.0 }
+
+    // Smooth scrolling relative to the anchor line.
+    let rel_target = (e.top_line.to_i64() - e.anchor_line.to_i64()).to_f32() * lh
+    let rel = v.spring("scroll${e.id}_${e.scroll_gen}", rel_target, motion.SETTLE)
+    let line_off_f = (rel / lh).floor()
+    let first_i = e.anchor_line.to_i64() + line_off_f.to_i64()
+    let first: u64 = if first_i < 0 { 0 } else { first_i.to_u64() }
+    let y0 = if first_i < 0 { 0.0 } else { -(rel - line_off_f * lh) }
+    let rows = e.rows + 2
+    // Map visible display rows to document lines (single pass over fold intervals).
+    let vis_lines: Vec<u64> = if has_folds {
+        if fold_opt is .Some(fs) { fold_visible_lines(fs, line_count, first, rows) } else { [] }
+    } else {
+        let out: Vec<u64> = []
+        let last0 = if first + rows > line_count { line_count } else { first + rows }
+        for l in first..last0 { out.push(l) }
+        out
+    }
+    let last = if vis_lines.len() > 0 { vis_lines[vis_lines.len() - 1] + 1 } else { first }
+    let caret = e.caret()
+    let caret_line = d.line_of(caret)
+    // Word under caret for occurrence highlights (when selection is empty and caret sits on an identifier).
+    let occ_word: str = ""
+    if e.primary().is_empty() && line_count > 0 {
+        let (wa, wz) = editor_word_bounds(d, caret)
+        if wz > wa && wz - wa <= 80 {
+            let candidate = d.text_range(wa, wz)
+            let b0 = candidate.byte(0)
+            if (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_' { occ_word = candidate }
+        }
+    }
+    // Clicks map through the painted (animated) rows, not the scroll target.
+    let hit_dy = -y0 + (first.to_f32() - e.top_line.to_f32()) * lh
+
+    v.row("ed${e.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // ---- gutter
+        let gst = v.style(ui.Style { bg: .Some(t.gutter_background), clip_children: true })
+        v.stack("gutter", ui.Box { w: .Fixed { pt: gutter_w }, h: .Fill, style: gst }) { mut v =>
+            let blame_w = if show_blame { EDITOR_BLAME_COLS.to_f32() * cw } else { 0.0 }
+            let num_right = gutter_w - EDITOR_GUTTER_PAD_R - 8.0
+            for ri in 0..vis_lines.len() {
+                let line = vis_lines[ri]
+                let y = y0 + ri.to_f32() * lh
+                let is_cur = line == caret_line
+                if is_cur {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, gutter_w, lh), fill: t.current_line })
+                }
+                // Bookmark diamond/dot in left gutter margin.
+                if !b.path.is_empty() && app.bookmarks.has(b.path, line) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(blame_w + 3.0, y + lh / 2.0 - 3.5, 7.0, 7.0), fill: t.accent, radius: 2.0 })
+                }
+                let num_label = if rel_nums && !is_cur {
+                    let dist = if line > caret_line { line - caret_line } else { caret_line - line }
+                    "${dist}"
+                } else {
+                    "${line + 1}"
+                }
+                let _ = v.paint_text(num_label, ui.PaintText {
+                    at: ui.Rect.new(blame_w, y, num_right - blame_w, lh)
+                    color: if is_cur { t.line_number_active } else { t.gutter_foreground }
+                    font: num_font
+                    pin_y: .Start
+                })
+                // Fold indicator chevron when line is folded.
+                if fold_opt is .Some(fs) {
+                    if fold_is_collapsed(fs, line) {
+                        let _ = v.paint_text("▸", ui.PaintText { at: ui.Rect.new(num_right + 1.0, y, 10.0, lh), color: t.accent, font: num_font, pin_y: .Start })
+                    }
+                }
+                if show_blame { editor_paint_blame(app, b, line, y, lh, cw, mut v) }
+            }
+            // Git change bars just right of the numbers; deletions as a short wedge between lines.
+            for m in b.git_marks {
+                if m.line < first || m.line >= last { continue }
+                let row_ix = editor_vis_row_of(vis_lines.view_of(), m.line)
+                if row_ix is .Some(ri) {
+                    let y = y0 + ri.to_f32() * lh
+                    match m.kind {
+                        .Added => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(num_right + 11.0, y, 3.0, lh), fill: t.git_mark(t.git_added), radius: 1.0 }) }
+                        .Modified => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(num_right + 11.0, y, 3.0, lh), fill: t.git_mark(t.git_modified), radius: 1.0 }) }
+                        .Deleted => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(num_right + 10.0, y + lh - 3.0, 6.0, 4.0), fill: t.git_mark(t.git_deleted), radius: 2.0 }) }
+                    }
+                }
+            }
+            // Diagnostic dots left of the numbers.
+            let dk = editor_first_diag(b.diags.view_of(), first)
+            while dk < b.diags.len() && b.diags[dk].range.start.line < last {
+                let dg = b.diags[dk]
+                let l = dg.range.start.line
+                if editor_vis_row_of(vis_lines.view_of(), l) is .Some(ri) {
+                    let y = y0 + ri.to_f32() * lh
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(blame_w + 5.0, y + lh / 2.0 - 3.0, 6.0, 6.0), fill: editor_severity_color(t, dg.severity), radius: 3.0 })
+                }
+                dk += 1
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+            let row_f = ((ev.y - y0) / lh).floor()
+            let row_u: u64 = if row_f < 0.0 { 0 } else { row_f.to_u64() }
+            let doc_l = if row_u < vis_lines.len() { vis_lines[row_u] } else { first + row_u }
+            .Send(Msg.GutterClick { pane: pi, line: doc_l })
+        }
+
+        // ---- code
+        let cst = v.style(ui.Style { bg: .Some(t.editor_background), clip_children: true })
+        let sx = e.scroll_x
+        let lpad = EDITOR_TEXT_PAD
+        v.stack("code", ui.Box { w: .Fill, h: .Fill, style: cst }) { mut v =>
+            // Vertical column rulers (`editor.rulers`).
+            for rcol in app.settings.rulers {
+                let rx = lpad + rcol.to_f32() * cw - sx
+                if rx >= 0.0 && rx < code_w {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(rx, 0.0, 1.0, code_h), fill: t.indent_guide })
+                }
+            }
+            // Current line (also under a selection).
+            if editor_vis_row_of(vis_lines.view_of(), caret_line) is .Some(cri) {
+                let y = y0 + cri.to_f32() * lh
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 20000.0, lh), fill: t.current_line })
+            }
+            // Per line: indent guides, selections, word occurrences, find matches, diagnostic tints.
+            let fm = app.find.matches
+            let fm_ok = app.find.open && app.find.buf == b.id
+            let first_doc = if vis_lines.len() > 0 { vis_lines[0] } else { 0u64 }
+            let fm_start = if fm_ok { editor_first_match(fm.view_of(), d.line_start(first_doc)) } else { 0u64 }
+            let sel_start = editor_first_sel(e.sels.view_of(), d.line_start(first_doc))
+            let caret_ind = if caret_line < line_count {
+                let clb = editor_line_bytes(d, caret_line)
+                editor_display_col(clb.view_of(), editor_indent_bytes(clb.view_of()), tab)
+            } else { 0u64 }
+            let texts: Vec<(u64, u64, std.bytes.Bytes)> = []
+            for ri in 0..vis_lines.len() {
+                let line = vis_lines[ri]
+                let ls = d.line_start(line)
+                let bytes = editor_line_bytes(d, line)
+                let lb = bytes.view_of()
+                let le = ls + lb.len()
+                let y = y0 + ri.to_f32() * lh
+                // Indent guides at each tab stop inside the indentation (none at column 0).
+                let ind = editor_display_col(lb, editor_indent_bytes(lb), tab)
+                if tab > 0 {
+                    let g: u64 = tab
+                    while g < ind {
+                        let gx = lpad + g.to_f32() * cw - sx
+                        let active = line != caret_line && g + tab >= caret_ind && g < caret_ind && (line.to_i64() - caret_line.to_i64()).abs() < 64
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gx, y, 1.0, lh), fill: if active { t.indent_guide_active } else { t.indent_guide } })
+                        g += tab
+                    }
+                }
+                // Word occurrence highlights (`Theme.occurrence`).
+                if !occ_word.is_empty() && !fm_ok {
+                    editor_paint_occurrences(lb, occ_word, tab, lpad, cw, sx, y, lh, t.occurrence, mut v)
+                }
+                // Selections (sorted; start at the first that can touch this line).
+                let si = sel_start
+                while si < e.sels.len() {
+                    let s = e.sels[si]
+                    if s.from() > le + 1 { break }
+                    si += 1
+                    if s.is_empty() || s.to() < ls { continue }
+                    let a = if s.from() > ls { s.from() - ls } else { 0u64 }
+                    let z = if s.to() < le { s.to() - ls } else { lb.len() }
+                    let ca = editor_display_col(lb, a, tab)
+                    let cz = editor_display_col(lb, z, tab)
+                    let extra = if s.to() > le { cw * 0.6 } else { 0.0 }
+                    let w = (cz - ca).to_f32() * cw + extra
+                    if w > 0.0 {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lpad + ca.to_f32() * cw - sx, y, w, lh), fill: if focused { t.selection } else { t.selection_inactive }, radius: 3.0 })
+                    }
+                }
+                // Find matches.
+                if fm_ok {
+                    let k = fm_start
+                    while k < fm.len() && fm[k].0 <= le {
+                        let (ma, mz) = fm[k]
+                        if mz >= ls {
+                            let a = if ma > ls { ma - ls } else { 0u64 }
+                            let z = if mz < le { mz - ls } else { lb.len() }
+                            let ca = editor_display_col(lb, a, tab)
+                            let cz = editor_display_col(lb, z, tab)
+                            let cur = k == app.find.current
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(lpad + ca.to_f32() * cw - sx, y, ((cz - ca).to_f32() * cw).max(2.0), lh)
+                                fill: if cur { t.find_match_current } else { t.find_match }
+                                radius: 3.0
+                            })
+                        }
+                        k += 1
+                    }
+                }
+                // Collapsed fold pill badge at end of folded line.
+                if fold_opt is .Some(fs) {
+                    if fold_is_collapsed(fs, line) {
+                        let end_col = editor_display_col(lb, lb.len(), tab)
+                        let px = lpad + (end_col + 1).to_f32() * cw - sx
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(px, y + 2.0, cw * 3.2, lh - 4.0), fill: t.hover, radius: 4.0 })
+                    }
+                }
+                texts.push((ri, line, move bytes))
+            }
+            // Inline diagnostics tint their first line.
+            let dk = editor_first_diag(b.diags.view_of(), first_doc)
+            let last_tinted = std.u64.MAX
+            while dk < b.diags.len() && b.diags[dk].range.start.line < last {
+                let dg = b.diags[dk]
+                dk += 1
+                let l = dg.range.start.line
+                if l == last_tinted || dg.severity > 2 { continue }
+                if editor_vis_row_of(vis_lines.view_of(), l) is .Some(ri) {
+                    last_tinted = l
+                    let y = y0 + ri.to_f32() * lh
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 20000.0, lh), fill: editor_severity_color(t, dg.severity).with_alpha(if t.dark { 0.07 } else { 0.06 }) })
+                }
+            }
+            // Bracket match.
+            if editor_match_bracket(d, caret) is .Some((a, z)) {
+                for off in [a, z] {
+                    let l = d.line_of(off)
+                    if editor_vis_row_of(vis_lines.view_of(), l) is .Some(ri) {
+                        let col = editor_col_of(d, off, tab)
+                        let y = y0 + ri.to_f32() * lh
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lpad + col.to_f32() * cw - sx, y + 1.0, cw, lh - 2.0), fill: t.bracket_match, radius: 3.0 })
+                    }
+                }
+            }
+            // Text + Whitespace markers + Rainbow brackets + Word wrap indicator.
+            let state = editor_hl_state_at(app.langs, b, first_doc)
+            let prev_hl_line = first_doc
+            let spans: Vec<syntax.Span> = []
+            let bracket_depth: i64 = 0
+            let wrap_cols: u64 = if app.settings.word_wrap && cw > 1.0 { std.num.max(((code_w - minimap_w - lpad - 16.0) / cw).to_u64(), 20) } else { 0u64 }
+            for item in texts {
+                let (ri, line, bytes) = item
+                // Advance highlighter state across folded gap lines so multiline tokens stay accurate.
+                if line > prev_hl_line {
+                    state = editor_hl_state_at(app.langs, b, line)
+                }
+                prev_hl_line = line + 1
+                let lb = bytes.view_of()
+                let text = std.text.from_utf8_lossy(lb)
+                let y = y0 + ri.to_f32() * lh
+                app.langs.highlight_line(b.lang, mut state, text, mut spans)
+                let dim_focus = app.focus_mode && line != caret_line
+                editor_paint_line(app, b, line, text, spans.view_of(), y, lh, cw, sx - lpad, font, dim_focus, mut v)
+                // Rainbow bracket color overlay (string/comment-aware; only flag unmatched red when started at line 0).
+                if app.settings.bracket_pair_colorization {
+                    let (bhits, next_d) = brackets_for_line(text, spans.view_of(), bracket_depth, first_doc == 0)
+                    bracket_depth = next_d
+                    for bh in bhits {
+                        if bh.col_byte < lb.len() {
+                            let col = editor_display_col(lb, bh.col_byte, tab)
+                            let bx = lpad + col.to_f32() * cw - sx
+                            if bx >= 0.0 && bx <= code_w {
+                                let ch_s = text[bh.col_byte..bh.col_byte + 1].clone()
+                                let col_c = if bh.unmatched { rainbow_bracket_unmatched(t) } else { rainbow_bracket_color(t, bh.depth) }
+                                let _ = v.paint_text(ch_s, ui.PaintText { at: ui.Rect.new(bx, y, cw * 2.0, lh), color: col_c, font })
+                            }
+                        }
+                    }
+                }
+                // Render whitespace markers (`editor.renderWhitespace`).
+                if app.settings.render_whitespace != SettingsWhitespace.Off {
+                    editor_paint_whitespace(app.settings.render_whitespace, lb, e.sels.view_of(), d.line_start(line), tab, lpad, cw, sx, y, lh, font, t.text_dim.with_alpha(0.45), mut v)
+                }
+                // Soft-wrap continuation badge when line exceeds viewport width in word-wrap mode.
+                if wrap_cols > 0 {
+                    let segs = wrap_line_segments(text, line, wrap_cols, tab)
+                    if segs.len() > 1 {
+                        let wx = code_w - minimap_w - 26.0
+                        let _ = v.paint_text("↩", ui.PaintText { at: ui.Rect.new(wx, y, 16.0, lh), color: t.text_dim, font })
+                    }
+                }
+                if fold_opt is .Some(fs) {
+                    if fold_is_collapsed(fs, line) {
+                        let end_col = editor_display_col(lb, lb.len(), tab)
+                        let px = lpad + (end_col + 1).to_f32() * cw - sx
+                        let _ = v.paint_text("⋯", ui.PaintText { at: ui.Rect.new(px + 2.0, y, cw * 3.0, lh), color: t.text_muted, font })
+                    }
+                }
+            }
+            // Above the text: carets, IME composition, sticky scroll headers, minimap, squiggles and scrollbar.
+            v.stack("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if focused {
+                    let block_caret = app.vim.enabled && app.vim.mode != VimMode.Insert
+                    for s in e.sels {
+                        let l = d.line_of(s.head)
+                        if editor_vis_row_of(vis_lines.view_of(), l) is .Some(ri) {
+                            let col = editor_col_of(d, s.head, tab)
+                            let y = y0 + ri.to_f32() * lh
+                            let w_c = if block_caret { cw } else { 2.0 }
+                            let c_fill = if block_caret { t.cursor.with_alpha(0.45) } else { t.cursor }
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lpad + col.to_f32() * cw - sx - 0.5, y + 1.0, w_c, lh - 2.0), fill: c_fill, radius: 1.0 })
+                        }
+                    }
+                    if !e.preedit.is_empty() {
+                        if editor_vis_row_of(vis_lines.view_of(), caret_line) is .Some(ri) {
+                            let col = editor_col_of(d, caret, tab)
+                            let y = y0 + ri.to_f32() * lh
+                            let w = (ui.tokens.str_width_with(e.preedit, .Unicode).to_f32() * cw).max(cw)
+                            let x = lpad + col.to_f32() * cw - sx
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, lh), fill: t.editor_background })
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + lh - 2.0, w, 1.5), fill: t.accent })
+                            let _ = v.paint_text(e.preedit, ui.PaintText { at: ui.Rect.new(x, y, w + cw * 4.0, lh), color: t.editor_foreground, font })
+                        }
+                    }
+                }
+                // Sticky Scroll: pin enclosing scopes at the top when scrolled down.
+                if app.settings.sticky_scroll && first_doc > 0 {
+                    let headers = sticky_headers_at(d, first_doc, 4)
+                    if headers.len() > 0 {
+                        let sh = headers.len().to_f32() * lh
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, code_w - minimap_w, sh), fill: t.editor_background.with_alpha(0.96) })
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, sh, code_w - minimap_w, 1.0), fill: t.border })
+                        for hi in 0..headers.len() {
+                            let sy = hi.to_f32() * lh
+                            let _ = v.paint_text(headers[hi].text, ui.PaintText { at: ui.Rect.new(lpad, sy, code_w - minimap_w - lpad, lh), color: t.text_muted, font })
+                        }
+                    }
+                }
+                // Minimap: scaled overview of code density with rounded viewport slider.
+                if show_minimap && line_count > 0 {
+                    let mx = code_w - minimap_w - 10.0
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mx, 0.0, minimap_w, code_h), fill: t.editor_background.with_alpha(0.92) })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mx, 0.0, 1.0, code_h), fill: t.border })
+                    let max_mm_rows = std.num.min((code_h / 2.5).to_u64(), 300)
+                    let mm_start = if line_count > max_mm_rows && first_doc > max_mm_rows / 4 { std.num.min(first_doc - max_mm_rows / 4, line_count - max_mm_rows) } else { 0u64 }
+                    let mm_end = std.num.min(mm_start + max_mm_rows, line_count)
+                    // Viewport slider band.
+                    let sl_top = if first_doc >= mm_start { (first_doc - mm_start).to_f32() * 2.5 } else { 0.0 }
+                    let sl_h = (e.rows.to_f32() * 2.5).max(16.0).min(code_h - sl_top)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mx + 2.0, sl_top, minimap_w - 4.0, sl_h), fill: t.scrollbar_thumb.with_alpha(0.35), radius: 3.0 })
+                    for ml in mm_start..mm_end {
+                        let mb = editor_line_bytes(d, ml)
+                        let ind_b = editor_indent_bytes(mb.view_of())
+                        let content_len = if mb.len() > ind_b { mb.len() - ind_b } else { 0u64 }
+                        if content_len > 0 {
+                            let bx = mx + 4.0 + (ind_b.to_f32() * 0.65).min(minimap_w - 14.0)
+                            let bw = (content_len.to_f32() * 0.65).min(minimap_w - (bx - mx) - 4.0).max(2.0)
+                            let by = (ml - mm_start).to_f32() * 2.5 + 0.5
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(bx, by, bw, 1.5), fill: t.text_dim.with_alpha(0.42) })
+                        }
+                    }
+                }
+                // Overlay scrollbar with ruler ticks for diagnostics, find matches and the caret.
+                if line_count > e.rows {
+                    let track_h = code_h
+                    let max_first = (line_count - e.rows).to_f32()
+                    let frac = std.num.clamp(first.to_f32() / max_first, 0.0, 1.0)
+                    let size = (e.rows.to_f32() / line_count.to_f32() * track_h).max(28.0)
+                    let lc_f = line_count.to_f32()
+                    let nd = std.num.min(b.diags.len(), 400)
+                    for k in 0..nd {
+                        let dg = b.diags[k]
+                        if dg.severity > 2 { continue }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, editor_tick(dg.range.start.line, lc_f, track_h), 3.0, 3.0), fill: editor_severity_color(t, dg.severity), pin_x: .End })
+                    }
+                    if fm_ok {
+                        let step = std.num.max(fm.len() / 400, 1)
+                        let k: u64 = 0
+                        while k < fm.len() {
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(5.0, editor_tick(d.line_of(fm[k].0), lc_f, track_h), 4.0, 2.0), fill: t.find_match_current, pin_x: .End })
+                            k += step
+                        }
+                    }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, frac * (track_h - size), 7.0, size), fill: t.scrollbar_thumb, radius: 3.5, pin_x: .End })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, editor_tick(caret_line, lc_f, track_h), 9.0, 1.5), fill: t.text_muted.with_alpha(0.7), pin_x: .End })
+                }
+                editor_draw_squiggles(app, b, vis_lines.view_of(), first_doc, last, y0, lh, cw, sx - lpad, code_w, code_h, mut v)
+            }
+        }
+        let dragging = e.dragging
+        let vim_on = app.vim.enabled
+        v.on_input { move ev =>
+            let adj = ui.InputEvent { y: ev.y + hit_dy, ..ev }
+            match adj.kind {
+                .Key { key, .. } => if editor_owns_key_mode(key, adj.mods, vim_on) { .Send(Msg.EditorInput { pane: pi, ev: move adj }) } else { .Pass }
+                .Move => if dragging { .Send(Msg.EditorInput { pane: pi, ev: move adj }) } else { .Pass }
+                .Leave | .Mods | .KeyUp { .. } => .Pass
+                _ => .Send(Msg.EditorInput { pane: pi, ev: move adj })
+            }
+        }
+    }
+}
+
+/// Space between the line numbers and the code.
+priv const EDITOR_GUTTER_PAD_R: f32 = 14.0
+/// Space before the first code column.
+pub const EDITOR_TEXT_PAD: f32 = 6.0
+
+/// The color of a diagnostic severity (1 error, 2 warning, else info).
+pub fn editor_severity_color(t: Theme, severity: u64) -> ui.Color {
+    if severity <= 1 { t.error } else if severity == 2 { t.warning } else { t.info }
+}
+
+/// Index of the first diagnostic starting at or after `line` (diagnostics are sorted by line).
+priv fn editor_first_diag(ds: [LspDiagnostic], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ds[mid].range.end.line < line && ds[mid].range.start.line < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Index of the first selection ending at or after `off` (selections are sorted and disjoint).
+priv fn editor_first_sel(sels: [DocSel], off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = sels.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sels[mid].to() < off { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Wavy underlines under errors and warnings on the visible lines (one canvas, capped strokes).
+priv fn editor_draw_squiggles(app: App, b: Buffer, vis_lines: [u64], first: u64, last: u64, y0: f32, lh: f32, cw: f32, sx: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let d = b.doc
+    let tab = app.settings.tab_size
+    let start = editor_first_diag(b.diags.view_of(), first)
+    if start >= b.diags.len() || b.diags[start].range.start.line >= last { return }
+    v.canvas_static("squiggles", ui.Size { w, h }) { mut c =>
+        let budget: u64 = 240
+        let k = start
+        while k < b.diags.len() && budget > 0 {
+            let dg = b.diags[k]
+            k += 1
+            if dg.range.start.line >= last { break }
+            let col = editor_severity_color(t, dg.severity)
+            let st = ui.canvas.StrokeStyle { width: 1.1, ink: col, caps: ui.CAP_ROUND }
+            let l0 = std.num.max(dg.range.start.line, first)
+            let l1 = std.num.min(dg.range.end.line, last - 1)
+            for line in l0..l1 + 1 {
+                if budget == 0 { break }
+                let lb = editor_line_bytes(d, line)
+                let len = lb.len()
+                let a = if dg.range.start.line == line { std.num.min(dg.range.start.col, len) } else { 0u64 }
+                let z0 = if dg.range.end.line == line { std.num.min(dg.range.end.col, len) } else { len }
+                let z = if z0 <= a { a + 1 } else { z0 }
+                let ca = editor_display_col(lb.view_of(), a, tab).to_f32()
+                let cz = std.num.max(editor_display_col(lb.view_of(), std.num.min(z, len), tab).to_f32(), ca + 1.0)
+                let .Some(ri) = editor_vis_row_of(vis_lines, line) else { continue }
+                let x0 = ca * cw - sx
+                let x1 = cz * cw - sx
+                let y = y0 + ri.to_f32() * lh + lh - 2.5
+                let x = x0
+                let up = true
+                while x < x1 && budget > 0 {
+                    let nx = std.num.min(x + 3.0, x1)
+                    let mid = (x + nx) / 2.0
+                    c.quad_bezier(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(mid, if up { y - 2.4 } else { y + 2.4 }), ui.canvas.Pt.new(nx, y), st)
+                    up = !up
+                    x = nx
+                    budget -= 1
+                }
+            }
+        }
+    }
+}
+
+/// The y of line `l` on a scrollbar track `track_h` tall for `lc` lines.
+priv fn editor_tick(l: u64, lc: f32, track_h: f32) -> f32 { (l.to_f32() / lc * (track_h - 4.0)).floor() + 1.0 }
+
+/// Bytes of leading whitespace in `line`.
+priv fn editor_indent_bytes(line: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i == line.len() { 0 } else { i }
+}
+
+/// Index of the first match ending at or after `off` (matches are sorted).
+priv fn editor_first_match(m: [(u64, u64)], off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = m.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m[mid].1 < off { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A run of same-styled text waiting to be painted (adjacent spans merge into one shaped run).
+priv struct EditorRun {
+    priv text: str = ""
+    priv x: f32 = 0.0
+    priv cols: u64 = 0
+    priv color: ui.Color = ui.Color.clear()
+    priv face: u8 = 0
+}
+
+priv fn editor_flush_run(mut r: EditorRun, y: f32, lh: f32, cw: f32, font: ui.Font, mut v: ui.View<Msg>) {
+    if r.text.is_empty() { return }
+    let f = ui.Font { face: r.face, ..font }
+    let _ = v.paint_text(r.text, ui.PaintText { at: ui.Rect.new(r.x, y, r.cols.to_f32() * cw + cw * 2.0, lh), color: r.color, font: f })
+    r.text.clear()
+    r.cols = 0
+}
+
+/// Index of the first inlay hint on or after `line` (hints are sorted by line).
+priv fn editor_first_hint(hs: [LspInlayHint], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = hs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hs[mid].pos.line < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Paints one highlighted line: tabs expanded, adjacent same-styled spans merged into one run,
+/// bold and italic tones in their faces, inlay hints spliced at their columns, and the first
+/// diagnostic message after the line end.
+priv fn editor_paint_line(app: App, b: Buffer, line: u64, text: str, spans: [syntax.Span], y: f32, lh: f32, cw: f32, sx: f32, font: ui.Font, dim_focus: bool, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let tab = app.settings.tab_size
+    let lb: [u8] = text
+    let col: u64 = 0
+    let hint_cols: f32 = 0.0
+    // Inlay hints for this line, by byte column.
+    let hints: Vec<(u64, str)> = []
+    if app.inlay_hints {
+        let k = editor_first_hint(b.inlay.view_of(), line)
+        while k < b.inlay.len() && b.inlay[k].pos.line == line {
+            let h = b.inlay[k]
+            let label = if h.padding_left { " ${h.label}" } else { h.label.clone() }
+            hints.push((h.pos.col, if h.padding_right { "${label} " } else { label }))
+            k += 1
+        }
+    }
+    let hint_font = ui.Font { size_pt: font.size_pt - 1.0, ..font }
+    let hi: u64 = 0
+    let max_x = app.win_w + sx + 200.0
+    let run = EditorRun {}
+    for sp in spans {
+        if sp.start >= lb.len() { break }
+        let end = if sp.end > lb.len() { lb.len() } else { sp.end }
+        let tone = t.tone(sp.tone)
+        let color_effective = if dim_focus { tone.color.with_alpha(0.35) } else { tone.color }
+        let face = if tone.bold { FACE_CODE_BOLD } else if tone.italic { FACE_CODE_ITALIC } else { FACE_CODE }
+        let seg_start = sp.start
+        while seg_start < end {
+            // Emit hints sitting at or before this point.
+            while hi < hints.len() && hints[hi].0 <= seg_start {
+                editor_flush_run(mut run, y, lh, cw, font, mut v)
+                let x = col.to_f32() * cw + hint_cols * cw - sx
+                let w = ui.tokens.str_width_with(hints[hi].1, .Unicode).to_f32()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.0, y + 2.0, w * cw - 2.0, lh - 4.0), fill: t.hover, radius: 4.0 })
+                let _ = v.paint_text(hints[hi].1, ui.PaintText { at: ui.Rect.new(x, y, w * cw + cw, lh), color: t.text_dim, font: hint_font })
+                hint_cols += w
+                hi += 1
+            }
+            let seg_end = if hi < hints.len() && hints[hi].0 > seg_start && hints[hi].0 < end { hints[hi].0 } else { end }
+            let (disp, w) = editor_expand_tabs(lb[seg_start..seg_end], col, tab)
+            let x = col.to_f32() * cw + hint_cols * cw - sx
+            if sp.tone == syntax.Tone.Space {
+                // Whitespace joins the current run (it has no color of its own).
+                if !run.text.is_empty() {
+                    run.text.push(disp)
+                    run.cols += w
+                }
+            } else if x + w.to_f32() * cw >= 0.0 && x <= max_x {
+                if !run.text.is_empty() && (run.color != color_effective || run.face != face) { editor_flush_run(mut run, y, lh, cw, font, mut v) }
+                if run.text.is_empty() {
+                    run.x = x
+                    run.color = color_effective
+                    run.face = face
+                }
+                run.text.push(disp)
+                run.cols += w
+            } else {
+                editor_flush_run(mut run, y, lh, cw, font, mut v)
+            }
+            col += w
+            seg_start = seg_end
+        }
+        if col.to_f32() * cw - sx > max_x { break }
+    }
+    editor_flush_run(mut run, y, lh, cw, font, mut v)
+    while hi < hints.len() {
+        let x = col.to_f32() * cw + hint_cols * cw - sx
+        let w = ui.tokens.str_width_with(hints[hi].1, .Unicode).to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.0, y + 2.0, w * cw - 2.0, lh - 4.0), fill: t.hover, radius: 4.0 })
+        let _ = v.paint_text(hints[hi].1, ui.PaintText { at: ui.Rect.new(x, y, w * cw + cw, lh), color: t.text_dim, font: hint_font })
+        hint_cols += w
+        hi += 1
+    }
+    // First diagnostic message after the line end (inline, dimmed).
+    let dk = editor_first_diag(b.diags.view_of(), line)
+    while dk < b.diags.len() && b.diags[dk].range.start.line <= line {
+        let dg = b.diags[dk]
+        dk += 1
+        if dg.range.start.line != line { continue }
+        let x = (col.to_f32() + hint_cols + 3.0) * cw - sx
+        let c = editor_severity_color(t, dg.severity)
+        let nl = dg.message.find("\n") catch { NotFound { .. } => dg.message.len() }
+        let first_line = dg.message[0..nl].clone()
+        let mf = ui.Font { size_pt: font.size_pt - 1.0, face: FACE_UI_ITALIC, explicit_face: true }
+        let _ = v.paint_text(first_line, ui.PaintText { at: ui.Rect.new(x, y, 2000.0, lh), color: c.with_alpha(0.8), font: mf })
+        break
+    }
+}
+
+/// Display text of `seg` starting at display column `col` with tabs expanded, and its width.
+priv fn editor_expand_tabs(seg: [u8], col: u64, tab: u64) -> (str, u64) {
+    let has_tab = std.bytes.find_byte(seg, 0, seg.len(), '\t') < seg.len()
+    if !has_tab {
+        let s = std.text.from_utf8_lossy(seg)
+        return (s, editor_display_col(seg, seg.len(), tab))
+    }
+    let out = ""
+    let c = col
+    let t = if tab == 0 { 4u64 } else { tab }
+    let run_start: u64 = 0
+    for i in 0..seg.len() {
+        if seg[i] == '\t' {
+            out.push(std.text.from_utf8_lossy(seg[run_start..i]))
+            c += editor_display_col(seg[run_start..i], i - run_start, t)
+            let n = (c / t + 1) * t - c
+            out.push(std.text.repeat(" ", n))
+            c += n
+            run_start = i + 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(seg[run_start..]))
+    c += editor_display_col(seg[run_start..], seg.len() - run_start, t)
+    (out, c - col)
+}
+
+/// Column after `seg` when it starts at display column `col`.
+priv fn editor_display_col_from(seg: [u8], col: u64, tab: u64) -> u64 {
+    let (_, w) = editor_expand_tabs(seg, col, tab)
+    col + w
+}
+
+priv fn editor_paint_blame(app: App, b: Buffer, line: u64, y: f32, lh: f32, cw: f32, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let .Some(bl) = b.blame else { return }
+    if line >= bl.lines.len() { return }
+    let l = bl.lines[line]
+    let first_of_run = line == 0 || bl.lines[line - 1].commit != l.commit
+    if !first_of_run { return }
+    let .Some(c) = bl.commit_of(l.commit) else { return }
+    let who = if c.uncommitted { "You (uncommitted)" } else { c.author.clone() }
+    let short = if c.hash.len() >= 7 { c.hash[0..7].clone() } else { c.hash.clone() }
+    let label = "${short} ${who} ${c.summary}"
+    let fit = if label.len() > EDITOR_BLAME_COLS - 1 { label[0..label.floor_char_boundary(EDITOR_BLAME_COLS - 1)].clone() } else { label }
+    let font = ui.Font { size_pt: app.font_size() - 1.5, face: FACE_UI, explicit_face: true }
+    let _ = v.paint_text(fit, ui.PaintText { at: ui.Rect.new(16.0, y, EDITOR_BLAME_COLS.to_f32() * cw - 12.0, lh), color: t.text_dim, font })
+}
+
+// ---- input --------------------------------------------------------------------------------------
+
+/// Document offset under local point `(x, y)` of editor view `e` (code area coordinates).
+pub fn editor_hit(app: App, e: EditorView, d: Doc, x: f32, y: f32, cw: f32) -> u64 {
+    let lh = app.line_height()
+    let row = (y / lh).floor()
+    let line_i = e.top_line.to_i64() + row.to_i64()
+    let disp = if line_i < 0 { 0u64 } else { line_i.to_u64() }
+    let line = if app.folds.get_view(e.buf) is .Some(fs) {
+        if fs.collapsed.len() > 0 { fold_display_to_doc(fs, d.line_count(), disp) } else { disp }
+    } else {
+        disp
+    }
+    let l = if line >= d.line_count() { d.line_count() - 1 } else { line }
+    let colf = (x - EDITOR_TEXT_PAD + e.scroll_x) / cw + 0.5
+    let col = if colf < 0.0 { 0u64 } else { colf.to_u64() }
+    editor_offset_at(d, l, col, app.settings.tab_size)
+}
+
+/// Binary searches sorted `vis_lines` for `doc_line`, returning its painted row index.
+priv fn editor_vis_row_of(vis_lines: [u64], doc_line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = vis_lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if vis_lines[mid] < doc_line { lo = mid + 1 } else if vis_lines[mid] > doc_line { hi = mid } else { return .Some(mid) }
+    }
+    .None
+}
+
+/// Paints whole-word occurrences of `word` on one visible line using `Theme.occurrence`.
+priv fn editor_paint_occurrences(lb: [u8], word: str, tab: u64, lpad: f32, cw: f32, sx: f32, y: f32, lh: f32, fill: ui.Color, mut v: ui.View<Msg>) {
+    let wb: [u8] = word
+    let wlen = wb.len()
+    if wlen == 0 || lb.len() < wlen { return }
+    let i: u64 = 0
+    while i + wlen <= lb.len() {
+        let eq = for k in 0..wlen {
+            if lb[i + k] != wb[k] { break false }
+        } else {
+            true
+        }
+        if eq {
+            let left_ok = i == 0 || !editor_is_ident_byte(lb[i - 1])
+            let right_ok = i + wlen == lb.len() || !editor_is_ident_byte(lb[i + wlen])
+            if left_ok && right_ok {
+                let ca = editor_display_col(lb, i, tab)
+                let cz = editor_display_col(lb, i + wlen, tab)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lpad + ca.to_f32() * cw - sx, y + 1.0, (cz - ca).to_f32() * cw, lh - 2.0), fill, radius: 3.0 })
+                i += wlen
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn editor_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Paints whitespace dots (`·`) and tab arrows (`→`) according to `mode`.
+priv fn editor_paint_whitespace(mode: SettingsWhitespace, lb: [u8], sels: [DocSel], line_start: u64, tab: u64, lpad: f32, cw: f32, sx: f32, y: f32, lh: f32, font: ui.Font, color: ui.Color, mut v: ui.View<Msg>) {
+    if mode == SettingsWhitespace.Off || lb.len() == 0 { return }
+    let trail_start = lb.len()
+    while trail_start > 0 && (lb[trail_start - 1] == ' ' || lb[trail_start - 1] == '\t') { trail_start -= 1 }
+    let col: u64 = 0
+    let t = if tab == 0 { 4u64 } else { tab }
+    for i in 0..lb.len() {
+        let b = lb[i]
+        let step: u64 = if b == '\t' { (col / t + 1) * t - col } else { 1 }
+        if b == ' ' || b == '\t' {
+            let show = match mode {
+                .All => true
+                .Trailing => i >= trail_start
+                .Boundary => !(i > 0 && i + 1 < lb.len() && lb[i - 1] != ' ' && lb[i - 1] != '\t' && lb[i + 1] != ' ' && lb[i + 1] != '\t')
+                .Selection => {
+                    let off = line_start + i
+                    sels.any { s => !s.is_empty() && off >= s.from() && off < s.to() }
+                }
+                .Off => false
+            }
+            if show {
+                let x = lpad + col.to_f32() * cw - sx
+                let glyph = if b == '\t' { "→" } else { "·" }
+                let _ = v.paint_text(glyph, ui.PaintText { at: ui.Rect.new(x, y, cw * 2.0, lh), color, font })
+            }
+        }
+        col += step
+    }
+}
+
+/// Draws a streaming read-only 16-byte/row Hex + ASCII viewer for buffer `buf_id` (reads only the visible window).
+pub fn draw_hex_view(app: App, buf_id: u64, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let .Some(bi) = app.buf_ix(buf_id) else { return }
+    let b = app.bufs[bi]
+    let total_len = b.doc.len()
+    let total_rows = hex_row_count(total_len)
+    let shown = std.num.min(total_rows, 500)
+    let win_len = std.num.min(total_len, shown * 16)
+    let win = b.doc.bytes_range(0, win_len)
+    let font = ui.Font { size_pt: app.font_size(), face: FACE_CODE, explicit_face: true }
+    let lh = app.line_height()
+    v.col("hex_${buf_id}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 6.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 12.0, align: .Center }) { mut v =>
+            chrome_label(mut v, "title", "Hex View: ${b.name} (${total_len} bytes)", t.editor_foreground, app.ui_font_size(), FACE_UI_MEDIUM)
+            v.space()
+            chrome_caption(mut v, "rows", "${total_rows} rows (16 B/row)", t.text_dim)
+        }
+        v.scroll("hex_rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let st_off = v.style(ui.Style { color: .Some(t.text_dim), font })
+            let st_hex = v.style(ui.Style { color: .Some(t.editor_foreground), font })
+            let st_asc = v.style(ui.Style { color: .Some(t.accent), font })
+            for r in 0..shown {
+                let hr = hex_format_slice(win.view_of(), 0, r)
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: lh }, gap: 16.0, align: .Center }) { mut v =>
+                    v.text("off", hr.offset_hex, st_off)
+                    v.text("hl", hr.hex_left, st_hex)
+                    v.text("hr", hr.hex_right, st_hex)
+                    v.text("asc", hr.ascii, st_asc)
+                }
+            }
+        }
+    }
+}
+
+/// Draws a filterable, sortable CSV/TSV table preview tab.
+pub fn draw_table_view(app: App, pi: u64, ti: u64, path: str, tbl: TablePreview, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let vis = table_preview_visible_rows(tbl)
+    let shown = std.num.min(vis.len(), 500)
+    let hdr_bg = v.style(ui.Style { bg: .Some(t.group_bg), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let row_st = chrome_rows(mut v, t, 8.0)
+    v.col("tbl_${pi}_${ti}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 10.0, align: .Center }) { mut v =>
+            chrome_label(mut v, "name", chrome_base_name(path), t.editor_foreground, app.ui_font_size(), FACE_UI_MEDIUM)
+            chrome_caption(mut v, "cnt", "${vis.len()} / ${tbl.rows.len()} rows", t.text_dim)
+            v.space()
+            chrome_field_sized(mut v, "flt", "Filter rows...", tbl.filter, t, .Fixed { pt: 220.0 }, 26.0, app.ui_small_size(), { move q => Msg.TableFilter { pane: pi, tab: ti, query: q } })
+        }
+        v.row("cols", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 12.0, align: .Center, style: hdr_bg }) { mut v =>
+            for ci in 0..tbl.headers.len() {
+                let w = if ci < tbl.col_widths.len() { std.num.clamp(tbl.col_widths[ci].to_f32() * 8.0 + 16.0, 72.0, 260.0) } else { 120.0 }
+                let arrow = if tbl.sort_col == .Some(ci) { if tbl.sort_desc { " ↓" } else { " ↑" } } else { "" }
+                v.row_ix(ci, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center }) { mut v =>
+                    v.on_click(Msg.TableSort { pane: pi, tab: ti, col: ci })
+                    chrome_label(mut v, "h", "${tbl.headers[ci]}${arrow}", t.editor_foreground, app.ui_small_size(), FACE_UI_SEMIBOLD)
+                }
+            }
+        }
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let cell_st = chrome_text_style(mut v, t.editor_foreground, app.ui_small_size(), FACE_CODE)
+            for k in 0..shown {
+                let rix = vis[k]
+                let row = tbl.rows[rix]
+                v.row_ix(rix, ui.Box { w: .Fill, h: .Fixed { pt: CHROME_ROW_H }, gap: 12.0, align: .Center, style: row_st.plain }) { mut v =>
+                    for ci in 0..tbl.headers.len() {
+                        let w = if ci < tbl.col_widths.len() { std.num.clamp(tbl.col_widths[ci].to_f32() * 8.0 + 16.0, 72.0, 260.0) } else { 120.0 }
+                        let val = if ci < row.len() { row[ci] } else { "" }
+                        v.row_ix(ci, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center }) { mut v =>
+                            v.text("c", val, cell_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

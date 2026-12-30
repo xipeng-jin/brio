@@ -1,0 +1,155 @@
+namespace brio
+
+test "transform_case converts upper lower title and toggle" {
+    assert transform_case("hello world", .Upper) == "HELLO WORLD"
+    assert transform_case("HELLO WORLD", .Lower) == "hello world"
+    assert transform_case("café", .Upper) == "CAFÉ"
+    assert transform_case("CAFÉ", .Lower) == "café"
+    assert transform_case("hello world_foo-bar", .Title) == "Hello World_Foo-Bar"
+    assert transform_case("FOO BAR", .Title) == "Foo Bar"
+    assert transform_case("HeLLo 123!", .Toggle) == "hEllO 123!"
+    assert transform_case("", .Upper) == ""
+}
+
+test "transform_case converts camel snake and kebab across acronyms and lines" {
+    assert transform_case("hello_world", .Camel) == "helloWorld"
+    assert transform_case("hello-world foo", .Camel) == "helloWorldFoo"
+    assert transform_case("HTTPServer", .Camel) == "httpServer"
+    assert transform_case("helloWorld", .Snake) == "hello_world"
+    assert transform_case("HTTPServer", .Snake) == "http_server"
+    assert transform_case("v2ApiClient", .Snake) == "v2_api_client"
+    assert transform_case("hello_world_now", .Kebab) == "hello-world-now"
+    assert transform_case("HTTPServer", .Kebab) == "http-server"
+    assert transform_case("foo_bar\nbaz_qux\n", .Camel) == "fooBar\nbazQux\n"
+    assert transform_case("fooBar\r\nbazQux", .Snake) == "foo_bar\r\nbaz_qux"
+}
+
+test "transform_sort_lines handles asc desc and eol" {
+    assert transform_sort_lines("banana\napple\ncherry", false) == "apple\nbanana\ncherry"
+    assert transform_sort_lines("banana\napple\ncherry\n", true) == "cherry\nbanana\napple\n"
+    assert transform_sort_lines("b\r\na\r\nc\r\n", false) == "a\r\nb\r\nc\r\n"
+    assert transform_sort_lines("", false) == ""
+}
+
+test "transform_dedupe_lines preserves first occurrence order" {
+    assert transform_dedupe_lines("b\na\nb\nc\na\n") == "b\na\nc\n"
+    assert transform_dedupe_lines("one\none\none") == "one"
+    assert transform_dedupe_lines("") == ""
+}
+
+test "transform_remove_blank_lines strips empty and whitespace-only lines" {
+    assert transform_remove_blank_lines("a\n\n   \n\t\nb\n") == "a\nb\n"
+    assert transform_remove_blank_lines("  \n\t\n") == ""
+    assert transform_remove_blank_lines("x\n\ny") == "x\ny"
+}
+
+test "transform_trim_trailing_ws preserves leading indent" {
+    assert transform_trim_trailing_ws("  hello  \n\tworld\t \n   \n") == "  hello\n\tworld\n\n"
+    assert transform_trim_trailing_ws("clean") == "clean"
+    assert transform_trim_trailing_ws("") == ""
+}
+
+test "transform_json_pretty and transform_json_minify round-trip and reject bad json" {
+    let raw = r#"{"a":1,"b":[true, "hi \"there\"  café 🚀"],"c":{"k":null}}"#
+    let pretty = transform_json_pretty(raw) catch { std.json.Bad { .. } => { assert false; "" } }
+    assert pretty.contains("\n  \"a\": 1")
+    let mini = transform_json_minify(pretty) catch { std.json.Bad { .. } => { assert false; "" } }
+    assert mini == r#"{"a":1,"b":[true,"hi \"there\"  café 🚀"],"c":{"k":null}}"#
+    let bad_pretty = try transform_json_pretty("{bad")
+    assert bad_pretty.is_err()
+    let bad_mini = try transform_json_minify("[1, 2,]")
+    assert bad_mini.is_err()
+}
+
+test "transform_escape_unicode and transform_unescape_unicode handle bmp and surrogate pairs" {
+    let orig = "ASCII + café + 日本語 + 🚀!"
+    let esc = transform_escape_unicode(orig)
+    assert esc == r"ASCII + caf\u00E9 + \u65E5\u672C\u8A9E + \uD83D\uDE80!"
+    assert transform_unescape_unicode(esc) == orig
+    // Lowercase hex also unescapes.
+    assert transform_unescape_unicode(r"caf\u00e9 \ud83d\ude80") == "café 🚀"
+    // Malformed escapes and unpaired surrogates remain literal.
+    assert transform_unescape_unicode(r"\u123g \uD800 \uDC00 \u12") == r"\u123g \uD800 \uDC00 \u12"
+}
+
+test "snippet_expand handles stops placeholders choices vars escapes and indent" {
+    let tpl = "fn $${1:name}($$2) -> $${3|u64,str,bool|} {\n    // file: $$TM_FILENAME clip: $$CLIPBOARD\n    \\$$literal \\}\n    $$0\n}"
+    let exp = snippet_expand(tpl, SnippetContext { indent: "    ", file_name: "demo.blood", clipboard: "val" })
+    assert exp.text == "fn name() -> u64 {\n        // file: demo.blood clip: val\n        $$literal }\n        \n    }"
+    // Stops ordered 1, 2, 3, 0.
+    assert exp.stops.len() == 4
+    assert exp.stops[0].index == 1
+    assert exp.text[exp.stops[0].start..exp.stops[0].end] == "name"
+    assert exp.stops[1].index == 2
+    assert exp.stops[1].start == exp.stops[1].end
+    assert exp.stops[2].index == 3
+    assert exp.text[exp.stops[2].start..exp.stops[2].end] == "u64"
+    assert exp.stops[3].index == 0
+    assert exp.stops[3].start == exp.stops[3].end
+}
+
+test "snippet_expand supports braced variable fallbacks" {
+    let a = snippet_expand(r"${CLIPBOARD:empty} ${TM_FILENAME:untitled}", SnippetContext { file_name: "a.blood" })
+    assert a.text == "empty a.blood"
+    let b = snippet_expand(r"${CLIPBOARD:empty}", SnippetContext { clipboard: "copied" })
+    assert b.text == "copied"
+}
+
+test "SnippetSession navigates forward and backward with base_offset" {
+    let exp = snippet_expand(r"${1:a} + ${2:bc} = $0", SnippetContext {})
+    let sess = SnippetSession.new(100, move exp.stops)
+    assert sess.current_stop() == .Some(SnippetStop { index: 1, start: 100, end: 101 })
+    assert sess.prev_stop() is .None
+    assert sess.next_stop() == .Some(SnippetStop { index: 2, start: 104, end: 106 })
+    assert sess.next_stop() == .Some(SnippetStop { index: 0, start: 109, end: 109 })
+    assert sess.next_stop() is .None
+    assert sess.current_stop() is .None
+    assert sess.prev_stop() == .Some(SnippetStop { index: 0, start: 109, end: 109 })
+    assert sess.prev_stop() == .Some(SnippetStop { index: 2, start: 104, end: 106 })
+    assert sess.prev_stop() == .Some(SnippetStop { index: 1, start: 100, end: 101 })
+    assert sess.prev_stop() is .None
+}
+
+test "BookmarkStore toggles queries navigates cyclically and clears" {
+    let store = BookmarkStore { items: [] }
+    assert store.next_in("a.blood", 0) is .None
+    assert store.prev_in("a.blood", 0) is .None
+    assert store.toggle("a.blood", 20, "second")
+    assert store.toggle("a.blood", 5, "first")
+    assert store.toggle("a.blood", 40, "third")
+    assert store.toggle("b.blood", 10, "other")
+    assert store.has("a.blood", 20)
+    assert !store.has("a.blood", 21)
+    assert store.lines_in("a.blood") == [5, 20, 40]
+    assert store.next_in("a.blood", 0) == .Some(5)
+    assert store.next_in("a.blood", 5) == .Some(20)
+    assert store.next_in("a.blood", 20) == .Some(40)
+    assert store.next_in("a.blood", 40) == .Some(5)
+    assert store.prev_in("a.blood", 40) == .Some(20)
+    assert store.prev_in("a.blood", 20) == .Some(5)
+    assert store.prev_in("a.blood", 5) == .Some(40)
+    assert !store.toggle("a.blood", 20, "")
+    assert !store.has("a.blood", 20)
+    assert store.lines_in("a.blood") == [5, 40]
+    store.clear_all()
+    assert store.items.is_empty()
+}
+
+test "hot_exit_encode and hot_exit_decode round-trip and reject corrupt payloads" {
+    let entry = HotExitEntry {
+        path: "/tmp/my \"file\".blood",
+        title: "my \"file\".blood",
+        line: 42,
+        col: 7,
+        eol: "crlf",
+        content: "line 1\r\nline 2 café 🚀\r\n",
+    }
+    let raw = hot_exit_encode(entry)
+    assert raw.starts_with("brio-backup 1 {")
+    assert hot_exit_decode(raw) == .Some(entry)
+    let empty_content = HotExitEntry { path: "", title: "Untitled", line: 0, col: 0, eol: "lf", content: "" }
+    assert hot_exit_decode(hot_exit_encode(empty_content)) == .Some(empty_content)
+    assert hot_exit_decode("wrong-header 1 {}\nhi") is .None
+    assert hot_exit_decode("brio-backup 1 {}") is .None
+    assert hot_exit_decode("brio-backup 1 {bad json}\nhi") is .None
+}

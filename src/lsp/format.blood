@@ -1,0 +1,267 @@
+namespace brio
+
+/// How to run an external whole-file formatter. `args` may contain `${file}` (the absolute path
+/// of the file being formatted) and `${dir}` (its directory). With `stdin` (the default) the text
+/// goes to the tool's stdin and the formatted text is read from its stdout; otherwise the text is
+/// written to a temporary sibling file (so the tool still finds project config), `${file}` names
+/// that sibling, the tool rewrites it in place, and the result is read back. The program runs
+/// directly with `args` as its argv (never through a shell), so paths need no quoting.
+@derive(Eq)
+pub struct FormatSpec {
+    pub program: str,
+    pub args: Vec<str>,
+    pub stdin: bool = true,
+}
+
+/// Why formatting failed.
+@derive(Copy, Eq, Show)
+pub enum FormatError.Kind {
+    /// The program could not be started (usually not installed).
+    Spawn,
+    /// The program ran and exited non-zero or by a signal (`message` holds its stderr), or
+    /// printed nothing for a non-blank buffer (a tool that rewrote the file instead of stdout).
+    Exit,
+    /// The program did not finish within `FORMAT_TIMEOUT_NS`.
+    Timeout,
+    /// Temp-file I/O failed, the output was not UTF-8 or too large, or the run was cancelled.
+    Io,
+}
+
+/// A failed `format_text` run: what went wrong, the program, and a human-readable message
+/// (the tool's trimmed stderr for `Kind.Exit`).
+@derive(Eq)
+pub struct FormatError {
+    pub kind: FormatError.Kind,
+    pub program: str,
+    pub message: str,
+}
+
+impl std.Show for FormatError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.program)
+        s.push(": ")
+        s.push(x.message)
+    }
+}
+
+/// Wall-clock budget for one formatter run.
+pub const FORMAT_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// `spec.args` with `${file}` replaced by `file_path` and `${dir}` by its parent directory.
+pub fn FormatSpec.expand_args(spec: FormatSpec, file_path: str) -> Vec<str> {
+    let dir: str = std.path.parent(file_path) ?? "."
+    let out: Vec<str> = []
+    for a in spec.args {
+        out.push(a.replace(r"${file}", file_path).replace(r"${dir}", dir))
+    }
+    out
+}
+
+/// A formatter run prepared for `BrioHost.start_jobs` (`job.kind` is `"format"`): keep it
+/// until the job with `job.id` finishes, then pass both to `format_finish`.
+pub struct FormatJob {
+    pub spec: FormatSpec
+    pub job: HostJobSpec
+    /// The temporary sibling of the `stdin: false` mode (removed by `format_finish`), else empty.
+    pub temp: str = ""
+    /// The input had non-whitespace text (so empty output means the tool misbehaved).
+    pub input_nonblank: bool = false
+}
+
+/// Prepares a run of `spec` on `text` (the contents of `file_path`) in working directory `cwd`
+/// (empty for the current one) as background job `id`. The `stdin: false` mode writes its
+/// temporary sibling now (see `format_temp_path`).
+pub fn format_prepare(spec: FormatSpec, text: str, file_path: str, cwd: str, id: u64) -> FormatJob needs { std.sys.Fs } fails { FormatError } {
+    // Room for a tool that reflows heavily, but bounded.
+    let cap: u64 = std.num.max(HOST_JOB_MAX_OUTPUT, text.len() * 4 + 1_048_576)
+    let nonblank: bool = !text.trim().is_empty()
+    if spec.stdin {
+        let job: HostJobSpec = HostJobSpec {
+            id, kind: "format", program: spec.program.clone(), args: spec.expand_args(file_path), cwd: cwd.clone(),
+            stdin: text.clone(), timeout_ns: FORMAT_TIMEOUT_NS, max_output: cap,
+        }
+        return FormatJob { spec: spec.clone(), job, input_nonblank: nonblank }
+    }
+    let tmp: str = format_free_temp_path(spec, file_path)?
+    std.sys.Fs.write_atomic(tmp, std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { kind, path } => fail FormatError { kind: .Io, program: spec.program.clone(), message: "$path: $kind" },
+    }
+    let job: HostJobSpec = HostJobSpec {
+        id, kind: "format", program: spec.program.clone(), args: spec.expand_args(tmp), cwd: cwd.clone(),
+        timeout_ns: FORMAT_TIMEOUT_NS, max_output: cap,
+    }
+    FormatJob { spec: spec.clone(), job, temp: tmp, input_nonblank: nonblank }
+}
+
+/// The formatted text from a finished run of `fj` (removing its temporary file). Fails unless the
+/// tool exited 0 with UTF-8 output, and when it printed nothing for a non-blank buffer.
+pub fn format_finish(fj: FormatJob, done: HostJobDone) -> str needs { std.sys.Fs } fails { FormatError } {
+    let res: Result<str, FormatError> = try {
+        .Ok(format_collect(fj, done)?)
+    } catch {
+        e => .Err(e),
+    }
+    if !fj.temp.is_empty() { std.sys.Fs.remove(fj.temp) ?? () }
+    match move res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn format_collect(fj: FormatJob, done: HostJobDone) -> str needs { std.sys.Fs } fails { FormatError } {
+    let program: str = fj.spec.program.clone()
+    match done.end {
+        .SpawnFailed => fail FormatError { kind: .Spawn, program, message: done.stderr.clone() },
+        .TimedOut => fail FormatError { kind: .Timeout, program, message: "timed out" },
+        .OutputLimit => fail FormatError { kind: .Io, program, message: "printed more than ${fj.job.max_output} bytes" },
+        .Cancelled => fail FormatError { kind: .Io, program, message: "cancelled" },
+        .Exited | .Signaled => {},
+    }
+    if !done.ok() {
+        let detail: str = done.stderr.trim()
+        let status: str = if done.end == HostJobEnd.Signaled { "was killed by signal ${done.code - 128}" } else { "exited with code ${done.code}" }
+        fail FormatError { kind: .Exit, program, message: if detail.is_empty() { status } else { detail } }
+    }
+    let out: str = if fj.temp.is_empty() {
+        done.stdout.to_str() catch {
+            std.Malformed { .. } => fail FormatError { kind: .Io, program, message: "output is not UTF-8" },
+        }
+    } else {
+        std.sys.Fs.read_text(fj.temp) catch {
+            std.sys.IoError { kind, path } => fail FormatError { kind: .Io, program, message: "$path: $kind" },
+            std.Malformed { .. } => fail FormatError { kind: .Io, program, message: "formatted file is not UTF-8" },
+        }
+    }
+    if out.trim().is_empty() && fj.input_nonblank {
+        fail FormatError { kind: .Exit, program, message: "produced no output (does it read stdin and write stdout?)" }
+    }
+    out
+}
+
+/// Runs `spec` on `text` (the contents of `file_path`) with working directory `cwd` (empty for the
+/// current one) and returns the formatted text, blocking until done. Bounded by
+/// `FORMAT_TIMEOUT_NS`; output beyond the cap of `format_prepare` fails. The UI should prefer
+/// `format_prepare` + `BrioHost.start_jobs` + `format_finish`, which never block.
+pub fn format_text(spec: FormatSpec, text: str, file_path: str, cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { FormatError } {
+    let fj: FormatJob = format_prepare(spec, text, file_path, cwd, 0)?
+    let done: HostJobDone = host_job_run_with(fj.job, .None)
+    format_finish(fj, done)?
+}
+
+/// The preferred name for the `stdin: false` mode's temporary copy: a hidden sibling of
+/// `file_path` that keeps the file name (and so the extension tools sniff).
+pub fn format_temp_path(file_path: str) -> str {
+    let dir: str = std.path.parent(file_path) ?? "."
+    let name: str = std.path.file_name(file_path) ?? "buffer"
+    std.path.join(dir, ".brio-fmt-$name")
+}
+
+/// `format_temp_path`, or a numbered variant when that name is taken (by a file or a planted
+/// symlink); the copy is then written with an atomic rename, which never follows a symlink.
+priv fn format_free_temp_path(spec: FormatSpec, file_path: str) -> str needs { std.sys.Fs } fails { FormatError } {
+    let first: str = format_temp_path(file_path)
+    let dir: str = std.path.parent(file_path) ?? "."
+    let name: str = std.path.file_name(file_path) ?? "buffer"
+    for n in 0..64 {
+        let p: str = if n == 0 { first.clone() } else { std.path.join(dir, ".brio-fmt-$n-$name") }
+        let taken: bool = std.sys.Fs.exists(p) catch {
+            std.sys.IoError { kind, path } => fail FormatError { kind: .Io, program: spec.program.clone(), message: "$path: $kind" },
+        }
+        if !taken { return p }
+    }
+    fail FormatError { kind: .Io, program: spec.program.clone(), message: "no free temporary name beside $file_path" }
+}
+
+/// Built-in formatter candidates for an LSP language id (`rust`, `go`, `python`, `typescript`,
+/// ...), most preferred first. When `lang_id` is unknown or empty, the extension of `file_path`
+/// picks the language instead. Pure: does not check what is installed (see `format_available`).
+pub fn format_builtin_candidates(lang_id: str, file_path: str) -> Vec<FormatSpec> {
+    let lang: str = format_lang_of(lang_id, file_path)
+    match lang {
+        "rust" => [format_spec("rustfmt", ["--edition", "2021"])],
+        "go" => [format_spec("gofmt", [])],
+        "python" => [
+            format_spec("ruff", ["format", "--stdin-filename", r"${file}", "-"]),
+            format_spec("black", ["-q", "--stdin-filename", r"${file}", "-"]),
+        ],
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "json" | "jsonc"
+            | "css" | "scss" | "less" | "html" | "markdown" | "yaml" | "vue" | "graphql" => [
+            format_spec("prettier", ["--stdin-filepath", r"${file}"]),
+        ],
+        "c" | "cpp" | "objective-c" | "objective-cpp" => [format_spec("clang-format", [r"--assume-filename=${file}"])],
+        "shellscript" => [format_spec("shfmt", [])],
+        "toml" => [format_spec("taplo", ["fmt", "-"])],
+        "zig" => [format_spec("zig", ["fmt", "--stdin"])],
+        "lua" => [format_spec("stylua", ["--stdin-filepath", r"${file}", "-"])],
+        _ => [],
+    }
+}
+
+/// The most preferred built-in formatter for `lang_id` / `file_path`, installed or not.
+pub fn format_builtin_for(lang_id: str, file_path: str) -> Option<FormatSpec> {
+    let all: Vec<FormatSpec> = format_builtin_candidates(lang_id, file_path)
+    all.get_cloned(0)
+}
+
+/// The first built-in candidate whose program is installed.
+pub fn format_first_available(lang_id: str, file_path: str) -> Option<FormatSpec> needs { std.sys.Env, std.sys.Fs } {
+    for spec in move format_builtin_candidates(lang_id, file_path) {
+        if format_available(spec) { return .Some(spec) }
+    }
+    .None
+}
+
+/// Whether `spec.program` can be run: an existing path when it contains `/`, else found on `PATH`.
+pub fn format_available(spec: FormatSpec) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if spec.program.contains("/") {
+        return std.sys.Fs.exists(spec.program) ?? false
+    }
+    std.sys.which(spec.program, .BinaryOnly).is_some()
+}
+
+priv fn format_spec(program: str, move args: Vec<str>) -> FormatSpec {
+    FormatSpec { program: program.clone(), args }
+}
+
+/// Normalizes `lang_id` aliases and falls back to the file extension.
+priv fn format_lang_of(lang_id: str, file_path: str) -> str {
+    match lang_id {
+        "js" | "mjs" | "cjs" => return "javascript",
+        "jsx" => return "javascriptreact",
+        "ts" => return "typescript",
+        "tsx" => return "typescriptreact",
+        "sh" | "bash" | "zsh" | "shell" => return "shellscript",
+        "py" => return "python",
+        "rs" => return "rust",
+        "md" => return "markdown",
+        "yml" => return "yaml",
+        "c++" | "cc" | "cxx" | "hpp" => return "cpp",
+        "" => {},
+        _ => return lang_id.clone(),
+    }
+    let ext: str = std.path.extension(file_path) ?? ""
+    match ext {
+        "rs" => "rust",
+        "go" => "go",
+        "py" | "pyi" => "python",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "html" | "htm" => "html",
+        "md" | "markdown" => "markdown",
+        "yaml" | "yml" => "yaml",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "sh" | "bash" | "zsh" => "shellscript",
+        "toml" => "toml",
+        "zig" => "zig",
+        "lua" => "lua",
+        _ => "",
+    }
+}

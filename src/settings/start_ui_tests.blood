@@ -1,0 +1,77 @@
+namespace brio
+
+test "the setup rows exist in the settings table" {
+    for k in START_LOOK_ROWS { assert settings_row_of(k).is_some() }
+    for k in START_MODULE_ROWS { assert settings_row_of(k).is_some() }
+}
+
+test "the setup shows on a fresh config, persists when finished, and draws headlessly" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = std.path.join(cfg, "brio/settings.json")
+            assert settings_user_path() == .Some(path.clone())
+            let app = App.open(root)
+            assert start_ui_needed(app)
+            let cmds = ui.Cmds.new<Msg>()
+            let w = ui.Scene.open<Msg>(32768, 1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+
+            settings_ui_on(mut app, .Choose { key: .Appearance, value: "\"light\"" }, mut cmds)
+            settings_ui_on(mut app, .Toggle(.ModuleTerminal), mut cmds)
+            assert !app.theme.dark && !app.settings.terminal_enabled
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+            w.invalidate()
+
+            start_ui_on(mut app, .Done, mut cmds)
+            assert !start_ui_needed(app)
+            assert state_load().setup_done
+            assert app.toasts.len() == 1 && app.toasts[0].kind == ToastKind.Done
+            assert (std.sys.Fs.read_text(path) ?? "").contains("\"modules.terminal\": false")
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        }
+    }
+}
+
+test "skipping the setup records it without a notification" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert settings_user_path() == .Some(std.path.join(cfg, "brio/settings.json"))
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            start_ui_on(mut app, .Skip, mut cmds)
+            assert app.state.setup_done && state_load().setup_done
+            assert app.toasts.is_empty()
+        }
+    }
+}
+
+test "run setup again from settings clears the flag and closes the page" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("brio_settings_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (root, cfg) = settings_ui_test_dirs(std.r#test.TempDir.path(td))?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert settings_user_path() == .Some(std.path.join(cfg, "brio/settings.json"))
+            let app = App.open(root)
+            let cmds = ui.Cmds.new<Msg>()
+            start_ui_on(mut app, .Skip, mut cmds)
+            settings_ui_open(mut app, mut cmds)
+            settings_ui_on(mut app, .Action(.Setup), mut cmds)
+            assert start_ui_needed(app) && !app.settings_ui.open
+        }
+    }
+}

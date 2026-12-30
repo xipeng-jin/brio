@@ -1,0 +1,186 @@
+/// Winc-parity diff view animations: smooth scroll glides (125ms cubic ease-out), hunk jump
+/// pulse (600ms smoothstep overlay + 3px accent bar), revert fade-out (420ms quadratic),
+/// unchanged-region fold/unfold (160ms cubic ease-out), and Combined Project Diff section
+/// fold/unfold (160ms cubic ease-out with continuous chevron rotation and gap interpolation).
+namespace brio
+
+/// Hunk jump highlight pulse duration (600 ms, matching Winc `DIFF_PULSE`).
+priv const DIFF_PULSE_NS: u64 = 600_000_000
+/// Peak opacity of the accent hunk jump pulse (`PULSE_ALPHA = 0.28`).
+priv const DIFF_PULSE_ALPHA: f32 = 0.28
+/// Revert hunk fade-out duration (420 ms, matching Winc `REPLACE_FADE`).
+priv const DIFF_FADE_NS: u64 = 420_000_000
+/// Unchanged-region and Combined file-section fold/unfold duration (160 ms, `FOLD_ANIMATION`).
+priv const DIFF_FOLD_NS: u64 = 160_000_000
+/// Jump scroll glide duration (125 ms, matching Winc `SCROLL_GLIDE`).
+priv const DIFF_GLIDE_NS: u64 = 125_000_000
+/// Mouse-wheel smooth glide duration (125 ms for discrete wheel, 30 ms for touchpad).
+priv const DIFF_WHEEL_GLIDE_NS: u64 = 125_000_000
+priv const DIFF_WHEEL_PRECISE_NS: u64 = 30_000_000
+
+/// Clamps `x` to `[0.0, 1.0]`.
+priv fn diff_clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+/// Normalized elapsed progress `[0, 1]` for an animation starting at `start_ns` lasting `duration_ns`.
+priv fn diff_anim_t(start_ns: u64, duration_ns: u64, now_ns: u64) -> f32 {
+    if duration_ns == 0 || now_ns <= start_ns { return 0.0 }
+    let dt = now_ns - start_ns
+    if dt >= duration_ns { return 1.0 }
+    dt.to_f32() / duration_ns.to_f32()
+}
+
+/// Cubic ease-out `1 - (1 - t)^3`, matching Winc's `ease_out`.
+priv fn diff_ease_out(t: f32) -> f32 {
+    let u = 1.0 - diff_clamp01(t)
+    1.0 - u * u * u
+}
+
+/// Cubic Hermite smoothstep `t^2 * (3 - 2t)`, matching Winc's `stage(t, 0, 1)` and S-curve ribbon.
+priv fn diff_smoothstep(t: f32) -> f32 {
+    let x = diff_clamp01(t)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Hunk jump pulse alpha at `now_ns`: `0.28 * (1 - smoothstep(t))` over `600 ms`.
+priv fn diff_pulse_alpha(start_ns: u64, now_ns: u64) -> f32 {
+    let t = diff_anim_t(start_ns, DIFF_PULSE_NS, now_ns)
+    if t >= 1.0 { return 0.0 }
+    DIFF_PULSE_ALPHA * (1.0 - diff_smoothstep(t))
+}
+
+/// Revert hunk fade-out alpha at `now_ns`: `(1 - t)^2` over `420 ms`.
+priv fn diff_fade_alpha(start_ns: u64, now_ns: u64) -> f32 {
+    let t = diff_anim_t(start_ns, DIFF_FADE_NS, now_ns)
+    if t >= 1.0 { return 0.0 }
+    let u = 1.0 - t
+    u * u
+}
+
+/// Smooth vertical scroll glide (`125 ms` cubic ease-out, mid-flight retargeting from current pos).
+@derive(Copy, Eq, Show)
+pub struct DiffScrollGlide {
+    pub from: f64 = 0.0
+    pub to: f64 = 0.0
+    pub start_ns: u64 = 0
+    pub duration_ns: u64 = DIFF_GLIDE_NS
+    pub active: bool = false
+}
+
+/// Current animated scroll position at `now_ns`.
+pub fn DiffScrollGlide.sample(g: DiffScrollGlide, now_ns: u64) -> f64 {
+    if !g.active { return g.to }
+    let t = diff_anim_t(g.start_ns, g.duration_ns, now_ns)
+    if t >= 1.0 { return g.to }
+    let e = diff_ease_out(t).to_f64()
+    g.from + (g.to - g.from) * e
+}
+
+/// Whether the scroll glide is still in flight at `now_ns`.
+pub fn DiffScrollGlide.is_active(g: DiffScrollGlide, now_ns: u64) -> bool {
+    g.active && diff_anim_t(g.start_ns, g.duration_ns, now_ns) < 1.0
+}
+
+/// Smoothly retargets the scroll glide to `new_to`, starting from the current visual position.
+pub fn DiffScrollGlide.retarget(mut g: DiffScrollGlide, new_to: f64, now_ns: u64, duration_ns: u64) {
+    let cur = g.sample(now_ns)
+    if (new_to - cur).abs() < 0.001 || duration_ns == 0 {
+        g.from = new_to
+        g.to = new_to
+        g.active = false
+        return
+    }
+    g.from = cur
+    g.to = new_to
+    g.start_ns = now_ns
+    g.duration_ns = duration_ns
+    g.active = true
+}
+
+/// Snaps immediately to `pos` without animation.
+pub fn DiffScrollGlide.snap(mut g: DiffScrollGlide, pos: f64) {
+    g.from = pos
+    g.to = pos
+    g.active = false
+}
+
+/// Active hunk jump highlight pulse + persistent focus bar (cleared on manual scroll).
+@derive(Copy, Eq, Show)
+pub struct DiffPulse {
+    pub hunk: u64 = 0
+    pub start_ns: u64 = 0
+    pub active: bool = false
+    /// Focused hunk index shown with the 3px accent bar on both panes until scrolled away.
+    pub focus: Option<u64> = .None
+}
+
+pub fn DiffPulse.is_active(p: DiffPulse, now_ns: u64) -> bool {
+    p.active && diff_anim_t(p.start_ns, DIFF_PULSE_NS, now_ns) < 1.0
+}
+
+pub fn DiffPulse.alpha(p: DiffPulse, now_ns: u64) -> f32 {
+    if !p.active { return 0.0 }
+    diff_pulse_alpha(p.start_ns, now_ns)
+}
+
+/// In-place fade-out ghost left behind after reverting a hunk (`420 ms`), stored in 0-based
+/// file line coordinates so it resolves accurately via `DiffModel.row_of` after reloading.
+@derive(Copy, Eq, Show)
+pub struct DiffFade {
+    pub old_start: u64 = 0
+    pub old_end: u64 = 0
+    pub new_start: u64 = 0
+    pub new_end: u64 = 0
+    pub kind: DiffHunkKind = .Modified
+    pub start_ns: u64 = 0
+    pub active: bool = false
+}
+
+pub fn DiffFade.is_active(f: DiffFade, now_ns: u64) -> bool {
+    f.active && diff_anim_t(f.start_ns, DIFF_FADE_NS, now_ns) < 1.0
+}
+
+pub fn DiffFade.alpha(f: DiffFade, now_ns: u64) -> f32 {
+    if !f.active { return 0.0 }
+    diff_fade_alpha(f.start_ns, now_ns)
+}
+
+/// Animated expand or collapse of one unchanged-lines region (`160 ms` cubic ease-out).
+@derive(Copy, Eq, Show)
+pub struct DiffFoldMotion {
+    pub gap: u64 = 0
+    pub expanding: bool = true
+    pub start_ns: u64 = 0
+    pub active: bool = false
+}
+
+/// Fractional visibility `[0, 1]` of the gap's interior lines at `now_ns`.
+pub fn DiffFoldMotion.reveal(fm: DiffFoldMotion, now_ns: u64) -> f32 {
+    if !fm.active { return if fm.expanding { 1.0 } else { 0.0 } }
+    let e = diff_ease_out(diff_anim_t(fm.start_ns, DIFF_FOLD_NS, now_ns))
+    if fm.expanding { e } else { 1.0 - e }
+}
+
+pub fn DiffFoldMotion.is_active(fm: DiffFoldMotion, now_ns: u64) -> bool {
+    fm.active && diff_anim_t(fm.start_ns, DIFF_FOLD_NS, now_ns) < 1.0
+}
+
+/// Animated fold/unfold state of one file section in the Combined Project Diff view (`160 ms`).
+@derive(Eq, Show)
+pub struct DiffSectionFold {
+    pub key: str
+    pub expanding: bool
+    pub start_ns: u64
+}
+
+/// Continuous open fraction `[0, 1]` of a section at `now_ns` (scales body height, gap height,
+/// and header chevron rotation `0..90 deg`).
+pub fn DiffSectionFold.open_factor(sf: DiffSectionFold, now_ns: u64) -> f32 {
+    let e = diff_ease_out(diff_anim_t(sf.start_ns, DIFF_FOLD_NS, now_ns))
+    if sf.expanding { e } else { 1.0 - e }
+}
+
+pub fn DiffSectionFold.is_active(sf: DiffSectionFold, now_ns: u64) -> bool {
+    diff_anim_t(sf.start_ns, DIFF_FOLD_NS, now_ns) < 1.0
+}

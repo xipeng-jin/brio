@@ -1,0 +1,104 @@
+/// Streaming 16-byte-per-row Hex + ASCII viewer model and binary sniffer.
+namespace brio
+
+/// Maximum prefix length inspected for NUL bytes when sniffing binary files.
+priv const HEX_BINARY_SNIFF: u64 = 8192
+/// Bytes formatted per hex dump row (two 8-byte groups).
+priv const HEX_BYTES_PER_ROW: u64 = 16
+
+/// One formatted 16-byte row of a hex + ASCII dump.
+@derive(Eq, Show)
+pub struct HexRow {
+    pub offset: u64
+    pub offset_hex: str
+    pub hex_left: str
+    pub hex_right: str
+    pub ascii: str
+    pub byte_len: u64
+}
+
+/// Returns `true` if the first 8192 bytes of `bytes` contain a NUL byte (`0x00`).
+pub fn hex_is_binary(bytes: [u8]) -> bool {
+    let lim = std.num.min(bytes.len(), HEX_BINARY_SNIFF)
+    std.bytes.find_byte(bytes, 0, lim, 0u8) < lim
+}
+
+/// Total number of 16-byte rows needed to display `byte_len` bytes.
+pub fn hex_row_count(byte_len: u64) -> u64 {
+    if byte_len == 0 {
+        0
+    } else {
+        ((byte_len - 1) / HEX_BYTES_PER_ROW) + 1
+    }
+}
+
+priv fn hex_push_byte_pair(mut out: std.text.Builder, b: u8, need_space: bool) {
+    if need_space {
+        out.push_byte(' ')
+    }
+    out.push_hex(b.to_u64(), 2, std.enc.Case.Upper)
+}
+
+priv fn hex_push_ascii(mut out: std.text.Builder, b: u8) {
+    if b >= 0x20u8 && b <= 0x7Eu8 {
+        out.push_byte(b)
+    } else {
+        out.push_byte('.')
+    }
+}
+
+/// Formats 0-based `row_in_slice` (up to 16 bytes starting at `row_in_slice * 16` inside `bytes`)
+/// displaying document byte offsets starting from `base_offset`. Lets callers format a visible
+/// window without materializing the entire file.
+pub fn hex_format_slice(bytes: [u8], base_offset: u64, row_in_slice: u64) -> HexRow {
+    let total = bytes.len()
+    let rows = hex_row_count(total)
+    let rel_off = if row_in_slice <= std.u64.MAX / HEX_BYTES_PER_ROW {
+        row_in_slice * HEX_BYTES_PER_ROW
+    } else {
+        std.u64.MAX
+    }
+    let display_off = if rel_off <= std.u64.MAX - base_offset {
+        base_offset + rel_off
+    } else {
+        std.u64.MAX
+    }
+    if row_in_slice >= rows {
+        return HexRow {
+            offset: display_off,
+            offset_hex: std.text.fmt_hex_u64_upper(display_off, 8),
+            hex_left: "",
+            hex_right: "",
+            ascii: "",
+            byte_len: 0,
+        }
+    }
+    let count = std.num.min(HEX_BYTES_PER_ROW, total - rel_off)
+    let left_n = std.num.min(8u64, count)
+    let left = std.text.Builder.with_capacity(23)
+    let right = std.text.Builder.with_capacity(23)
+    let ascii = std.text.Builder.with_capacity(count)
+    for i in 0..count {
+        let b = bytes[rel_off + i]
+        if i < left_n {
+            hex_push_byte_pair(mut left, b, i > 0)
+        } else {
+            hex_push_byte_pair(mut right, b, i > left_n)
+        }
+        hex_push_ascii(mut ascii, b)
+    }
+    HexRow {
+        offset: display_off,
+        offset_hex: std.text.fmt_hex_u64_upper(display_off, 8),
+        hex_left: left.finish(),
+        hex_right: right.finish(),
+        ascii: ascii.finish(),
+        byte_len: count,
+    }
+}
+
+/// Formats 0-based `row` (up to 16 bytes starting at `row * 16`) as offset, two 8-byte hex groups,
+/// and printable ASCII (non-printable bytes replaced with `.`).
+priv fn hex_format_row(bytes: [u8], row: u64) -> HexRow {
+    hex_format_slice(bytes, 0, row)
+}

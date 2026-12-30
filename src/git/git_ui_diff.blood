@@ -1,0 +1,630 @@
+/// Winc-parity Diff View & Project Combined Diff ("All Changes") UI.
+///
+/// Single-file diffs render Winc's exact 36 pt single-row header (`[Lock] HEAD · hash  path`,
+/// `Working Tree`, `2 / 7  +78  −44`, OpenFile, Prev/Next Hunk, Prev/Next File, Expand/Collapse,
+/// Split/Unified, Combined toggle), smooth S-curve Bezier ribbons, syntax-highlighted code with
+/// word-level highlights, `N unchanged lines` fold bars (160 ms ease-out + cross-pane hover),
+/// `»` revert & `[✓]`/`[ ]`/`[-]` stage buttons, 600 ms hunk jump pulse + 3px accent bar on both
+/// sides, 420 ms revert fade, 125 ms scroll glide, draggable split center handle (double-click
+/// resets 50/50), synchronized horizontal scrollbars, and the coalesced two-lane overview ruler.
+///
+/// Project Combined Diff ("All Changes") stacks every changed file with 32 pt true-overlay sticky
+/// headers (with smooth push-up), 160 ms animated section fold/unfold (with rotating chevron &
+/// interpolated 45-degree hatched inter-section gaps), and the exact same Winc diff body per file.
+namespace brio
+
+/// Display columns kept per diff line.
+priv const GIT_UI_LINE_COLS: u64 = 400
+/// Height of a diff tab's single-row 36 pt Winc header (+ 1 pt divider).
+priv const GIT_UI_DIFF_CHROME_H: f32 = 37.0
+
+/// Fonts and sizes for diff rows.
+@derive(Copy)
+priv struct GitUiMetrics {
+    pub font: ui.Font
+    pub num_font: ui.Font
+    pub lh: f32
+    pub cw: f32
+}
+
+priv fn git_ui_metrics(app: App, mut v: ui.View<Msg>) -> GitUiMetrics {
+    let lh = git_ui_diff_lh(app)
+    let size = std.num.max(9.0, app.font_size() - 1.0)
+    let font = ui.Font { size_pt: size, face: FACE_CODE, explicit_face: true }
+    let num_font = ui.Font { size_pt: size - 0.5, face: FACE_CODE, explicit_face: true, align: .Right }
+    let cw = editor_cell_width(mut v, font)
+    GitUiMetrics { font, num_font, lh, cw }
+}
+
+/// All styles a diff view interns once per frame (hoisted out of every per-row / per-file loop).
+@derive(Copy)
+priv struct GitUiDiffStyles {
+    pub clip: ui.StyleId
+    pub fold_hover: ui.StyleId
+    pub hunk_btn: ui.StyleId
+    pub hunk_dim: ui.StyleId
+    pub file: ui.StyleId
+    pub sticky: ui.StyleId
+    pub sec_btn: ui.StyleId
+    pub note: ui.StyleId
+}
+
+priv fn git_ui_diff_styles(mut v: ui.View<Msg>, t: Theme) -> GitUiDiffStyles {
+    GitUiDiffStyles {
+        clip: v.style(ui.Style { clip_children: true })
+        fold_hover: v.style(ui.Style { radius: 3.0, hover_bg: .Some(t.hover) })
+        hunk_btn: v.style(ui.Style { radius: 3.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive) })
+        hunk_dim: v.style(ui.Style { inherit_hover: true, opacity: 0.75, hover_opacity: .Some(1.0) })
+        file: v.style(ui.Style { bg: .Some(t.editor_background), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets { left: 10.0, top: 0.0, right: 20.0, bottom: 0.0 }, clip_children: true })
+        sticky: v.style(ui.Style { bg: .Some(t.editor_background), hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), pad: ui.Insets { left: 10.0, top: 0.0, right: 20.0, bottom: 0.0 }, clip_children: true, shadow_blur: 6.0, shadow_dy: 2.0, shadow_alpha: t.shadow_alpha * 0.45 })
+        sec_btn: v.style(ui.Style { radius: 4.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.selected_inactive), opacity: 0.7, hover_opacity: .Some(1.0) })
+        note: v.style(ui.Style { color: .Some(t.text_dim), font: ui.Font.sized(UI_SMALL_PT, FACE_UI_ITALIC) })
+    }
+}
+
+/// The note shown instead of a file's rows.
+priv fn git_ui_file_note(f: GitFileDiff) -> str {
+    if f.new_path.ends_with("/") { return "Untracked folder (a nested repository or an empty folder)" }
+    if f.skipped { return "Not loaded (too large). Open the file to see it." }
+    if f.binary { return "Binary file" }
+    if f.combined { return "Merge conflict: open the file to resolve it" }
+    "No textual changes (mode or rename only)"
+}
+
+/// Winc header titles & read-only lock flags for a diff target:
+/// `(left_primary, left_suffix, right_primary, left_locked, right_locked)`.
+priv fn git_ui_winc_titles(target: GitUiTarget, head_hash: str, index_differs_head: bool) -> (str, str, str, bool, bool) {
+    let h = if head_hash.is_empty() { "" } else { " · ${head_hash}" }
+    match target {
+        .Whole => ("HEAD", h, "Working Tree", true, false)
+        .Unstaged => if index_differs_head {
+            ("Staging Area", "", "Working Tree", true, false)
+        } else {
+            ("HEAD", h, "Working Tree", true, false)
+        }
+        .Staged => ("HEAD", h, "Staging Area", true, true)
+        .Untracked => ("New File", "", "Working Tree", true, false)
+        .Rev(hash) => ("Commit", " · ${git_ui_short(hash)}", "Working Tree", true, false)
+        .Commit(hash) => ("Parent", "", git_ui_short(hash), true, true)
+    }
+}
+
+/// 0-based line of the first change in `m` (or fallback `f`) for "Open file".
+priv fn git_ui_first_line_of(m: DiffModel, f: GitFileDiff) -> u64 {
+    if m.hunks.len() > 0 { return m.hunks[0].new_start }
+    if f.hunks.len() > 0 {
+        let h = f.hunks[0]
+        let next: u64 = if h.new_start > 0 { h.new_start } else { 1 }
+        for l in h.lines {
+            if l.kind != GitLineKind.Context { return (l.new_no ?? next) - 1 }
+            if l.new_no is .Some(n) { next = n + 1 }
+        }
+        return next - 1
+    }
+    0
+}
+
+/// Estimated pane width and body height for diff drawing.
+priv fn git_ui_body_dims(app: App, chrome_h: f32) -> (f32, f32) {
+    let panes_x = if app.layout == PaneLayout.Row { std.num.max(app.panes.len(), 1).to_f32() } else { 1.0 }
+    let panes_y = if app.layout == PaneLayout.Column { std.num.max(app.panes.len(), 1).to_f32() } else { 1.0 }
+    let w = std.num.max(320.0, app.editor_column_w() / panes_x)
+    let panel = if app.panel_open { app.panel_h + CHROME_GAP } else { 0.0 }
+    let h = std.num.max(120.0, (app.win_h - CHROME_STATUS_H - CHROME_GAP - panel) / panes_y - CHROME_TOP_H - chrome_h)
+    (w, h)
+}
+
+/// `+adds −dels` labels (matching Winc's exact stats with Unicode minus `−`).
+priv fn git_ui_counts(mut v: ui.View<Msg>, t: Theme, adds: u64, dels: u64) {
+    if adds > 0 { chrome_label(mut v, "adds", "+${adds}", t.git_added, UI_SMALL_PT, FACE_UI_MEDIUM) }
+    if dels > 0 { chrome_label(mut v, "dels", "−${dels}", t.git_deleted, UI_SMALL_PT, FACE_UI_MEDIUM) }
+}
+
+/// File (or folder) icon, name, and dim folder of a repo-relative path.
+priv fn git_ui_path_label(mut v: ui.View<Msg>, t: Theme, path: str, size: f32) {
+    let name = chrome_base_name(git_ui_trim_dir(path))
+    file_icon(mut v, "fi", name, path.ends_with("/"), false, t.dark, 14.0, t.text_muted)
+    chrome_label(mut v, "name", name, t.editor_foreground, size, FACE_UI_MEDIUM)
+    let dir = git_ui_dir_of(path)
+    if !dir.is_empty() { chrome_label(mut v, "dir", dir, t.text_dim, UI_SMALL_PT, FACE_UI) }
+}
+
+/// Focusable `ui.Id` of a diff or all-changes body container in `pane`.
+priv fn view_git_diff_body_id(app: App, pane: u64, tab: GitTab) -> ui.Id {
+    let base = ui.key("root").child("main").child("body").child("ed").child("p_${pane}").child("gt")
+    match tab {
+        .Diff(_) => base.child("body")
+        .Changes => base.child("cbody")
+        .Graph => base.child("body")
+    }
+}
+
+/// Wheel, click-to-focus, and keyboard navigation handler of a scrolled diff view.
+priv fn git_ui_on_diff_input(mut v: ui.View<Msg>, view: GitUiView) {
+    let mask = ui.InputMask.of(.Wheel).with(.Key).with(.Down)
+    v.on_input_masked(mask) { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Take
+            .Wheel { dx, dy, precise } => {
+                if e.mods.shift {
+                    .Send(Msg.Git(.DiffScrollX { view, dx: dy * 2.0 }))
+                } else if dx.abs() > dy.abs() && dx.abs() > 0.5 {
+                    .Send(Msg.Git(.DiffScrollX { view, dx }))
+                } else {
+                    .Send(Msg.Git(.Scroll { view, dy, precise }))
+                }
+            }
+            .Key { key, .. } => match key {
+                .Up => .Send(Msg.Git(.Scroll { view, dy: if e.mods.ctrl || e.mods.cmd { -20.0 } else { -24.0 }, precise: true }))
+                .Down => .Send(Msg.Git(.Scroll { view, dy: if e.mods.ctrl || e.mods.cmd { 20.0 } else { 24.0 }, precise: true }))
+                .PageUp => .Send(Msg.Git(.Scroll { view, dy: -360.0, precise: true }))
+                .PageDown => .Send(Msg.Git(.Scroll { view, dy: 360.0, precise: true }))
+                .Left => .Send(Msg.Git(.DiffScrollX { view, dx: -32.0 }))
+                .Right => .Send(Msg.Git(.DiffScrollX { view, dx: 32.0 }))
+                .Home => .Send(Msg.Git(.DiffScrollTo { view, pos: 0.0, animate: true }))
+                .End => .Send(Msg.Git(.DiffScrollTo { view, pos: 1_000_000_000.0, animate: true }))
+                .Escape => .Send(Msg.Git(.DiffClearFocus(view)))
+                .F(7) => match view {
+                    .Diff(id) => .Send(Msg.Git(.JumpChange { id, dir: if e.mods.shift { -1 } else { 1 } }))
+                    .Changes => .Send(Msg.Git(.DiffJumpChanges(if e.mods.shift { -1 } else { 1 })))
+                    .Graph => .Pass
+                }
+                _ => .Pass
+            }
+            _ => .Pass,
+        }
+    }
+}
+
+/// A thin scroll position thumb at the right edge of a list of `len` rows showing `page` from
+/// `top`, over a body about `h` points tall (used by `git_ui_graph.blood`).
+priv fn git_ui_scroll_thumb(mut v: ui.View<Msg>, t: Theme, top: u64, len: u64, page: u64, h: f32) {
+    if len <= page || len == 0 { return }
+    let th = std.num.max(24.0, h * page.to_f32() / len.to_f32())
+    let y = (h - th) * top.to_f32() / (len - page).to_f32()
+    v.stack("thumb", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-3.0, y, 6.0, th), fill: t.scrollbar_thumb, radius: 3.0, pin_x: .End })
+    }
+}
+
+/// The wheel handler of a scrolled git body (used by `git_ui_graph.blood`).
+priv fn git_ui_on_wheel(mut v: ui.View<Msg>, view: GitUiView) {
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => .Send(Msg.Git(.Scroll { view, dy, precise })),
+            _ => .Pass,
+        }
+    }
+}
+
+// ---- single-file diff tab (Winc header + Split/Unified diff body) -------------------------------
+
+/// Draws Winc's exact 36 pt single-row header bar for a diff tab:
+/// Left side: `[Lock] HEAD · a4e557f  actions.go`
+/// Right side (aligned to right text pane): `[Lock?] Working Tree` ... `2 / 7  +78  −44  [↗] [^] [v] [<] [>] [+] [||] [files]`
+priv fn git_ui_draw_diff_header(
+    app: App,
+    d: GitUiDiff,
+    m: DiffModel,
+    g: DiffSplitGeometry,
+    scroll_pos: f64,
+    visible: f64,
+    open_line: u64,
+    st: GitUiDiffStyles,
+    mut v: ui.View<Msg>,
+) {
+    let t = app.theme
+    let (l_pri, l_suf, r_pri, l_locked, r_locked) = git_ui_winc_titles(d.target, d.head_hash, d.index_differs_head)
+    let nh = m.hunks.len()
+    let cur_h = if d.pulse.focus is .Some(f) && f < nh { f } else { m.current_hunk(scroll_pos, visible) }
+    let has_files = app.git.status.entries.len() > 1
+    let left_col_w = if m.unified { 0.0 } else { g.left_text_width + g.left_outer_width + g.number_width + DIFF_RIBBON_W + g.number_width + g.right_outer_width }
+
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: DIFF_HEADER_H }, gap: 6.0, align: .Center, pad: ui.Insets { left: DIFF_TEXT_PAD, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        let left_box: ui.Sizing = if !m.unified && left_col_w > 120.0 { .Fixed { pt: left_col_w - 6.0 } } else { .Hug }
+        v.row("lt", ui.Box { w: left_box, h: .Fill, gap: 5.0, align: .Center, style: st.clip }) { mut v =>
+            if l_locked { icon(mut v, "lk", Icon.Lock, 12.0, t.text_dim) }
+            chrome_label(mut v, "lp", l_pri, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+            if !l_suf.is_empty() { chrome_label(mut v, "ls", l_suf, t.text_dim, UI_SMALL_PT, FACE_UI) }
+            v.spacer("sp", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            chrome_label(mut v, "fp", d.path, t.text_dim, UI_SMALL_PT, FACE_UI)
+            if m.unified {
+                chrome_label(mut v, "ar", "→", t.text_dim, UI_SMALL_PT, FACE_UI)
+                if r_locked { icon(mut v, "rlk", Icon.Lock, 12.0, t.text_dim) }
+                chrome_label(mut v, "rp", r_pri, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+            }
+        }
+        if !m.unified {
+            if r_locked { icon(mut v, "rlk", Icon.Lock, 12.0, t.text_dim) }
+            chrome_label(mut v, "rt", r_pri, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        }
+        v.space()
+        if nh == 0 {
+            chrome_label(mut v, "same", "No Differences", t.text_muted, UI_SMALL_PT, FACE_UI)
+        } else {
+            chrome_label(mut v, "hc", "${cur_h + 1} / ${nh}", t.text_muted, UI_SMALL_PT, FACE_UI)
+            v.spacer("sg", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+            git_ui_counts(mut v, t, d.adds, d.dels)
+        }
+        v.spacer("tg", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        // Winc toolbar buttons: Collapse and Layout indicate state by icon swap alone (never pressed bg).
+        v.row("tools", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            chrome_tool(app, mut v, "open", Icon.OpenExternal, "Open File", false, Msg.OpenAt { path: std.path.join(d.repo, d.path), line: open_line, col: 0 })
+            if nh > 0 {
+                chrome_tool(app, mut v, "prev", Icon.ChevronUp, "Previous Change (Shift+F7)", false, Msg.Git(.JumpChange { id: d.id, dir: -1 }))
+                chrome_tool(app, mut v, "next", Icon.ChevronDown, "Next Change (F7)", false, Msg.Git(.JumpChange { id: d.id, dir: 1 }))
+            }
+            if has_files {
+                chrome_tool(app, mut v, "pf", Icon.ChevronLeft, "Previous Changed File", false, Msg.Git(.DiffStepFile { id: d.id, dir: -1 }))
+                chrome_tool(app, mut v, "nf", Icon.ChevronRight, "Next Changed File", false, Msg.Git(.DiffStepFile { id: d.id, dir: 1 }))
+            }
+            chrome_tool(
+                app, mut v, "fold",
+                if m.shows_folds() { Icon.ExpandAll } else { Icon.CollapseAll },
+                if m.shows_folds() { "Expand Unchanged Lines" } else { "Collapse Unchanged Lines" },
+                false,
+                Msg.Git(.DiffToggleCollapse(.Some(d.id))),
+            )
+            chrome_tool(
+                app, mut v, "layout",
+                if m.unified { Icon.SplitRight } else { Icon.SingleColumn },
+                if m.unified { "Side-by-Side Diff" } else { "Inline Diff" },
+                false,
+                Msg.Git(.DiffToggleLayout(.Some(d.id))),
+            )
+            chrome_tool(app, mut v, "comb", Icon.Files, "Combined Project Diff", false, Msg.Git(.ShowChanges))
+        }
+    }
+    chrome_divider(mut v, "div", t)
+}
+
+/// Draws a single-file Winc diff tab.
+priv fn git_ui_draw_diff(app: App, id: u64, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let .Some(di) = git_ui_diff_ix(app, id) else {
+        chrome_empty(mut v, "gone", Icon.Diff, "This diff is no longer available", "", t)
+        return
+    }
+    let d = app.git.diffs[di]
+    let m = d.model
+    let src = GitUiSrc.Tab(id)
+    let met = git_ui_metrics(app, mut v)
+    let st = git_ui_diff_styles(mut v, t)
+    let (body_w, body_h) = git_ui_body_dims(app, GIT_UI_DIFF_CHROME_H)
+    let visible = (body_h / std.num.max(met.lh, 1.0)).to_f64()
+    let scroll_pos = d.glide.sample(app.now_ns)
+    let open_line = if d.file is .Some(f) { git_ui_first_line_of(m, f) } else if m.hunks.len() > 0 { m.hunks[0].new_start } else { 0 }
+    let show_revert = (d.target == GitUiTarget.Whole || d.target == GitUiTarget.Unstaged) && !m.old_lines.is_empty()
+    let show_check = d.target == GitUiTarget.Whole || d.target == GitUiTarget.Unstaged || d.target == GitUiTarget.Staged || d.target == GitUiTarget.Untracked
+    let g = diff_split_geometry(body_w, m, met.cw, app.git.split_ratio, show_revert, show_check, true)
+
+    git_ui_draw_diff_header(app, d, m, g, scroll_pos, visible, open_line, st, mut v)
+
+    if !d.error.is_empty() {
+        chrome_empty(mut v, "err", Icon.Error, "Could not load the diff", d.error, t)
+        return
+    }
+    let .Some(f) = d.file else {
+        chrome_empty(mut v, "none", Icon.Check, "No changes", "The file matches its base version.", t)
+        return
+    }
+    if f.binary || (m.left_rows.is_empty() && m.right_rows.is_empty()) {
+        chrome_empty(mut v, "note", if f.binary { Icon.File } else { Icon.Info }, git_ui_file_note(f), "", t)
+        return
+    }
+    let params = DiffBodyParams {
+        src,
+        view_id: .Diff(id),
+        scroll_pos,
+        scroll_x: d.scroll_x,
+        split_ratio: app.git.split_ratio,
+        split_dragging: app.git.split_dragging,
+        pulse: d.pulse,
+        fade: d.fade,
+        fold_motion: d.fold_motion,
+        body_width: body_w,
+        body_height: body_h,
+        show_scrollbar: true,
+        show_revert,
+        show_check,
+        default_checked: d.target == GitUiTarget.Staged,
+        met,
+        st,
+    }
+    v.stack("body", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+        if m.unified {
+            diff_draw_unified_body(app, mut v, "uni", m, params)
+        } else {
+            diff_draw_split_body(app, mut v, "spl", m, params)
+        }
+    }
+    git_ui_on_diff_input(mut v, .Diff(id))
+}
+
+// ---- Project Combined Diff ("All Changes", matching Winc CombinedTab) ---------------------------
+
+/// Combined coalesced two-lane overview ruler + draggable scrollbar across every unfolded file
+/// section (including added/deleted single-side files, matching Winc `combined.rs:463-485`).
+priv fn git_ui_draw_combined_scrollbar(
+    mut v: ui.View<Msg>,
+    app: App,
+    scroll_y: f64,
+    total_h: f64,
+    body_h: f32,
+    lh: f32,
+) {
+    let t = app.theme
+    let c = app.git.changes
+    let track_top: f32 = 6.0
+    let track_h = std.num.max(24.0, body_h - 12.0)
+    let track_bot = track_top + track_h
+    let denom = std.num.max(total_h, 1.0)
+    let view_h = body_h.to_f64()
+    let max_px = if total_h > view_h * 0.6 { total_h - view_h * 0.6 } else { 0.0 }
+    let del_bands: Vec<(f32, f32)> = []
+    let add_bands: Vec<(f32, f32)> = []
+
+    let sec_y: f64 = 0.0
+    for fi in 0..c.files.len() {
+        let f = c.files[fi]
+        let open = git_ui_section_open(app, git_ui_change_key(f))
+        if fi > 0 {
+            let prev_open = git_ui_section_open(app, git_ui_change_key(c.files[fi - 1]))
+            sec_y += (1.0 + (lh - 1.0) * prev_open).to_f64()
+        }
+        let body_y = sec_y + DIFF_SECTION_H.to_f64()
+        let bh = git_ui_section_body_height(app, f, lh) * open
+        if open > 0.05 && !f.file.binary {
+            for hi in 0..f.model.hunks.len() {
+                let (o0, o1, n0, n1) = f.model.hunk_halves(hi)
+                if o1 > o0 {
+                    let y = track_top + ((body_y + o0 * (lh * open).to_f64()) / denom).to_f32() * track_h
+                    let h = std.num.max(6.0, (((o1 - o0) * (lh * open).to_f64()) / denom).to_f32() * track_h)
+                    diff_push_ruler_band(mut del_bands, y, std.num.min(y + h, track_bot))
+                }
+                if n1 > n0 {
+                    let y = track_top + ((body_y + n0 * (lh * open).to_f64()) / denom).to_f32() * track_h
+                    let h = std.num.max(6.0, (((n1 - n0) * (lh * open).to_f64()) / denom).to_f32() * track_h)
+                    diff_push_ruler_band(mut add_bands, y, std.num.min(y + h, track_bot))
+                }
+            }
+        }
+        sec_y = body_y + bh.to_f64()
+    }
+    let thumb_ratio = (view_h / (total_h + view_h * 0.4)).to_f32()
+    diff_draw_overview_track(mut v, "csb", t, del_bands.view_of(), add_bands.view_of(), scroll_y, max_px, thumb_ratio, body_h, .Changes)
+}
+
+/// The Project Combined Diff ("All Changes") tab: Winc 36 pt toolbar + stacked syntax-highlighted
+/// file diffs with 32 pt true-overlay sticky headers (smooth push-up), 160 ms animated section
+/// fold/unfold, 45-degree hatched inter-section gaps, synchronized horizontal scrollbar, and
+/// coalesced two-lane overview ruler scrollbar.
+priv fn git_ui_draw_changes(app: App, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let c = app.git.changes
+    let met = git_ui_metrics(app, mut v)
+    let st = git_ui_diff_styles(mut v, t)
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for f in c.files {
+        adds += f.adds
+        dels += f.dels
+    }
+    let nf = c.files.len()
+    let files_lbl = if !c.loaded { "Loading..." } else if nf == 1 { "1 file" } else { "${nf} files" }
+    let all_folded = nf > 0 && c.collapsed.len() >= nf
+
+    // ---- 36 pt Winc Combined Toolbar (exact Winc draw_toolbar layout) ----
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: DIFF_HEADER_H }, gap: 8.0, align: .Center, pad: ui.Insets { left: DIFF_TEXT_PAD, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        chrome_label(mut v, "t", files_lbl, t.editor_foreground, UI_PT, FACE_UI_MEDIUM)
+        git_ui_counts(mut v, t, adds, dels)
+        v.space()
+        v.row("tools", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            if nf > 0 {
+                chrome_tool(
+                    app, mut v, "fold_all",
+                    if all_folded { Icon.UnfoldFiles } else { Icon.FoldFiles },
+                    if all_folded { "Expand All Files" } else { "Collapse All Files" },
+                    false,
+                    Msg.Git(.DiffFoldAllChanges),
+                )
+            }
+            chrome_tool(app, mut v, "prev", Icon.ChevronUp, "Previous Change (Shift+F7)", false, Msg.Git(.DiffJumpChanges(-1)))
+            chrome_tool(app, mut v, "next", Icon.ChevronDown, "Next Change (F7)", false, Msg.Git(.DiffJumpChanges(1)))
+            chrome_tool(
+                app, mut v, "ctx",
+                if c.collapse { Icon.ExpandAll } else { Icon.CollapseAll },
+                if c.collapse { "Expand Unchanged Lines" } else { "Collapse Unchanged Lines" },
+                false,
+                Msg.Git(.DiffToggleCollapse(.None)),
+            )
+            chrome_tool(
+                app, mut v, "layout",
+                if c.unified { Icon.SplitRight } else { Icon.SingleColumn },
+                if c.unified { "Side-by-Side Diff" } else { "Inline Diff" },
+                false,
+                Msg.Git(.DiffToggleLayout(.None)),
+            )
+            chrome_tool(app, mut v, "comb", Icon.Files, "Switch to Single-File Diff", true, Msg.Git(.DiffExitCombined))
+        }
+    }
+    chrome_divider(mut v, "div", t)
+
+    if !c.error.is_empty() {
+        chrome_empty(mut v, "err", Icon.Error, "Could not read the changes", c.error, t)
+        return
+    }
+    if c.files.is_empty() {
+        chrome_empty(mut v, "empty", Icon.Check, if c.loaded { "No uncommitted changes" } else { "Loading..." }, if c.loaded { "The working tree matches HEAD." } else { "" }, t)
+        return
+    }
+
+    let (body_w, body_h) = git_ui_body_dims(app, GIT_UI_DIFF_CHROME_H)
+    let lh = met.lh
+    let scroll_y = c.glide.sample(app.now_ns)
+    let total_h = git_ui_changes_total_height(app, lh)
+    let content_w = std.num.max(240.0, body_w - DIFF_SCROLL_W)
+
+    let sticky_fi: Option<u64> = .None
+    let sticky_y: f32 = 0.0
+    let widest_cols: u64 = 0
+
+    v.row("cbody", ui.Box { w: .Fill, h: .Fill, style: st.clip }) { mut v =>
+        v.stack("feed", ui.Box { w: .Fill, h: .Fixed { pt: body_h }, style: st.clip }) { mut v =>
+            let sec_y: f64 = 0.0
+            for fi in 0..c.files.len() {
+                let f = c.files[fi]
+                let key = git_ui_change_key(f)
+                let open = git_ui_section_open(app, key)
+                let gap_h: f32 = if fi > 0 {
+                    let prev_open = git_ui_section_open(app, git_ui_change_key(c.files[fi - 1]))
+                    1.0 + (lh - 1.0) * prev_open
+                } else {
+                    0.0
+                }
+                let gap_top = (sec_y - scroll_y).to_f32()
+                let hdr_y_abs = sec_y + gap_h.to_f64()
+                let hdr_top = (hdr_y_abs - scroll_y).to_f32()
+                let full_bh = git_ui_section_body_height(app, f, lh)
+                let shown_bh = (full_bh * open).round()
+                let sec_end = hdr_y_abs + DIFF_SECTION_H.to_f64() + shown_bh.to_f64()
+
+                if open > 0.05 && f.model.widest_cols > widest_cols { widest_cols = f.model.widest_cols }
+
+                // Determine sticky header pinned at y = 0 (or smoothly pushed upward as next section approaches).
+                if hdr_top < 0.0 && sec_end > scroll_y + 1.0 && shown_bh > 0.0 {
+                    sticky_fi = .Some(fi)
+                    let remaining = (sec_end - scroll_y).to_f32()
+                    sticky_y = if remaining < DIFF_SECTION_H { remaining - DIFF_SECTION_H } else { 0.0 }
+                }
+
+                // Draw hatched gap if visible.
+                if fi > 0 && gap_top + gap_h > 0.0 && gap_top < body_h {
+                    v.col("gap_${fi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: std.num.max(0.0, gap_top), right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let clip_gh = if gap_top < 0.0 { gap_h + gap_top } else { gap_h }
+                        if clip_gh > 0.5 { diff_draw_hatched_gap(mut v, "h", t, content_w, clip_gh) }
+                    }
+                }
+
+                // Draw section header if visible (smooth top-clip when `-DIFF_SECTION_H < hdr_top < 0` via `justify: .End`).
+                if hdr_top + DIFF_SECTION_H > 0.0 && hdr_top < body_h {
+                    if hdr_top < 0.0 {
+                        let vis_hdr = DIFF_SECTION_H + hdr_top
+                        if vis_hdr > 0.5 && sticky_fi != .Some(fi) {
+                            v.col("sh_${fi}", ui.Box { w: .Fill, h: .Fixed { pt: vis_hdr }, justify: .End, style: st.clip }) { mut v =>
+                                git_ui_change_header(app, fi, f, open, false, st, mut v)
+                            }
+                        }
+                    } else {
+                        v.col("sh_${fi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: hdr_top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            git_ui_change_header(app, fi, f, open, false, st, mut v)
+                        }
+                    }
+                }
+
+                // Draw section diff body (passing `content_w` and `show_scrollbar: false` so width is exact!).
+                let body_abs = hdr_y_abs + DIFF_SECTION_H.to_f64()
+                let body_top = (body_abs - scroll_y).to_f32()
+                if shown_bh > 0.5 && body_top + shown_bh > 0.0 && body_top < body_h {
+                    let vis_top = std.num.max(0.0, body_top)
+                    let vis_bot = std.num.min(body_h, body_top + shown_bh)
+                    let vis_h = vis_bot - vis_top
+                    let local_scroll_px = std.num.max(0.0, scroll_y - body_abs)
+                    let local_scroll_rows = local_scroll_px / std.num.max(lh, 1.0).to_f64()
+                    if vis_h > 0.5 {
+                        v.col("sb_${fi}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: vis_top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            if f.file.binary || (f.model.left_rows.is_empty() && f.model.right_rows.is_empty()) {
+                                v.row("note", ui.Box { w: .Fill, h: .Fixed { pt: vis_h }, gap: 6.0, align: .Center, pad: ui.Insets.xy(36.0, 0.0), style: st.clip }) { mut v =>
+                                    v.text("n", git_ui_file_note(f.file), st.note)
+                                }
+                            } else {
+                                let show_rev = (f.target == GitUiTarget.Whole || f.target == GitUiTarget.Unstaged) && !f.model.old_lines.is_empty()
+                                let show_chk = f.target == GitUiTarget.Whole || f.target == GitUiTarget.Unstaged || f.target == GitUiTarget.Staged || f.target == GitUiTarget.Untracked
+                                let params = DiffBodyParams {
+                                    src: .Change(fi),
+                                    view_id: .Changes,
+                                    scroll_pos: local_scroll_rows,
+                                    scroll_x: c.scroll_x,
+                                    split_ratio: app.git.split_ratio,
+                                    split_dragging: app.git.split_dragging,
+                                    pulse: f.pulse,
+                                    fade: f.fade,
+                                    fold_motion: f.fold_motion,
+                                    body_width: content_w,
+                                    body_height: vis_h,
+                                    show_scrollbar: false,
+                                    show_revert: show_rev,
+                                    show_check: show_chk,
+                                    default_checked: f.target == GitUiTarget.Staged,
+                                    met,
+                                    st,
+                                }
+                                if c.unified {
+                                    diff_draw_unified_body(app, mut v, "u", f.model, params)
+                                } else {
+                                    diff_draw_split_body(app, mut v, "s", f.model, params)
+                                }
+                            }
+                        }
+                    }
+                }
+                sec_y = sec_end
+            }
+
+            // True-overlay sticky header with smooth push-up (`justify: .End` + `clip` slides upward when `sticky_y < 0.0`).
+            if sticky_fi is .Some(fi) {
+                let f = c.files[fi]
+                let open = git_ui_section_open(app, git_ui_change_key(f))
+                let vis_h = DIFF_SECTION_H + sticky_y
+                if vis_h > 0.5 {
+                    v.col("sticky_pin", ui.Box { w: .Fill, h: .Fixed { pt: vis_h }, justify: .End, style: st.clip }) { mut v =>
+                        git_ui_change_header(app, fi, f, open, true, st, mut v)
+                    }
+                }
+            }
+
+            // Synchronized horizontal scrollbar at bottom of Combined Diff feed.
+            let pane_est = if c.unified { content_w - 110.0 } else { (content_w - 150.0) * 0.5 }
+            let max_x = std.num.max(0.0, widest_cols.to_f32() * met.cw - std.num.max(80.0, pane_est) + DIFF_TEXT_PAD + met.cw * 8.0)
+            diff_draw_hscroll(mut v, "chs", t, .Changes, content_w, body_h, c.scroll_x, max_x)
+        }
+        git_ui_draw_combined_scrollbar(mut v, app, scroll_y, total_h, body_h, lh)
+    }
+    git_ui_on_diff_input(mut v, .Changes)
+}
+
+/// One 32 pt file section header in Project Combined Diff (exact Winc `draw_section_header`):
+/// smoothly rotated chevron (`0..90 deg`), file icon, basename, dim folder, always-visible dim
+/// OpenFile & OpenDiff buttons brightening on hover, `+adds −dels`, and status letter.
+priv fn git_ui_change_header(app: App, fi: u64, f: GitUiChangeFile, open: f32, pinned: bool, st: GitUiDiffStyles, mut v: ui.View<Msg>) {
+    let t = app.theme
+    let c = app.git.changes
+    let (letter, color) = if f.target == GitUiTarget.Untracked { ("?", t.git_untracked) } else { (f.file.status.code(), git_ui_change_color(t, f.file.status)) }
+    let key = git_ui_change_key(f)
+    let path = std.path.join(c.repo, f.file.new_path)
+    let line = git_ui_first_line_of(f.model, f.file)
+    let hdr_st = if pinned { st.sticky } else { st.file }
+    v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: DIFF_SECTION_H }, gap: 8.0, align: .Center, style: hdr_st }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 20000.0, 1.0), fill: t.separator })
+        if pinned {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, DIFF_SECTION_H - 1.0, 20000.0, 1.0), fill: t.separator })
+        }
+        v.on_click(Msg.Git(.FoldChange(key.clone())))
+        icon_chevron_rotated(mut v, "chev", open * 90.0, 11.0, t.text_dim)
+        git_ui_path_label(mut v, t, f.file.new_path, UI_PT)
+        v.space()
+        // OpenFile and OpenDiff are always visible in dim color, brightening on hover (Winc parity).
+        v.row("acts", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.row("open", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st.sec_btn }) { mut v =>
+                v.on_click(Msg.OpenAt { path: path.clone(), line, col: 0 })
+                icon(mut v, "ic", Icon.OpenExternal, 12.0, t.text_muted)
+            }
+            v.row("diff", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st.sec_btn }) { mut v =>
+                v.on_click(Msg.Git(.OpenDiff { path: f.file.new_path.clone(), target: f.target.clone() }))
+                icon(mut v, "ic", Icon.SplitRight, 12.0, t.text_muted)
+            }
+        }
+        if !f.file.binary && (f.adds > 0 || f.dels > 0) { git_ui_counts(mut v, t, f.adds, f.dels) }
+        chrome_label(mut v, "s", letter, color, UI_SMALL_PT, FACE_UI_MEDIUM)
+    }
+}
